@@ -1,0 +1,136 @@
+"""설정과 경로.
+
+모델·가상환경·NPU 컴파일 캐시·회의 기록은 용량이 커서 프로젝트 폴더가 아니라
+사용자 폴더 아래 `~/.npu-caption` 에 둔다 (환경변수 NPU_CAPTION_HOME 으로 변경 가능).
+
+설정은 `~/.npu-caption/config.json` 에 저장된다 (설정 창에서 바꾸면 자동 저장).
+프로젝트 폴더에 `config.json` 이 있으면 그 값이 마지막으로 덮어쓴다 (개발·테스트용).
+"""
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import asdict, dataclass, fields
+from pathlib import Path
+
+PROJECT_DIR = Path(__file__).resolve().parent.parent
+DATA_DIR = Path(os.environ.get("NPU_CAPTION_HOME", Path.home() / ".npu-caption"))
+MODELS_DIR = DATA_DIR / "models"
+CACHE_DIR = DATA_DIR / "cache"
+SESSIONS_DIR = DATA_DIR / "sessions"
+CONFIG_PATH = DATA_DIR / "config.json"
+GLOSSARY_PATH = DATA_DIR / "glossary.txt"
+PROJECT_CONFIG = PROJECT_DIR / "config.json"
+LOG_DIR = DATA_DIR / "logs"
+
+# 작업 표시줄에서 이 프로그램의 창을 고정한 바로가기와 한 단추로 묶는 이름 (install.ps1 의 바로가기에도 같은 값)
+APP_ID = "NpuCaption.RealtimeCaption"
+# 이미 실행 중인 프로그램에 "노트 창 보여 줘" / "종료" 를 전하는 통로 이름
+IPC_NAME = "NpuCaption-" + (os.environ.get("USERNAME") or "user")
+
+VAD_URL = "https://raw.githubusercontent.com/snakers4/silero-vad/master/src/silero_vad/data/silero_vad.onnx"
+VAD_PATH = MODELS_DIR / "silero_vad.onnx"
+
+# 메뉴에 보여 줄 원문 언어 (Whisper 언어 코드 → 표시 이름)
+LANGUAGES = {
+    "en": "영어",
+    "ja": "일본어",
+    "zh": "중국어",
+    "ko": "한국어 (번역 안 함)",
+    "de": "독일어",
+    "fr": "프랑스어",
+    "es": "스페인어",
+    "vi": "베트남어",
+    "auto": "자동 감지 (짧은 문장은 부정확)",
+}
+
+
+def model_dir(repo_id: str) -> Path:
+    """'OpenVINO/whisper-large-v3-turbo-int8-ov' -> MODELS_DIR/whisper-large-v3-turbo-int8-ov"""
+    return MODELS_DIR / repo_id.split("/")[-1]
+
+
+@dataclass
+class Config:
+    # --- 음성 인식 (Whisper) ---
+    stt_model: str = "OpenVINO/whisper-large-v3-turbo-int8-ov"
+    # 내장 GPU 가 NPU 보다 6배 빠르고(문장당 0.5초 vs 2.9초), NPU 를 번역에 온전히 넘겨 줄 수 있다.
+    # NPU 에 두면 인식과 번역이 NPU 를 다퉈 말이 빠른 영상에서 번역이 1분 넘게 밀렸다.
+    stt_device: str = "GPU.0"
+    # 원문 언어. 짧은 문장에서 자동 감지가 자주 틀리므로(영어를 한국어로 받아 적는 등) 기본은 영어 고정.
+    source_language: str = "en"
+
+    # --- 번역 (LLM) ---
+    mt_enabled: bool = True
+    mt_model: str = "OpenVINO/Qwen3-8B-int4-cw-ov"
+    mt_device: str = "NPU"
+    target_language: str = "한국어"
+    mt_context_segments: int = 3  # 번역 시 참고로 넘길 직전 문장 수
+
+    # --- 실시간 요약 (LLM) ---
+    summary_enabled: bool = True
+    summary_model: str = "OpenVINO/Qwen3-8B-int4-cw-ov"
+    # NPU 는 번역이 계속 쓰고 있으므로, 가끔 길게 도는 요약은 내장 GPU 에서 돌린다
+    # (번역·인식이 도는 동안에는 잠깐씩 멈춰 양보한다: SummaryWorker.yield_to).
+    summary_device: str = "GPU.0"
+    summary_interval_s: int = 60  # 이 간격마다 새 내용이 있으면 요약 갱신
+    summary_min_new_chars: int = 250  # 새로 인식된 글자가 이보다 적으면 갱신을 미룬다
+
+    # --- 음성 구간 감지 (VAD) ---
+    vad_threshold: float = 0.5
+    min_silence_ms: int = 500  # 이만큼 조용하면 문장이 끝난 것으로 본다
+    min_speech_ms: int = 250  # 이보다 짧은 소리는 버린다 (기침, 클릭음)
+    max_segment_s: float = 12.0  # 이보다 길게 말이 이어지면 강제로 자른다
+    pre_roll_ms: int = 300  # 말 시작 직전 소리를 이만큼 붙인다
+    partial_interval_s: float = 1.2  # 말하는 도중 중간 결과 간격 (0 이면 끔)
+
+    # --- 소리 입력 ---
+    capture_mode: str = "system"  # "system" = PC 전체 소리(이 앱 제외), "app" = 특정 앱만
+    capture_app: str = ""  # capture_mode == "app" 일 때 실행 파일 이름 (예: zoom.exe)
+    mic_enabled: bool = False  # 내 마이크도 기록 ('나' 로 표시)
+    mic_translate: bool = True
+    show_mic_in_overlay: bool = True
+    record_audio: bool = True  # 타임스탬프 재생을 위해 녹음 저장
+
+    # --- 자막 창 ---
+    overlay_opacity: float = 0.78  # 배경 불투명도 (0~1)
+    overlay_lines: int = 3  # 화면에 남겨 둘 문장 수
+    font_family: str = "Malgun Gothic"
+    font_size_source: int = 14
+    font_size_target: int = 20
+    overlay_width: int = 1100
+    overlay_height: int = 230
+
+    # --- 노트 창 ---
+    panel_enabled: bool = True
+    panel_always_on_top: bool = False
+    auto_start: bool = True  # 실행하면 바로 기록 시작
+
+    # --- 단축키 ---
+    hotkey_click_through: str = "ctrl+alt+c"
+    hotkey_pause: str = "ctrl+alt+s"
+    hotkey_show: str = "ctrl+alt+h"
+    hotkey_bookmark: str = "ctrl+alt+b"
+    hotkey_panel: str = "ctrl+alt+n"
+
+    @classmethod
+    def load(cls) -> "Config":
+        cfg = cls()
+        known = {f.name for f in fields(cls)}
+        for path in (CONFIG_PATH, PROJECT_CONFIG):
+            if path.exists():
+                try:
+                    data = json.loads(path.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    continue
+                for key, value in data.items():
+                    if key in known:
+                        setattr(cfg, key, value)
+        return cfg
+
+    def save(self) -> None:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        CONFIG_PATH.write_text(json.dumps(asdict(self), ensure_ascii=False, indent=2), encoding="utf-8")
+
+    def to_dict(self) -> dict:
+        return asdict(self)

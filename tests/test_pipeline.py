@@ -1,0 +1,626 @@
+"""NPU 없이 파이프라인·세션·녹음 흐름을 확인하는 테스트 (가짜 인식기/번역기 사용).
+
+  python -m unittest discover -s tests -v
+"""
+from __future__ import annotations
+
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import wave
+from pathlib import Path
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from app.config import Config  # noqa: E402
+from app.pipeline import Events, Pipeline, is_fragment, looks_korean  # noqa: E402
+from app.session import MemoLine, Recorder, Session  # noqa: E402
+from app.stt import STTResult, script_language  # noqa: E402
+from app.vad import Segment  # noqa: E402
+
+
+class FakeSTT:
+    def __init__(self, script: dict[int, tuple[str, str]]):
+        self.script = script  # seg_id -> (text, lang)
+
+    def transcribe(self, audio):
+        seg_id = int(audio[0])  # 테스트에서는 오디오 첫 샘플 값에 seg_id 를 실어 보낸다
+        text, lang = self.script[seg_id]
+        return STTResult(text, lang, 0.01)
+
+    def set_language(self, code):
+        pass
+
+
+class FakeTranslator:
+    def __init__(self):
+        self.jobs: list[tuple[str, list[str]]] = []
+
+    def translate(self, text, context=(), on_partial=None):
+        self.jobs.append((text, list(context)))
+        if on_partial:
+            on_partial("부분")
+        return f"KO({text})", 0.01
+
+
+def seg(i: int, final: bool = True, speaker: str = "other", t: float | None = None) -> Segment:
+    t0 = float(i) if t is None else t
+    return Segment(i, np.full(16000, float(i), np.float32), t0, t0 + 1.0, final, speaker)
+
+
+class PipelineFlowTest(unittest.TestCase):
+    def make(self, script, **cfg_kw):
+        cfg = Config()
+        for k, v in cfg_kw.items():
+            setattr(cfg, k, v)
+        self.finals, self.translations, self.merged, self.partials = [], {}, [], []
+        lock = threading.Lock()
+
+        def on_tr(i, t, done):
+            with lock:
+                if done:
+                    self.translations[i] = t
+
+        ev = Events(
+            final=lambda i, t, lang, a, b, sp, will: self.finals.append((i, t, lang, sp, will)),
+            translation=on_tr,
+            merged=lambda ids, into: self.merged.append((list(ids), into)),
+            partial=lambda i, t, ts, sp: self.partials.append((i, t)),
+        )
+        p = Pipeline(cfg, ev)
+        p.stt = FakeSTT(script)
+        p.translator = FakeTranslator()
+        p.start_workers()
+        return p
+
+    def test_fragment_merged_with_next_sentence(self):
+        p = self.make({
+            1: ("Good morning everyone,", "en"),
+            2: ("thanks for joining today's project sync.", "en"),
+            3: ("Let's start.", "en"),
+        })
+        for i in (1, 2):
+            p._on_segment(seg(i))
+        time.sleep(0.3)
+        p.wait_idle(5)
+        p._on_segment(seg(3))  # 앞 번역이 끝난 뒤에 온 문장은 따로 번역
+        time.sleep(0.3)
+        p.wait_idle(5)
+        p.stop()
+        texts = [t for t, _ in p.translator.jobs]
+        self.assertEqual(texts[0], "Good morning everyone, thanks for joining today's project sync.")
+        self.assertEqual(self.merged, [([1], 2)])
+        self.assertIn(2, self.translations)
+        self.assertNotIn(1, self.translations)
+        self.assertEqual(texts[1], "Let's start.")
+        self.assertEqual(p.translator.jobs[1][1], [(texts[0], f"KO({texts[0]})")])  # 앞 문장과 그 번역이 맥락으로
+
+    def test_backlog_is_merged_when_translation_falls_behind(self):
+        p = self.make({
+            1: ("We've read a lot of interviews about your childhood.", "en"),
+            2: ("I was just trying to understand the nature of reality.", "en"),
+            3: ("What is the origin of the universe, and what is its end?", "en"),
+            4: ("Could you say that again, please?", "en"),
+        })
+        slow = p.translator.translate
+        p.translator.translate = lambda *a, **k: (time.sleep(0.4), slow(*a, **k))[1]
+        p._on_segment(seg(1))
+        time.sleep(0.15)  # 1번을 번역하는 동안 2·3·4번이 밀려 들어온다
+        p._on_segment(seg(2))
+        p._on_segment(seg(3))
+        p._on_segment(seg(4, speaker="me"))
+        self.assertTrue(p.translation_busy())
+        time.sleep(0.3)
+        p.wait_idle(5)
+        p.stop()
+        texts = [t for t, _ in p.translator.jobs]
+        self.assertEqual(texts, [
+            "We've read a lot of interviews about your childhood.",
+            "I was just trying to understand the nature of reality. What is the origin of the universe, and what is its end?",
+            "Could you say that again, please?",  # 다른 사람(마이크) 말과는 합치지 않는다
+        ])
+        self.assertEqual(self.merged, [([2], 3)])
+        self.assertEqual(sorted(self.translations), [1, 3, 4])
+        self.assertFalse(p.translation_busy())
+
+    def test_partials_back_off_while_translating(self):
+        cfg = Config()
+        cfg.partial_interval_s = 0.5
+        p = Pipeline(cfg, Events())  # 작업 스레드 없이 판단만 본다
+        p._last_partial_at["other"] = time.monotonic() - 1.0
+        p._partials["other"] = seg(9, final=False)
+        p._busy_mt = True
+        self.assertIsNone(p._take_partial())  # 번역 중에는 3초 간격
+        p._busy_mt = False
+        self.assertIsNotNone(p._take_partial())
+
+    def test_summary_pauses_while_translating(self):
+        from app.summarizer import SummaryWorker
+
+        busy = [True]
+        w = SummaryWorker(Config(), None, clock=lambda: 0.0, yield_to=lambda: busy[0])
+        threading.Timer(0.3, lambda: busy.__setitem__(0, False)).start()
+        t0 = time.monotonic()
+        self.assertFalse(w._should_stop())  # 번역이 끝날 때까지 기다렸다가 계속
+        self.assertGreaterEqual(time.monotonic() - t0, 0.25)
+        busy[0] = True
+        w._abort = True
+        t0 = time.monotonic()
+        self.assertTrue(w._should_stop())  # 멈추라는 요청은 기다리지 않고 바로
+        self.assertLess(time.monotonic() - t0, 0.1)
+
+    def test_lonely_fragment_flushed_after_wait(self):
+        p = self.make({1: ("However,", "en")})
+        p._on_segment(seg(1))
+        time.sleep(1.8)  # 말이 이어지지 않으면 1.2초 뒤 혼자 번역
+        p.wait_idle(5)
+        p.stop()
+        self.assertEqual([t for t, _ in p.translator.jobs], ["However,"])
+        self.assertEqual(self.translations[1], "KO(However,)")
+
+    def test_korean_not_translated(self):
+        p = self.make({1: ("오늘 회의를 시작하겠습니다.", "ko")})
+        p._on_segment(seg(1))
+        time.sleep(0.3)
+        p.wait_idle(5)
+        p.stop()
+        self.assertEqual(p.translator.jobs, [])
+        self.assertEqual(self.finals[0][1], "오늘 회의를 시작하겠습니다.")
+        self.assertFalse(self.finals[0][4])  # 번역 예정 아님
+
+    def test_partial_then_final_same_id(self):
+        p = self.make({1: ("Hello there.", "en")})
+        p._on_segment(seg(1, final=False))
+        time.sleep(0.4)
+        p._on_segment(seg(1, final=True))
+        time.sleep(0.3)
+        p.wait_idle(5)
+        p.stop()
+        self.assertTrue(all(i == 1 for i, _ in self.partials))
+        self.assertEqual(self.finals, [(1, "Hello there.", "en", "other", True)])
+
+    def test_mic_echo_is_dropped(self):
+        p = self.make({
+            1: ("We still see occasional drift in tunnels.", "en"),
+            2: ("we still see occasional drift in tunnels", "en"),  # 스피커 소리가 마이크로 다시 들어옴
+            3: ("제가 데이터 수집을 맡겠습니다.", "ko"),
+        })
+        p._on_segment(seg(1, speaker="other", t=10.0))
+        time.sleep(0.3)
+        p._on_segment(seg(2, speaker="me", t=10.4))
+        p._on_segment(seg(3, speaker="me", t=13.0))
+        time.sleep(0.3)
+        p.wait_idle(5)
+        p.stop()
+        by_id = {f[0]: f for f in self.finals}
+        self.assertEqual(by_id[2][1], "")  # 에코라서 버려짐
+        self.assertEqual(by_id[3][1], "제가 데이터 수집을 맡겠습니다.")
+        self.assertEqual(by_id[3][3], "me")
+
+    def test_fragments_not_merged_across_speakers(self):
+        p = self.make({1: ("So,", "en"), 2: ("Yes, I agree with that plan.", "en")})
+        p._on_segment(seg(1, speaker="other"))
+        time.sleep(0.2)
+        p._on_segment(seg(2, speaker="me"))
+        time.sleep(0.3)
+        p.wait_idle(5)
+        p.stop()
+        self.assertEqual(self.merged, [])
+        self.assertEqual(sorted(t for t, _ in p.translator.jobs), ["So,", "Yes, I agree with that plan."])
+
+    def test_dropped_segment_clears_partial(self):
+        p = self.make({})
+        s = seg(7)
+        s.dropped = True
+        s.audio = np.zeros(0, np.float32)
+        p._on_segment(s)
+        p.stop()
+        self.assertEqual(self.finals, [(7, "", "", "other", False)])
+
+    def test_helpers(self):
+        self.assertTrue(is_fragment("However,"))
+        self.assertFalse(is_fragment("This is done."))
+        self.assertFalse(is_fragment("a" * 60))
+        self.assertTrue(looks_korean("안녕하세요 여러분", ""))
+        self.assertFalse(looks_korean("Hello everyone", "en"))
+        self.assertEqual(script_language("호드 모어닝 에브리원"), "ko")
+        self.assertEqual(script_language("Good morning"), "latin")
+        self.assertEqual(script_language("おはようございます"), "ja")
+
+
+class SessionTest(unittest.TestCase):
+    def test_save_load_export(self):
+        with tempfile.TemporaryDirectory() as d:
+            s = Session.new(root=Path(d))
+            s.add_final(1, "Good morning,", "en", 1.0, 2.0)
+            s.add_final(2, "thanks for joining.", "en", 2.5, 4.0)
+            s.merge([1], 2)
+            s.add_translation(2, "안녕하세요, 참석해 주셔서 감사합니다.")
+            s.add_final(3, "제가 맡겠습니다.", "ko", 70.0, 72.0, "me")
+            s.set_memo([MemoLine(3.2, "인사 후 시작"), MemoLine(-1, "시각 없는 줄")])
+            s.set_summary("### 한 줄 요약\n회의 시작", 60.0)
+            s.finish(80.0)
+            lines, cur = s.new_lines(0)
+            self.assertEqual(cur, 3)
+            self.assertTrue(lines[2].startswith("[01:10] 나:"))
+            t = Session.load(s.folder)
+            self.assertEqual(len(t.entries), 3)
+            self.assertEqual(t.entries[1].merged_into, 2)
+            self.assertEqual(t.entries[2].ko, "안녕하세요, 참석해 주셔서 감사합니다.")
+            self.assertEqual(t.memo[0].t, 3.2)
+            self.assertIn("[--:--] 시각 없는 줄", t.memo_lines())
+            md = t.export_markdown().read_text(encoding="utf-8")
+            self.assertIn("## 요약", md)
+            self.assertIn("**[00:03]** 인사 후 시작", md)
+            self.assertIn("→ 안녕하세요", md)
+            # 요약 입력에는 번역이 함께 들어가고, 한국어 원문은 번역을 덧붙이지 않는다
+            lines, _ = t.new_lines(0)
+            self.assertEqual(lines[1], "[00:02] 상대: 안녕하세요, 참석해 주셔서 감사합니다. (원문: thanks for joining.)")
+            self.assertEqual(lines[2], "[01:10] 나: 제가 맡겠습니다.")
+
+
+class TranslatorRetryTest(unittest.TestCase):
+    """맥락을 넣은 번역이 이상하면 맥락 없이 다시 번역한다 (모델 없이 가짜 LLM 으로)."""
+
+    def make(self, replies):
+        from app.translator import Translator
+
+        class FakeLLM:
+            def __init__(self):
+                self.calls = []
+
+            def chat(self, system, user, max_new_tokens=256, on_partial=None, should_stop=None, history=()):
+                self.calls.append((user, list(history)))
+                return replies[len(self.calls) - 1]
+
+        t = Translator.__new__(Translator)
+        t.cfg, t.glossary, t.llm, t.system = Config(), None, FakeLLM(), "sys"
+        return t
+
+    def test_question_answered_instead_of_translated_is_retried(self):
+        t = self.make(["바로 그만이죠.", "얼마나 걸릴까요?"])
+        out, _ = t.translate("How long would it take?", [("That makes sense.", "일리가 있네요.")])
+        self.assertEqual(out, "얼마나 걸릴까요?")
+        self.assertEqual(len(t.llm.calls[0][1]), 1)  # 첫 번째는 맥락(앞 문장·번역)과 함께
+        self.assertEqual(t.llm.calls[1][1], [])  # 다시 할 때는 맥락 없이
+        self.assertIn("Translate into", t.llm.calls[1][0])
+
+    def test_foreign_script_is_retried_then_stripped(self):
+        t = self.make(["아직 chưaทราบ합니다.", "아직 ทราบ 모릅니다."])
+        out, _ = t.translate("Not yet.", [("Do we know?", "알고 있나요?")])
+        self.assertEqual(out, "아직 모릅니다.")
+
+    def test_broken_character_is_retried_even_without_context(self):
+        t = self.make(["닫힌 � 환경에서 측정했습니다.", "closed-loop 환경에서 측정했습니다."])
+        out, _ = t.translate("We measured it in closed loop.")
+        self.assertEqual(out, "closed-loop 환경에서 측정했습니다.")
+        self.assertIn("Translate into", t.llm.calls[1][0])
+        # 다시 해도 깨지면 그 글자만 지운다
+        t = self.make(["닫힌 � 환경", "닫힌 � 환경"])
+        self.assertEqual(t.translate("closed loop")[0], "닫힌 환경")
+
+    def test_untranslated_english_is_retried(self):
+        t = self.make(["riding odometry drifts a lot.", "라이다 오도메트리가 많이 틀어집니다."])
+        self.assertEqual(t.translate("The rider odometry drifts a lot.")[0], "라이다 오도메트리가 많이 틀어집니다.")
+        t = self.make(["OK."])  # 짧은 말이나 이름만 있는 말은 영어 그대로여도 된다
+        self.assertEqual(t.translate("OK.")[0], "OK.")
+        self.assertEqual(len(t.llm.calls), 1)
+
+    def test_repetition_loop_is_cut_early(self):
+        from app.translator import Translator
+
+        class LoopingLLM:
+            def __init__(self):
+                self.steps = 0
+                self.budget = None
+                self.calls = 0
+
+            def chat(self, system, user, max_new_tokens=256, on_partial=None, should_stop=None, history=()):
+                self.calls += 1
+                if self.calls == 2:  # 맥락 없이 다시 하면 제대로 나오는 경우
+                    on_partial("이건 다른 책들과는 달라요, 그 말을 죽였거든요.")
+                    return "이건 다른 책들과는 달라요, 그 말을 죽였거든요."
+                self.budget, self.user = max_new_tokens, user
+                acc = "이건 다른 책과는 달라요, 그 말이"
+                while self.steps < max_new_tokens:  # 토큰마다 스트리밍하고 멈출지 묻는 실제 흐름을 흉내
+                    self.steps += 1
+                    acc += ", 그 말이"
+                    on_partial(acc)
+                    if should_stop():
+                        break
+                return acc
+
+        t = Translator.__new__(Translator)
+        t.cfg, t.glossary, t.llm, t.system = Config(), None, LoopingLLM(), "sys"
+        shown = []
+        out, _ = t.translate("This is not like other, other, other books, you know, the horse.", on_partial=shown.append)
+        self.assertLessEqual(t.llm.steps, 6)  # 끝까지(수십~수백 토큰) 가지 않고 바로 멈춤
+        self.assertEqual(t.llm.calls, 2)  # 되풀이로 멈추면 뒷부분이 잘렸으므로 맥락 없이 한 번 더
+        self.assertEqual(out, "이건 다른 책들과는 달라요, 그 말을 죽였거든요.")
+        self.assertFalse(any("그 말이, 그 말이, 그 말이, 그 말이" in s for s in shown))  # 화면에도 되풀이가 안 보인다
+        self.assertLess(t.llm.budget, 256)  # 짧은 문장은 길이 한도도 짧게
+        self.assertIn("This is not like other books", t.llm.user)  # 더듬는 말은 하나로 줄여서 넘긴다
+
+    def test_repeat_helpers(self):
+        from app.translator import collapse_repeats, destutter, looping
+
+        self.assertEqual(destutter("Yeah, this is, this, this guy's demented. I, I think so."),
+                         "Yeah, this is, this guy's demented. I think so.")
+        self.assertTrue(looping("나는, 어, 어, 어, 어, 어, 어"))
+        self.assertFalse(looping("정상적인 번역입니다. 그래, 그래, 그래."))
+        self.assertEqual(collapse_repeats("가격은 10000원, 1111번 버스"), "가격은 10000원, 1111번 버스")
+        self.assertEqual(collapse_repeats("그건, 그건, 그건, 그건, 그건 아니에요"), "그건 아니에요")
+
+    def test_good_translation_is_kept(self):
+        t = self.make(["아직 아닙니다."])
+        out, _ = t.translate("Not yet.", [("Do we know?", "알고 있나요?")])
+        self.assertEqual(out, "아직 아닙니다.")
+        self.assertEqual(len(t.llm.calls), 1)
+
+
+class SummaryCleanTest(unittest.TestCase):
+    def test_format_slips_are_fixed(self):
+        from app.summarizer import clean_summary
+
+        raw = ("### 한 줄 요약  \n(정렬 오차 30% 감소)\n\n### 주요 내용\n- [00,14] 정렬 오차 감소\n"
+               "- [0:23] 터널 드리프트\n- [00关心] 깨진 시각\n- 00:08 [00:08] 겹친 시각\n- [1:05:12] 한 시간 넘음")
+        out = clean_summary(raw).splitlines()
+        self.assertEqual(out[1], "정렬 오차 30% 감소")
+        self.assertIn("- [00:14] 정렬 오차 감소", out)
+        self.assertIn("- [00:23] 터널 드리프트", out)
+        self.assertIn("- 깨진 시각", out)
+        self.assertIn("- [00:08] 겹친 시각", out)
+        self.assertIn("- [1:05:12] 한 시간 넘음", out)
+        self.assertIn("92%에서 71%, 2,000장", clean_summary("92%에서 71%, 2,000장").replace("9,2%", "92%"))
+        self.assertEqual(clean_summary("- 회복율 9,2%에서 71%로"), "- 회복율 92%에서 71%로")
+
+    def test_missing_sections_and_memo_bullets(self):
+        from app.summarizer import ensure_sections
+
+        raw = ("### 한 줄 요약\n위치 인식 실패.\n### 주요 내용\n- [00:08] 고속도로 테스트 실패\n"
+               "- [00:33] 우리 차량도 같은지 확인 (메모)\n- [00:40] 민수가 월요일에 보고 (메모)")
+        out = ensure_sections(raw).replace("\n\n", "\n")
+        heads = [ln for ln in out.splitlines() if ln.startswith("### ")]
+        self.assertEqual(heads, ["### 한 줄 요약", "### 주요 내용", "### 결정 사항", "### 할 일", "### 질문·확인할 것"])
+        main = out.split("### 결정 사항")[0]
+        self.assertNotIn("(메모)", main)
+        self.assertIn("### 할 일\n- 민수가 월요일에 보고 (메모)", out)
+        self.assertIn("### 질문·확인할 것\n- 우리 차량도 같은지 확인 (메모)", out)
+        self.assertIn("### 결정 사항\n- 아직 없음", out)
+        # 이미 제자리에 있으면 그대로, 내용 있는 칸의 '아직 없음' 은 지운다
+        ok = ("### 한 줄 요약\n요약.\n### 주요 내용\n- [00:08] 내용\n### 결정 사항\n- 아직 없음\n"
+              "### 할 일\n- 보고하기\n- 아직 없음\n### 질문·확인할 것\n- 아직 없음")
+        self.assertEqual(ensure_sections(ok).replace("\n\n", "\n"), ok.replace("- 보고하기\n- 아직 없음", "- 보고하기"))
+
+    def test_copied_lines_decisions_and_duplicates(self):
+        from app.summarizer import ensure_sections
+
+        raw = ("### 한 줄 요약\n요약.\n### 주요 내용\n"
+               "- [01:04] 요소 그래프 업데이트를 최우선 과제로 결정했습니다.\n"
+               "- [02:38] I will check with the legal team. (법무팀에 확인하겠습니다.)\n"
+               "- [02:40] 데이터 2,000장 추가 수집 (원문: collect 2,000 more)\n"
+               "- [02:36] Code Point\n"
+               "### 결정 사항\n- 아직 없음\n"
+               "### 할 일\n- [02:18] 법무팀 결과 공유받기 (메모)\n"
+               "### 질문·확인할 것\n- [02:18] 법무팀 결과 공유받기 (메모)")
+        out = ensure_sections(raw)
+        self.assertIn("- [02:38] 법무팀에 확인하겠습니다.", out)
+        self.assertIn("- [02:40] 데이터 2,000장 추가 수집\n", out)
+        self.assertNotIn("Code Point", out)
+        self.assertNotIn("I will", out)
+        self.assertIn("### 결정 사항\n- [01:04] 요소 그래프 업데이트를 최우선 과제로 결정했습니다.", out)
+        self.assertEqual(out.count("법무팀 결과 공유받기"), 1)
+        self.assertIn("### 질문·확인할 것\n- 아직 없음", out)
+
+    def test_memo_tags_carry_over_and_spoken_decisions(self):
+        from app.summarizer import ensure_sections
+
+        memos = ["[01:23] 민수 담당, 월요일 진행 보고"]
+        prev = ("### 한 줄 요약\n.\n### 주요 내용\n- [00:08] 내용\n### 결정 사항\n- [01:04] 요소 그래프 업데이트를 최우선으로\n"
+                "### 할 일\n- 민수: 월요일까지 진행 보고 (메모)\n### 질문·확인할 것\n- 아직 없음")
+        new = ("### 한 줄 요약\n.\n### 주요 내용\n- [02:18] 밤 데이터 추가 수집\n### 결정 사항\n- 아직 없음\n"
+               "### 할 일\n- 민소 담당, 월요일까지 진행 보고 (메모)\n- 밤 데이터 2,000개 수집 요청 (메모)\n"
+               "### 질문·확인할 것\n- 아직 없음")
+        out = ensure_sections(new, memos=memos, previous=prev)
+        self.assertIn("- 밤 데이터 2,000개 수집 요청\n", out + "\n")           # 메모와 상관없어 (메모) 를 뗌
+        self.assertIn("- 민소 담당, 월요일까지 진행 보고 (메모)", out)           # 비슷한 메모는 그대로
+        self.assertIn("### 결정 사항\n- [01:04] 요소 그래프 업데이트를 최우선으로", out)  # 빠진 결정 되살림
+        self.assertEqual(out.count("진행 보고"), 1)                              # 비슷한 할 일은 되살리지 않음
+        lines = ["[01:19] 상대: 그럼 요소 그래프 업데이트로 결정합시다. (원문: Then let's decide ...)",
+                 "[01:20] 상대: 좋습니다. (원문: Sounds good.)"]
+        out = ensure_sections(new, memos=[], new_lines=lines)
+        self.assertIn("### 결정 사항\n- [01:19] 그럼 요소 그래프 업데이트로 결정합시다.", out)
+        self.assertNotIn("(메모)", out)
+
+    def test_wrong_minutes_and_similar_duplicates(self):
+        from app.summarizer import ensure_sections
+
+        known = [8.0, 51.0, 57.2, 71.0, 73.2, 103.8, 138.1]
+        raw = ("### 한 줄 요약\n.\n### 주요 내용\n- [00:51] 가\n- [00:57] 나\n- [00:11] 다\n- [00:13] 라\n- [01:43] 마\n"
+               "### 결정 사항\n- 아직 없음\n### 할 일\n- [02:18] 밤 데이터 수집을 데이터 팀에 요청\n"
+               "### 질문·확인할 것\n- [02:18] 밤 데이터 수집, 데이터 팀에 요청\n- [00:33] 우리 차량도 같은지 (메모)")
+        out = ensure_sections(raw, memos=["[00:33] 우리 차량도 같은지"], known_times=known)
+        self.assertIn("- [01:11] 다\n- [01:13] 라\n- [01:43] 마", out)
+        self.assertIn("- [00:33] 우리 차량도 같은지 (메모)", out)  # 메모 시각은 그대로
+        self.assertEqual(out.count("데이터 팀에 요청"), 1)
+
+    def test_repeated_and_empty_bullets(self):
+        from app.summarizer import count_main_items, ensure_sections
+
+        raw = ("### 한 줄 요약\n.\n### 주요 내용\n"
+               "- [00:16] 차량이 공항 근처의 긴 터널에 진입했을 때, GPS 신호가 약 40초 동안 사라졌습니다.\n"
+               "- [00:38] 터널 내부의 포인트 클라우드가 매우 반복적이어서, 스캔 매칭에 잠금할 수 있는 특징이 거의 없습니다.\n"
+               "- [00:08] 터널 내부의 포인트 클라우드가 반복적이기 때문에, 스캔 매칭에서 잠금할 수 있는 특징이 거의 없어 문제.\n"
+               "- [00:00] 회의 시작을 알리며, 참석자들에게 인사를 건넸습니다.\n"
+               "- [00:21] GPS 신호 중단으로 인한 차량 이동에 대해 세부적인 설명을 진행했습니다.\n"
+               "- [01:43] 낮 팀 92%에서 밤 팀 71%로 회복율 감소, 데이터 부족으로 추정.\n"
+               "- [02:06] 트레이닝 세트에 밤 이미지 300개만 있어, 데이터 부족으로 인한 문제.\n"
+               "### 결정 사항\n- 아직 없음\n### 할 일\n- 아직 없음\n### 질문·확인할 것\n- 아직 없음")
+        out = ensure_sections(raw)
+        self.assertEqual(count_main_items(out), 4)
+        for gone in ("[00:08]", "인사를", "설명을 진행"):
+            self.assertNotIn(gone, out)
+        for kept in ("[00:16]", "[00:38]", "[01:43]", "[02:06]"):
+            self.assertIn(kept, out)
+
+    def test_compact_keeps_other_sections(self):
+        from app.summarizer import Summarizer, count_main_items
+
+        long = ("### 한 줄 요약\n긴 요약.\n### 주요 내용\n"
+                + "\n".join(f"- [00:{i:02d}] 문장 {i} (메모: 적은 것)" for i in range(10, 26))
+                + "\n### 결정 사항\n- [00:20] 결정 하나\n### 할 일\n- 할 일 하나 (메모)\n### 질문·확인할 것\n- 질문 하나")
+
+        class FakeLLM:
+            def __init__(self, reply):
+                self.reply = reply
+
+            def chat(self, system, user, max_new_tokens=0, on_partial=None, should_stop=None, history=()):
+                if on_partial:
+                    on_partial(self.reply)
+                return self.reply
+
+        summ = Summarizer.__new__(Summarizer)
+        summ.llm = FakeLLM("### 한 줄 요약\n짧은 요약.\n### 주요 내용\n- [00:10] 주제 A\n- [00:18] 주제 B")
+        seen = []
+        out, _ = summ.compact(long, ["[00:30] 할 일 하나"], 10, on_partial=seen.append)
+        self.assertEqual(count_main_items(out), 2)
+        self.assertIn("짧은 요약.", out)
+        for kept in ("- [00:20] 결정 하나", "- 할 일 하나 (메모)", "- 질문 하나"):
+            self.assertIn(kept, out)
+            self.assertIn(kept, seen[-1])  # 정리 중에도 다른 칸은 계속 보인다
+        # 결과가 줄지 않으면 원래 요약 그대로
+        summ.llm = FakeLLM("### 주요 내용\n" + "\n".join(f"- [00:{i:02d}] x" for i in range(10, 30)))
+        self.assertEqual(summ.compact(long, [], 10)[0], long)
+        self.assertEqual(count_main_items(long), 16)
+
+
+class RecorderTest(unittest.TestCase):
+    def test_gaps_are_filled_and_sources_mixed(self):
+        with tempfile.TemporaryDirectory() as d:
+            now = {"t": 0.0}
+            rec = Recorder(Path(d) / "a.wav", lambda: now["t"], lag=0.0)
+            sr = 16000
+            # PC 소리: 0~1초 0.5, (1~2초 끊김), 2~3초 0.5
+            rec.add("other", np.full(sr, 0.5, np.float32), 1.0)
+            rec.add("other", np.full(sr, 0.5, np.float32), 3.0)
+            # 마이크: 0.5~1.5초 0.25
+            rec.add("me", np.full(sr, 0.25, np.float32), 1.5)
+            now["t"] = 3.0
+            rec.close()
+            with wave.open(str(Path(d) / "a.wav")) as w:
+                x = np.frombuffer(w.readframes(w.getnframes()), np.int16).astype(np.float32) / 32767
+            self.assertEqual(x.size, 3 * sr)  # 파일 길이 = 세션 시간
+            self.assertAlmostEqual(float(x[int(0.25 * sr)]), 0.5, places=2)
+            self.assertAlmostEqual(float(x[int(0.75 * sr)]), 0.75, places=2)  # 섞임
+            self.assertAlmostEqual(float(x[int(1.75 * sr)]), 0.0, places=2)  # 끊긴 구간은 무음
+            self.assertAlmostEqual(float(x[int(2.5 * sr)]), 0.5, places=2)
+
+
+class MemoEditTest(unittest.TestCase):
+    def test_lines_get_timestamp_when_typed(self):
+        from PySide6.QtGui import QTextCursor
+        from PySide6.QtWidgets import QApplication
+
+        from app.memo_edit import MemoEdit
+
+        app = QApplication.instance() or QApplication([])  # noqa: F841
+        now = {"t": 12.3}
+        ed = MemoEdit(clock=lambda: now["t"])
+        cur = ed.textCursor()
+        cur.insertText("첫 줄")
+        now["t"] = 45.0
+        cur.insertBlock()
+        now["t"] = 47.5
+        cur.insertText("둘째 줄")
+        ed.setTextCursor(cur)
+        lines = ed.lines()
+        self.assertEqual([(m.t, m.text) for m in lines], [(12.3, "첫 줄"), (47.5, "둘째 줄")])
+        # 이미 시각이 붙은 줄은 고쳐도 시각이 바뀌지 않는다
+        now["t"] = 99.0
+        cur.movePosition(QTextCursor.MoveOperation.Start)
+        cur.insertText("수정 ")
+        self.assertEqual(ed.lines()[0].t, 12.3)
+        ed.set_lines([MemoLine(5.0, "a"), MemoLine(-1, "b")])
+        self.assertEqual([(m.t, m.text) for m in ed.lines()], [(5.0, "a"), (-1.0, "b")])
+        ed.add_line("★ 중요", 60.0)
+        self.assertEqual(ed.lines()[-1].t, 60.0)
+
+
+class GlossaryTest(unittest.TestCase):
+    TEXT = """# 주석
+VLA
+SimLingo
+Sim Lingo = SimLingo
+closed-loop
+trajectory = 궤적
+CAN
+ROS
+IV
+IEEE IV
+LoRA
+wheel-legged robot = 휠-다리 로봇
+"""
+
+    def _load(self, text=TEXT):
+        from app.glossary import Glossary
+
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        p = Path(d.name) / "glossary.txt"
+        p.write_text(text, encoding="utf-8")
+        return Glossary(p)
+
+    def _found(self, g, text, limit=30):
+        return [t.source for t in g.relevant(text, limit=limit)]
+
+    def test_parse(self):
+        g = self._load()
+        self.assertEqual(len(g.terms), 11)
+        self.assertEqual((g.terms[2].source, g.terms[2].target), ("Sim Lingo", "SimLingo"))
+        self.assertEqual(g.terms[10].target, "휠-다리 로봇")  # 번역어 안의 하이픈은 그대로
+        self.assertEqual(g.for_prompt(g.terms[1:3]), "- SimLingo\n- Sim Lingo → SimLingo")
+
+    def test_relevant_word_boundaries_and_case(self):
+        g = self._load()
+        self.assertEqual(self._found(g, "we can send it across the bus, five times"), [])  # can, across, five
+        self.assertEqual(self._found(g, "we read the CAN bus from ROS"), ["CAN", "ROS"])
+        self.assertEqual(self._found(g, "submitted to IEEE IV"), ["IV", "IEEE IV"])
+        self.assertEqual(self._found(g, "fine-tuned with lora"), ["LoRA"])  # 약어 모양이 아니면 대소문자 무시
+
+    def test_relevant_hyphen_plural_alias_limit(self):
+        g = self._load()
+        self.assertEqual(self._found(g, "in closed loop evaluation"), ["closed-loop"])
+        self.assertEqual(self._found(g, "a wheel legged robot"), ["wheel-legged robot"])
+        self.assertEqual(self._found(g, "most VLAs predict trajectories"), ["VLA", "trajectory"])
+        self.assertEqual(self._found(g, "Sim Lingo is a VLA"), ["VLA", "Sim Lingo"])
+        self.assertEqual(self._found(g, "VLA SimLingo trajectory CAN ROS", limit=2), ["VLA", "SimLingo"])
+
+    def test_translator_uses_only_relevant_terms_when_long(self):
+        from app.translator import Translator
+
+        many = "\n".join(f"term{i} = 용어{i}" for i in range(40))
+        tr = Translator.__new__(Translator)
+        tr.glossary = self._load(many)
+        block = tr._glossary_block("we tested term7 and term33", ["term12 was earlier"])
+        self.assertIn("- term7 → 용어7", block)
+        self.assertIn("- term33 → 용어33", block)
+        self.assertIn("- term12 → 용어12", block)
+        self.assertIn("- term0 → 용어0", block)  # 맨 위 핵심 15개는 늘 (잘못 들린 핵심 용어를 바로잡게)
+        self.assertNotIn("term20", block)
+        self.assertEqual(block.count("\n- "), 16)  # 나온 3개 + 핵심 15개 - 겹친 2개 (term7, term12)
+        self.assertTrue(block.startswith("<glossary>\n- term7 → 용어7\n- term12"))  # 나온 것이 먼저
+        block = tr._glossary_block("nothing here", [])
+        self.assertIn("- term0 → 용어0", block)
+        self.assertIn("- term14 → 용어14", block)
+        self.assertNotIn("term15", block)
+        # 짧은 용어집은 전부
+        tr.glossary = self._load(self.TEXT)
+        self.assertEqual(tr._glossary_block("x", []).count("\n- "), 11)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,409 @@
+"""노트 창: 실시간 요약 · 전체 기록 · 타임스탬프 메모 · 녹음 재생.
+
+mode
+  "live"   : 지금 기록 중인 세션
+  "ended"  : 방금 끝난 세션 (새 기록 시작 버튼)
+  "review" : 지난 기록 열어 보기
+"""
+from __future__ import annotations
+
+import html
+import re
+from typing import Callable
+
+from PySide6.QtCore import QSettings, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QGuiApplication, QKeySequence, QShortcut
+from PySide6.QtWidgets import (
+    QHBoxLayout, QLabel, QLineEdit, QMenu, QPushButton, QSplitter, QTabWidget, QTextBrowser, QToolButton,
+    QVBoxLayout, QWidget,
+)
+
+from .memo_edit import MemoEdit
+from .session import SPEAKER_LABEL, Session, fmt_ts
+
+STYLE = """
+QWidget#NotePanel { background: #12151b; }
+QWidget { color: #d7dce4; font-family: 'Malgun Gothic'; font-size: 13px; }
+QLabel#Clock { font-size: 18px; font-weight: 600; color: #ffffff; }
+QLabel#Rec { color: #ff5f56; font-size: 13px; font-weight: 700; }
+QLabel#Muted { color: #8a93a3; font-size: 12px; }
+QLabel#SectionTitle { color: #aeb7c6; font-size: 12px; font-weight: 700; letter-spacing: 0.5px; }
+QLineEdit#Title { background: transparent; border: none; color: #ffffff; font-size: 15px; font-weight: 600; padding: 0; }
+QLineEdit#Title:focus { border-bottom: 1px solid #3b82f6; }
+QPushButton, QToolButton { background: #1f2430; border: 1px solid #2c3342; border-radius: 6px; padding: 5px 10px; color: #e6e9ef; }
+QPushButton:hover, QToolButton:hover { background: #283042; }
+QPushButton:disabled { color: #5b6372; }
+QPushButton#Primary { background: #2563eb; border-color: #2563eb; color: white; }
+QPushButton#Primary:hover { background: #3b74f0; }
+QPushButton#Danger { background: #3a1f24; border-color: #5a2a31; color: #ffb4ab; }
+QToolButton::menu-indicator { image: none; }
+QTabWidget::pane { border: none; }
+QTabBar::tab { background: transparent; color: #8a93a3; padding: 6px 12px; border: none; font-weight: 600; }
+QTabBar::tab:selected { color: #ffffff; border-bottom: 2px solid #3b82f6; }
+QTextBrowser, QPlainTextEdit { background: #171b22; border: 1px solid #232a36; border-radius: 8px; padding: 6px;
+    selection-background-color: #2b4a85; }
+QSplitter::handle { background: #12151b; height: 8px; }
+QMenu { background: #1b2029; border: 1px solid #2c3342; padding: 4px; }
+QMenu::item { padding: 6px 22px 6px 14px; border-radius: 4px; }
+QMenu::item:selected { background: #2b4a85; }
+QMenu::separator { height: 1px; background: #2c3342; margin: 4px 8px; }
+QWidget#PlayerBar { background: #1a2333; border: 1px solid #2a3a57; border-radius: 8px; }
+"""
+
+_TS_RE = re.compile(r"\[(\d{1,2}):(\d{2})(?::(\d{2}))?\]")
+
+
+def _ts_to_sec(m: re.Match) -> float:
+    a, b, c = m.group(1), m.group(2), m.group(3)
+    return int(a) * 3600 + int(b) * 60 + int(c) if c else int(a) * 60 + int(b)
+
+
+def _link_timestamps_md(md: str) -> str:
+    """요약 속 [mm:ss] 를 누를 수 있는 링크로."""
+    return _TS_RE.sub(lambda m: f"[{m.group(0)[1:-1]}](t:{_ts_to_sec(m)})", md)
+
+
+class NotePanel(QWidget):
+    play_requested = Signal(float)
+    stop_requested = Signal()
+    summarize_requested = Signal()
+    pause_toggled = Signal(bool)
+    end_requested = Signal()
+    new_requested = Signal()
+    memo_saved = Signal()
+
+    def __init__(self, session: Session | None, mode: str = "live",
+                 clock: Callable[[], float | None] | None = None, menu: QMenu | None = None):
+        super().__init__(None)
+        self.session = session
+        self.mode = mode
+        self.clock = clock or (lambda: None)
+        self.settings = QSettings("NpuCaption", "Panel")
+        self.setObjectName("NotePanel")
+        self.setStyleSheet(STYLE)
+        self.setWindowTitle("NPU 노트")
+        self._dirty_transcript = True
+        self._summary_text = session.summary if session else ""
+        self._summary_busy = False
+        self._summary_at = ""
+        self._paused = False
+        self._playing = False
+        self._play_pos = 0.0
+        self._partial: tuple[int, str, str] | None = None  # (id, 화자, 원문)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(14, 12, 14, 12)
+        root.setSpacing(10)
+
+        # ---- 머리: 제목 + 시계 + 버튼
+        self.title = QLineEdit(session.title if session else "")
+        self.title.setObjectName("Title")
+        self.title.editingFinished.connect(self._title_changed)
+        root.addWidget(self.title)
+
+        head = QHBoxLayout()
+        self.rec = QLabel("● REC")
+        self.rec.setObjectName("Rec")
+        self.clock_label = QLabel("00:00")
+        self.clock_label.setObjectName("Clock")
+        head.addWidget(self.rec)
+        head.addWidget(self.clock_label)
+        head.addStretch(1)
+        self.btn_pause = QPushButton("일시정지")
+        self.btn_pause.clicked.connect(self._toggle_pause)
+        self.btn_end = QPushButton("기록 종료")
+        self.btn_end.setObjectName("Danger")
+        self.btn_end.clicked.connect(self.end_requested.emit)
+        self.btn_new = QPushButton("새 기록 시작")
+        self.btn_new.setObjectName("Primary")
+        self.btn_new.clicked.connect(self.new_requested.emit)
+        self.btn_menu = QToolButton()
+        self.btn_menu.setText("⋯")
+        self.btn_menu.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        if menu is not None:
+            self.btn_menu.setMenu(menu)
+        for w in (self.btn_pause, self.btn_end, self.btn_new, self.btn_menu):
+            head.addWidget(w)
+        root.addLayout(head)
+
+        self.status = QLabel("")
+        self.status.setObjectName("Muted")
+        self.status.setWordWrap(True)
+        root.addWidget(self.status)
+
+        # ---- 재생 바 (재생 중에만 보임)
+        self.player_bar = QWidget()
+        self.player_bar.setObjectName("PlayerBar")
+        pb = QHBoxLayout(self.player_bar)
+        pb.setContentsMargins(10, 6, 10, 6)
+        self.play_label = QLabel("▶ 00:00 재생 중")
+        b_back = QPushButton("-5초")
+        b_back.clicked.connect(lambda: self.play_requested.emit(max(0.0, self._play_pos - 5)))
+        b_fwd = QPushButton("+5초")
+        b_fwd.clicked.connect(lambda: self.play_requested.emit(self._play_pos + 5))
+        b_stop = QPushButton("■ 정지")
+        b_stop.clicked.connect(self.stop_requested.emit)
+        pb.addWidget(self.play_label)
+        pb.addStretch(1)
+        for b in (b_back, b_fwd, b_stop):
+            pb.addWidget(b)
+        self.player_bar.hide()
+        root.addWidget(self.player_bar)
+
+        # ---- 가운데: 요약 / 전체 기록 탭  +  아래: 메모
+        split = QSplitter(Qt.Orientation.Vertical)
+        split.setChildrenCollapsible(False)
+        self.tabs = QTabWidget()
+
+        sum_box = QWidget()
+        sl = QVBoxLayout(sum_box)
+        sl.setContentsMargins(0, 6, 0, 0)
+        sh = QHBoxLayout()
+        self.summary_info = QLabel("")
+        self.summary_info.setObjectName("Muted")
+        self.btn_summary = QPushButton("지금 요약")
+        self.btn_summary.clicked.connect(self.summarize_requested.emit)
+        sh.addWidget(self.summary_info, 1)
+        sh.addWidget(self.btn_summary)
+        sl.addLayout(sh)
+        self.summary_view = QTextBrowser()
+        self.summary_view.setOpenLinks(False)
+        self.summary_view.anchorClicked.connect(self._anchor)
+        sl.addWidget(self.summary_view)
+        self.tabs.addTab(sum_box, "요약")
+
+        self.transcript = QTextBrowser()
+        self.transcript.setOpenLinks(False)
+        self.transcript.anchorClicked.connect(self._anchor)
+        self.tabs.addTab(self.transcript, "전체 기록")
+        split.addWidget(self.tabs)
+
+        memo_box = QWidget()
+        ml = QVBoxLayout(memo_box)
+        ml.setContentsMargins(0, 0, 0, 0)
+        mh = QHBoxLayout()
+        t = QLabel("메모")
+        t.setObjectName("SectionTitle")
+        self.btn_star = QPushButton("★ 지금 중요")
+        self.btn_star.setToolTip("현재 시각에 '★ 중요' 줄을 추가합니다 (Ctrl+Alt+B)")
+        self.btn_star.clicked.connect(lambda: self.add_bookmark())
+        mh.addWidget(t)
+        mh.addStretch(1)
+        mh.addWidget(self.btn_star)
+        ml.addLayout(mh)
+        self.memo = MemoEdit(clock=self.clock)
+        self.memo.timestamp_clicked.connect(self.play_requested.emit)
+        self.memo.memo_changed.connect(self._save_memo)
+        ml.addWidget(self.memo)
+        split.addWidget(memo_box)
+        split.setSizes([520, 300])
+        root.addWidget(split, 1)
+
+        sc = QShortcut(QKeySequence("Ctrl+S"), self)
+        sc.activated.connect(self._save_memo)
+
+        if session is not None:
+            self.memo.set_lines(session.memo)
+        self._render_summary()
+        self._render_transcript()
+
+        self._tick = QTimer(self)
+        self._tick.timeout.connect(self._on_tick)
+        self._tick.start(500)
+        self.set_mode(mode)
+        self._restore_geometry()
+        self.memo.setFocus()  # 제목 칸이 아니라 메모에 바로 쓸 수 있게
+
+    # ------------------------------------------------------------------ 창 위치
+    def _restore_geometry(self) -> None:
+        geo = self.settings.value(f"geometry_{'review' if self.mode == 'review' else 'live'}")
+        if geo is not None and self.restoreGeometry(geo):
+            if any(s.availableGeometry().intersects(self.frameGeometry()) for s in QGuiApplication.screens()):
+                return
+        scr = QGuiApplication.primaryScreen().availableGeometry()
+        w = 460
+        off = 30 if self.mode == "review" else 0
+        self.setGeometry(scr.right() - w - 16 - off, scr.top() + 40 + off, w, scr.height() - 120)
+
+    def save_geometry(self) -> None:
+        self.settings.setValue(f"geometry_{'review' if self.mode == 'review' else 'live'}", self.saveGeometry())
+        self.settings.sync()
+
+    def set_always_on_top(self, on: bool) -> None:
+        geo = self.geometry()
+        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, on)
+        self.setGeometry(geo)
+        self.show()
+
+    # ------------------------------------------------------------------ 상태
+    def set_mode(self, mode: str) -> None:
+        self.mode = mode
+        live = mode == "live"
+        self.rec.setVisible(live)
+        self.btn_pause.setVisible(live)
+        self.btn_end.setVisible(live)
+        self.btn_new.setVisible(mode == "ended")
+        self.btn_star.setVisible(live)
+        self.btn_summary.setText("지금 요약" if live else "요약 다시 만들기")
+        if mode == "review" and self.session is not None:
+            self.setWindowTitle(f"NPU 노트 — {self.session.title} (지난 기록)")
+            self.clock_label.setText(fmt_ts(self.session.duration))
+        elif mode == "ended":
+            self.status.setText("기록이 끝났습니다. 타임스탬프를 누르면 녹음을 들을 수 있습니다.")
+        self._update_summary_info()
+
+    def set_session(self, session: Session) -> None:
+        self.session = session
+        self.title.setText(session.title)
+        self._summary_text = session.summary
+        self._partial = None
+        self.memo.set_lines(session.memo)
+        self._dirty_transcript = True
+        self._render_summary()
+        self._render_transcript()
+        self.memo.setFocus()  # 창을 열면 바로 메모를 쓸 수 있게 (제목 칸이 아니라)
+
+    def set_status(self, text: str) -> None:
+        self.status.setText(text)
+
+    def set_paused(self, paused: bool) -> None:
+        self._paused = paused
+        self.btn_pause.setText("다시 시작" if paused else "일시정지")
+        self.rec.setText("❚❚ 일시정지" if paused else "● REC")
+
+    def _toggle_pause(self) -> None:
+        self.pause_toggled.emit(not self._paused)
+
+    def _on_tick(self) -> None:
+        if self.mode == "live":
+            t = self.clock()
+            if t is not None:
+                self.clock_label.setText(fmt_ts(t))
+            if not self._paused:  # REC 깜빡임
+                self.rec.setStyleSheet("color: #ff5f56;" if int(t or 0) % 2 == 0 else "color: #7a2e2a;")
+        if self._dirty_transcript and self.tabs.currentIndex() == 1:
+            self._render_transcript()
+        self._update_summary_info()
+
+    # ------------------------------------------------------------------ 기록 (전체 기록 탭)
+    def mark_transcript_dirty(self) -> None:
+        self._dirty_transcript = True
+
+    def set_partial(self, seg_id: int, speaker: str, text: str) -> None:
+        self._partial = (seg_id, speaker, text) if text else None
+        self._dirty_transcript = True
+
+    def clear_partial(self, seg_id: int) -> None:
+        if self._partial and self._partial[0] == seg_id:
+            self._partial = None
+            self._dirty_transcript = True
+
+    def _render_transcript(self) -> None:
+        self._dirty_transcript = False
+        if self.session is None:
+            return
+        sb = self.transcript.verticalScrollBar()
+        at_bottom = sb.value() >= sb.maximum() - 30
+        old = sb.value()
+        parts = []
+        for e in self.session.ordered_entries():
+            who = SPEAKER_LABEL.get(e.speaker, e.speaker)
+            who_color = "#78c8be" if e.speaker == "me" else "#8a93a3"
+            parts.append(
+                f"<p style='margin:0 0 9px 0'>"
+                f"<a href='t:{e.t0}' style='color:#7aa2f7;text-decoration:none'>{fmt_ts(e.t0)}</a>"
+                f"&nbsp;<span style='color:{who_color};font-size:12px'>{who}</span><br>"
+                f"<span style='color:#c5ccd6'>{html.escape(e.text)}</span>"
+                + (f"<br><span style='color:#ffffff;font-size:14px'>{html.escape(e.ko)}</span>" if e.ko else "")
+                + "</p>"
+            )
+        if self._partial is not None:
+            _, sp, text = self._partial
+            parts.append(f"<p style='margin:0'><span style='color:#6b7385'><i>{html.escape(text)} …</i></span></p>")
+        if not parts:
+            parts.append("<p style='color:#6b7385'>아직 인식된 내용이 없습니다.</p>")
+        self.transcript.setHtml("".join(parts))
+        sb.setValue(sb.maximum() if at_bottom else old)
+
+    # ------------------------------------------------------------------ 요약 탭
+    def set_summary(self, text: str, busy: bool | None = None, at: float | None = None) -> None:
+        self._summary_text = text
+        if busy is not None:
+            self._summary_busy = busy
+        if at is not None:
+            self._summary_at = fmt_ts(at)
+        self._render_summary()
+
+    def set_summary_busy(self, busy: bool) -> None:
+        self._summary_busy = busy
+        self.btn_summary.setEnabled(not busy)
+        self._update_summary_info()
+
+    def _render_summary(self) -> None:
+        sb = self.summary_view.verticalScrollBar()
+        old = sb.value()
+        if self._summary_text.strip():
+            self.summary_view.setMarkdown(_link_timestamps_md(self._summary_text))
+        else:
+            msg = ("요약은 내용이 조금 쌓이면 자동으로 만들어집니다 (약 1분마다 갱신)."
+                   if self.mode == "live" else "요약이 없습니다. '요약 다시 만들기' 를 눌러 보세요.")
+            self.summary_view.setHtml(f"<p style='color:#6b7385'>{msg}</p>")
+        sb.setValue(old)
+
+    next_summary_in: Callable[[], float | None] = staticmethod(lambda: None)
+
+    def _update_summary_info(self) -> None:
+        if self._summary_busy:
+            self.summary_info.setText("요약 정리 중…")
+            return
+        parts = []
+        if self._summary_at:
+            parts.append(f"{self._summary_at} 기준")
+        if self.mode == "live":
+            nxt = self.next_summary_in()
+            if nxt is not None:
+                parts.append(f"다음 갱신 약 {int(nxt)}초 뒤")
+        self.summary_info.setText(" · ".join(parts))
+
+    # ------------------------------------------------------------------ 재생
+    def set_playing(self, playing: bool) -> None:
+        self._playing = playing
+        self.player_bar.setVisible(playing)
+
+    def set_play_position(self, t: float) -> None:
+        self._play_pos = t
+        self.play_label.setText(f"▶ {fmt_ts(t)} 재생 중")
+
+    def _anchor(self, url: QUrl) -> None:
+        s = url.toString()
+        if s.startswith("t:"):
+            try:
+                self.play_requested.emit(max(0.0, float(s[2:]) - 1.0))
+            except ValueError:
+                pass
+
+    # ------------------------------------------------------------------ 메모
+    def add_bookmark(self, text: str = "★ 중요") -> None:
+        self.memo.add_line(text)
+
+    def _save_memo(self) -> None:
+        if self.session is not None:
+            self.session.set_memo(self.memo.lines())
+            self.memo_saved.emit()
+
+    def _title_changed(self) -> None:
+        if self.session is not None and self.title.text().strip():
+            self.session.title = self.title.text().strip()
+            self.session.save_meta()
+
+    def closeEvent(self, e) -> None:  # noqa: N802
+        self._save_memo()
+        self.save_geometry()
+        if self.mode == "review" or getattr(self, "quitting", False):
+            if self.mode == "review":
+                self.stop_requested.emit()
+            super().closeEvent(e)
+        else:
+            # 실시간 노트 창은 닫지 않고 숨긴다 (트레이·단축키로 다시 열기)
+            e.ignore()
+            self.hide()

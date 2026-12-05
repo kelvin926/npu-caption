@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# 모델·녹음·기록은 저장소에 넣지 않는다 (사용자 폴더 %USERPROFILE%\.npu-caption 에 생김)
+models/
+sessions/
+logs/
+*.log
+*.wav
+config.json
+glossary.txt
+
+# 편집기·OS
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini

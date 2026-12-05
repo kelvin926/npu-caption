@@ -1,0 +1,10 @@
+openvino-genai>=2026.5
+numpy
+PySide6-Essentials
+PyAudioWPatch
+soxr
+onnxruntime
+huggingface_hub
+comtypes
+pycaw
+psutil

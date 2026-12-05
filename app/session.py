@@ -1,0 +1,336 @@
+"""회의 한 번(세션)의 기록: 인식·번역 결과, 메모, 요약, 녹음.
+
+세션마다 폴더 하나 (~/.npu-caption/sessions/20261205_093000/):
+  meta.json          제목, 시작·종료 시각, 입력 장치
+  transcript.jsonl   인식·번역 결과 (추가만 하는 로그, 다시 읽으면 재구성)
+  memo.json          메모 [{t, text}]  (t = 녹음 시작 기준 초)
+  summary.md         최신 요약
+  audio.wav          녹음 (16 kHz mono, 세션 시각과 1:1 로 맞춰 무음 구간도 채운다)
+  notes.md           읽기용으로 정리한 회의록 (종료·내보내기 때 생성)
+"""
+from __future__ import annotations
+
+import json
+import threading
+import wave
+from dataclasses import asdict, dataclass, field
+from datetime import datetime
+from pathlib import Path
+
+import numpy as np
+
+from .config import SESSIONS_DIR
+
+SR = 16000
+
+
+def fmt_ts(sec: float) -> str:
+    sec = max(0, int(sec))
+    h, rem = divmod(sec, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h:d}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
+
+
+SPEAKER_LABEL = {"other": "상대", "me": "나"}
+
+
+@dataclass
+class Entry:
+    id: int
+    t0: float
+    t1: float
+    speaker: str
+    lang: str
+    text: str
+    ko: str = ""
+    merged_into: int | None = None  # 짧은 조각이 뒤 문장과 합쳐져 번역된 경우
+
+
+@dataclass
+class MemoLine:
+    t: float
+    text: str
+
+
+@dataclass
+class Session:
+    folder: Path
+    started: datetime
+    title: str = ""
+    source: str = ""
+    ended: str = ""
+    duration: float = 0.0
+    entries: dict[int, Entry] = field(default_factory=dict)
+    memo: list[MemoLine] = field(default_factory=list)
+    summary: str = ""
+    summary_at: float = 0.0  # 요약이 마지막으로 반영한 세션 시각
+    _lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
+
+    # ------------------------------------------------------------------ 생성/불러오기
+    @classmethod
+    def new(cls, source: str = "", root: Path = SESSIONS_DIR) -> "Session":
+        started = datetime.now()
+        folder = root / started.strftime("%Y%m%d_%H%M%S")
+        n = 1
+        while folder.exists():
+            n += 1
+            folder = root / f"{started:%Y%m%d_%H%M%S}_{n}"
+        folder.mkdir(parents=True)
+        s = cls(folder=folder, started=started, title=f"{started:%Y-%m-%d %H:%M} 회의", source=source)
+        s.save_meta()
+        return s
+
+    @classmethod
+    def load(cls, folder: Path) -> "Session":
+        folder = Path(folder)
+        meta = {}
+        if (folder / "meta.json").exists():
+            meta = json.loads((folder / "meta.json").read_text(encoding="utf-8"))
+        started = datetime.fromisoformat(meta["started"]) if "started" in meta else \
+            datetime.fromtimestamp(folder.stat().st_ctime)
+        s = cls(folder=folder, started=started, title=meta.get("title", folder.name), source=meta.get("source", ""),
+                ended=meta.get("ended", ""), duration=float(meta.get("duration", 0.0)))
+        tp = folder / "transcript.jsonl"
+        if tp.exists():
+            for line in tp.read_text(encoding="utf-8").splitlines():
+                try:
+                    ev = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                kind = ev.get("type")
+                if kind == "segment":
+                    s.entries[ev["id"]] = Entry(ev["id"], ev["t0"], ev["t1"], ev.get("speaker", "other"),
+                                                ev.get("lang", ""), ev["text"], ev.get("ko", ""))
+                elif kind == "translation" and ev["id"] in s.entries:
+                    s.entries[ev["id"]].ko = ev["ko"]
+                elif kind == "merge":
+                    for i in ev["ids"]:
+                        if i in s.entries:
+                            s.entries[i].merged_into = ev["into"]
+        mp = folder / "memo.json"
+        if mp.exists():
+            s.memo = [MemoLine(float(m["t"]), m["text"]) for m in json.loads(mp.read_text(encoding="utf-8"))]
+        sp = folder / "summary.md"
+        if sp.exists():
+            s.summary = sp.read_text(encoding="utf-8")
+        s.summary_at = float(meta.get("summary_at", 0.0))
+        if not s.duration and s.audio_path.exists():
+            s.duration = s.audio_seconds()
+        return s
+
+    # ------------------------------------------------------------------ 경로
+    @property
+    def audio_path(self) -> Path:
+        return self.folder / "audio.wav"
+
+    @property
+    def notes_path(self) -> Path:
+        return self.folder / "notes.md"
+
+    def audio_seconds(self) -> float:
+        p = self.audio_path
+        if not p.exists():
+            return 0.0
+        return max(0.0, (p.stat().st_size - 44) / 2 / SR)
+
+    # ------------------------------------------------------------------ 저장
+    def _append(self, obj: dict) -> None:
+        with self._lock, (self.folder / "transcript.jsonl").open("a", encoding="utf-8") as f:
+            f.write(json.dumps(obj, ensure_ascii=False) + "\n")
+
+    def save_meta(self) -> None:
+        meta = {"title": self.title, "started": self.started.isoformat(timespec="seconds"), "source": self.source,
+                "ended": self.ended, "duration": round(self.duration, 1), "summary_at": round(self.summary_at, 1)}
+        (self.folder / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    # ------------------------------------------------------------------ 인식·번역
+    def add_final(self, seg_id: int, text: str, lang: str, t0: float, t1: float, speaker: str = "other") -> None:
+        if not text:
+            return
+        with self._lock:
+            e = Entry(seg_id, round(t0, 2), round(t1, 2), speaker, lang, text)
+            self.entries[seg_id] = e
+            self._append({"type": "segment", **{k: v for k, v in asdict(e).items() if k != "merged_into"}})
+
+    def add_translation(self, seg_id: int, ko: str) -> None:
+        with self._lock:
+            if seg_id in self.entries:
+                self.entries[seg_id].ko = ko
+            self._append({"type": "translation", "id": seg_id, "ko": ko})
+
+    def merge(self, ids: list[int], into: int) -> None:
+        with self._lock:
+            for i in ids:
+                if i in self.entries:
+                    self.entries[i].merged_into = into
+            self._append({"type": "merge", "ids": list(ids), "into": into})
+
+    def ordered_entries(self) -> list[Entry]:
+        with self._lock:
+            return sorted(self.entries.values(), key=lambda e: (e.t0, e.id))
+
+    def new_lines(self, cursor: int, limit_chars: int = 6000) -> tuple[list[str], int]:
+        """요약용: 확정된 순서대로 cursor 이후 문장들을 '[mm:ss] 화자: 번역 (원문: …)' 으로. (줄들, 새 cursor)"""
+        with self._lock:
+            items = list(self.entries.values())[cursor:]
+        out, used, n = [], 0, 0
+        for e in items:
+            line = self._summary_line(e)
+            if out and used + len(line) > limit_chars:
+                break
+            out.append(line)
+            used += len(line) + 1
+            n += 1
+        return out, cursor + n
+
+    def lines_between(self, t_from: float, t_to: float) -> list[str]:
+        """요약용: [mm:ss] 화자: 번역 (원문: …)"""
+        return [self._summary_line(e) for e in self.ordered_entries() if t_from <= e.t0 < t_to]
+
+    @staticmethod
+    def _summary_line(e: "Entry") -> str:
+        # 번역을 앞에 두면 요약 모델이 한국어로 정리한다 (원문을 앞에 두면 영어 문장을 그대로 옮겨 적곤 했다).
+        # 원문은 잘못 들린 말·어색한 번역을 바로잡는 참고용으로 뒤에 붙인다.
+        line = f"[{fmt_ts(e.t0)}] {SPEAKER_LABEL.get(e.speaker, e.speaker)}: "
+        if e.ko and e.ko.strip() != e.text.strip():
+            return line + f"{e.ko} (원문: {e.text})"
+        return line + e.text
+
+    # ------------------------------------------------------------------ 메모·요약
+    def set_memo(self, lines: list[MemoLine]) -> None:
+        with self._lock:
+            self.memo = list(lines)
+            data = [{"t": round(m.t, 2), "text": m.text} for m in self.memo]
+            (self.folder / "memo.json").write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+
+    def memo_lines(self) -> list[str]:
+        return [f"[{fmt_ts(m.t) if m.t >= 0 else '--:--'}] {m.text}" for m in self.memo if m.text.strip()]
+
+    def set_summary(self, text: str, at: float) -> None:
+        with self._lock:
+            self.summary = text
+            self.summary_at = at
+            (self.folder / "summary.md").write_text(text, encoding="utf-8")
+            with (self.folder / "summary_history.jsonl").open("a", encoding="utf-8") as f:
+                f.write(json.dumps({"at": round(at, 1), "summary": text}, ensure_ascii=False) + "\n")
+            self.save_meta()
+
+    # ------------------------------------------------------------------ 종료·내보내기
+    def finish(self, duration: float) -> None:
+        self.duration = duration
+        self.ended = datetime.now().isoformat(timespec="seconds")
+        self.save_meta()
+
+    def export_markdown(self) -> Path:
+        with self._lock:
+            out = [f"# {self.title}", ""]
+            dur = fmt_ts(self.duration) if self.duration else ""
+            out.append(f"- 시작: {self.started:%Y-%m-%d %H:%M}" + (f" · 길이 {dur}" if dur else ""))
+            if self.source:
+                out.append(f"- 입력: {self.source}")
+            out.append("")
+            out += ["## 요약", "", self.summary.strip() or "(요약 없음)", ""]
+            memos = [m for m in self.memo if m.text.strip()]
+            out += ["## 메모", ""]
+            out += [f"- **[{fmt_ts(m.t) if m.t >= 0 else '--:--'}]** {m.text}" for m in memos] or ["(메모 없음)"]
+            out += ["", "## 전체 기록", ""]
+            for e in self.ordered_entries():
+                who = SPEAKER_LABEL.get(e.speaker, e.speaker)
+                out.append(f"**[{fmt_ts(e.t0)}] {who}** {e.text}  ")
+                if e.ko:
+                    out.append(f"→ {e.ko}")
+                out.append("")
+            self.notes_path.write_text("\n".join(out), encoding="utf-8")
+            return self.notes_path
+
+
+# ====================================================================== 녹음
+class _Track:
+    """한 입력(시스템 소리 또는 마이크)의 오디오 조각들. 시각이 거의 이어지면 빈틈 없이 붙인다."""
+
+    def __init__(self):
+        self.chunks: list[tuple[float, np.ndarray]] = []
+        self.next_t: float | None = None
+
+    def add(self, audio: np.ndarray, t_end: float) -> None:
+        start = t_end - audio.size / SR
+        if self.next_t is not None and abs(start - self.next_t) < 0.25:
+            start = self.next_t  # 콜백 시각의 흔들림은 무시하고 이어 붙인다
+        self.chunks.append((start, audio.astype(np.float32, copy=False)))
+        self.next_t = start + audio.size / SR
+
+    def take(self, w0: float, n: int) -> np.ndarray:
+        """[w0, w0 + n/SR) 구간을 꺼내고(없으면 0), 그 이전 조각은 버린다."""
+        out = np.zeros(n, np.float32)
+        w1 = w0 + n / SR
+        keep: list[tuple[float, np.ndarray]] = []
+        for start, x in self.chunks:
+            end = start + x.size / SR
+            if end <= w0:
+                continue
+            if start >= w1:
+                keep.append((start, x))
+                continue
+            i0 = int(round((start - w0) * SR))
+            a = max(0, -i0)
+            b = min(x.size, n - i0)
+            if b > a:
+                out[i0 + a:i0 + b] += x[a:b]
+            if end > w1:  # 남는 뒷부분은 다음에
+                cut = int(round((w1 - start) * SR))
+                keep.append((start + cut / SR, x[cut:]))
+        self.chunks = keep
+        return out
+
+
+class Recorder:
+    """여러 입력을 세션 시각에 맞춰 섞어서 audio.wav 로 쓴다. 파일 시각 = 세션 시각."""
+
+    def __init__(self, path: Path, clock, lag: float = 1.0):
+        self.path = path
+        self.clock = clock
+        self.lag = lag  # 늦게 도착하는 조각을 기다리는 여유
+        self._w = wave.open(str(path), "wb")
+        self._w.setnchannels(1)
+        self._w.setsampwidth(2)
+        self._w.setframerate(SR)
+        self._written = 0.0
+        self._tracks: dict[str, _Track] = {}
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._t = threading.Thread(target=self._loop, name="recorder", daemon=True)
+        self._t.start()
+
+    def add(self, source: str, audio: np.ndarray, t_end: float) -> None:
+        if audio.size == 0:
+            return
+        with self._lock:
+            self._tracks.setdefault(source, _Track()).add(audio, t_end)
+
+    def _flush_to(self, t: float) -> None:
+        with self._lock:
+            n = int((t - self._written) * SR)
+            if n <= 0 or self._w is None:
+                return
+            mix = np.zeros(n, np.float32)
+            for tr in self._tracks.values():
+                mix += tr.take(self._written, n)
+            self._written += n / SR
+            np.clip(mix, -1.0, 1.0, out=mix)
+            self._w.writeframes((mix * 32767).astype(np.int16).tobytes())
+
+    def _loop(self) -> None:
+        while not self._stop.wait(0.5):
+            try:
+                self._flush_to(self.clock() - self.lag)
+            except Exception:
+                pass
+
+    def close(self) -> None:
+        self._stop.set()
+        self._t.join(timeout=2.0)
+        self._flush_to(self.clock())
+        with self._lock:
+            if self._w is not None:
+                self._w.close()
+                self._w = None

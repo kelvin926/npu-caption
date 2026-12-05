@@ -1,0 +1,842 @@
+"""화면 모드의 전체 흐름: 모델 로딩 → 세션(기록) 시작/종료 → 자막·노트·요약·녹음·재생.
+
+작업 스레드에서 오는 일은 모두 Bridge 의 Signal 을 거쳐 UI 스레드에서 처리한다.
+"""
+from __future__ import annotations
+
+import os
+import sys
+import threading
+from dataclasses import fields
+
+from PySide6.QtCore import QObject, Qt, QTimer, Signal
+from PySide6.QtGui import QAction, QActionGroup, QIcon
+from PySide6.QtNetwork import QLocalServer
+from PySide6.QtWidgets import QApplication, QInputDialog, QMenu, QMessageBox, QSystemTrayIcon, QTabWidget
+
+from .config import IPC_NAME, LANGUAGES, SESSIONS_DIR, Config
+from .glossary import Glossary
+from .hotkeys import GlobalHotkeys
+from .icon import make_qicon
+from .overlay import CaptionOverlay
+from .panel import NotePanel
+from .pipeline import Events, Pipeline
+from .player import Player
+from .session import Recorder, Session, fmt_ts
+
+
+class Bridge(QObject):
+    status = Signal(str)
+    error = Signal(str)
+    partial = Signal(int, str, float, str)
+    final = Signal(int, str, str, float, float, str, bool)
+    translation = Signal(int, str, bool)
+    merged = Signal(list, int)
+    stats = Signal(int, int, float, float)
+    hotkey = Signal(str)
+    loaded = Signal()
+    load_failed = Signal(str)
+    summary_partial = Signal(str)
+    summary_done = Signal(str, float)
+    summary_state = Signal(bool)
+    play_pos = Signal(float)
+    play_state = Signal(bool)
+    capture_status = Signal(str)
+    file_done = Signal()
+    session_closed = Signal(str)  # notes.md 경로
+    sync = Signal(object)  # threading.Event — 앞서 보낸 신호가 모두 처리됐는지 확인용
+
+
+def make_icon(font_family: str) -> QIcon:
+    return make_qicon(font_family)  # 바로가기 아이콘(.ico)과 같은 그림 (app/icon.py)
+
+
+class App:
+    def __init__(self, args, cfg: Config):
+        self.args = args
+        self.cfg = cfg
+        self.qapp = QApplication.instance() or QApplication(sys.argv)
+        self.qapp.setQuitOnLastWindowClosed(False)
+        self.qapp.setApplicationName("NPU 실시간 자막")
+        self.icon = make_icon(cfg.font_family)
+        self.qapp.setWindowIcon(self.icon)
+
+        self.glossary = Glossary()
+        self.b = Bridge()
+        self.loaded = False
+        self.session: Session | None = None
+        self.closing: Session | None = None  # 기록 종료 후 남은 인식·번역을 받는 중인 세션
+        self._finish_thread: threading.Thread | None = None
+        self.recorder: Recorder | None = None
+        self.summary = None  # SummaryWorker
+        self.summarizer = None
+        self.first_id = 0  # 현재 세션의 첫 문장 번호 (이보다 작은 번호의 늦은 결과는 무시)
+        self.paused = False
+        self.finishing = False  # 기록 종료 후 마지막 정리 중
+        self.system_source = None
+        self.review_windows: list = []
+
+        self.pipe = Pipeline(cfg, Events(
+            status=self.b.status.emit, error=self.b.error.emit, partial=self.b.partial.emit,
+            final=self.b.final.emit, translation=self.b.translation.emit, merged=self.b.merged.emit,
+            stats=self.b.stats.emit,
+        ), self.glossary)
+        self.player = Player(on_position=self.b.play_pos.emit, on_state=self.b.play_state.emit)
+
+        self.overlay = CaptionOverlay(cfg)
+        self._build_menu()
+        self.panel = NotePanel(None, "live", clock=self._memo_clock, menu=self.menu)
+        self.panel.next_summary_in = self._next_summary_in
+        if cfg.panel_always_on_top:
+            self.panel.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
+        self._connect()
+        self._build_tray()
+        self._start_ipc()
+        self._start_hotkeys()
+
+        self.overlay.show()
+        if cfg.panel_enabled:
+            self.panel.show()
+        self.panel.set_status("모델을 준비하는 중입니다…")
+        threading.Thread(target=self._load, name="loader", daemon=True).start()
+        self.qapp.aboutToQuit.connect(self._on_quit)
+        self._debug_hooks()
+
+    # ================================================================== 로딩
+    def _load(self) -> None:
+        try:
+            self.pipe.load_models()
+            if self.cfg.summary_enabled:
+                from .summarizer import Summarizer, SummaryWorker
+
+                self.b.status.emit(f"요약 모델 준비 중… ({self.cfg.summary_device})")
+                self.summarizer = Summarizer(self.cfg, self.glossary)
+                self.summary = SummaryWorker(
+                    self.cfg, self.summarizer, self.pipe.clock,
+                    on_partial=self.b.summary_partial.emit, on_done=self.b.summary_done.emit,
+                    on_state=self.b.summary_state.emit, on_error=self.b.error.emit,
+                    yield_to=self.pipe.summary_should_wait,  # 번역·인식이 도는 동안 요약은 잠시 멈춘다
+                )
+            self.b.loaded.emit()
+        except Exception as e:  # noqa: BLE001
+            import traceback
+
+            traceback.print_exc()
+            self.b.load_failed.emit(f"시작 실패: {e}")
+
+    def _on_loaded(self) -> None:
+        self.loaded = True
+        self.pipe.start_workers()
+        self.a_session.setEnabled(True)
+        if self.cfg.auto_start or self.args.file:
+            self.start_session()
+        else:
+            self.overlay.set_status("준비 완료 · 메뉴에서 '기록 시작'", "paused")
+            self.panel.set_status("준비 완료. '새 기록 시작' 을 누르세요.")
+            self.panel.set_mode("ended")
+
+    # ================================================================== 세션
+    def _source_desc(self) -> str:
+        if self.args.file:
+            return f"파일: {os.path.basename(self.args.file)}"
+        return self.system_source.device_name if self.system_source else ""
+
+    def start_session(self) -> None:
+        if not self.loaded or self.session is not None or self.finishing:
+            return
+        self.player.stop()
+        self.first_id = self.pipe.reset_session()
+        self.pipe.reset_clock()
+        self.session = Session.new()
+        if self.cfg.record_audio:
+            self.recorder = Recorder(self.session.audio_path, self.pipe.clock)
+            self.pipe.recorder = self.recorder
+        if self.summary is not None:
+            self.summary.attach(self.session)
+            self.summary.start()
+        self.overlay.clear()
+        self.panel.set_session(self.session)
+        self.panel.set_mode("live")
+        self.panel.set_summary("", busy=False)
+        self.panel._summary_at = ""
+        self._attach_system()
+        if self.cfg.mic_enabled and not self.args.file:
+            self._attach_mic(True)
+        self.session.source = self._source_desc()
+        self.session.save_meta()
+        self.paused = False
+        self.pipe.set_paused(False)
+        self.a_pause.setChecked(False)
+        self.panel.set_paused(False)
+        self._refresh_session_action()
+        self._set_live_status()
+
+    def _attach_system(self) -> None:
+        from .audio_io import FileSource, SystemCapture
+
+        feed = self.pipe.feeder("other")
+        if self.args.file:
+            src = FileSource(self.args.file, feed, speed=self.args.speed, on_done=self.b.file_done.emit)
+        else:
+            src = SystemCapture(self.cfg.capture_mode, self.cfg.capture_app, feed, self.pipe.clock,
+                                on_status=self.b.capture_status.emit)
+        try:
+            self.pipe.attach_source("other", src)
+            self.system_source = src
+        except Exception as e:  # noqa: BLE001
+            self.b.error.emit(f"소리 입력을 열 수 없습니다: {e}")
+
+    def _attach_mic(self, on: bool) -> None:
+        from .audio_io import MicCapture
+
+        if not on:
+            self.pipe.detach_source("me")
+            return
+        try:
+            self.pipe.attach_source("me", MicCapture(self.pipe.feeder("me"), self.pipe.clock,
+                                                     on_status=self.b.capture_status.emit))
+        except Exception as e:  # noqa: BLE001
+            self.b.error.emit(f"마이크를 열 수 없습니다: {e}")
+
+    def end_session(self, final_summary: bool = True) -> None:
+        if self.session is None:
+            return
+        s = self.session
+        self.session = None
+        self.closing = s
+        self.panel.set_mode("ended")
+        self.panel.set_status("기록을 정리하는 중입니다 (남은 인식·번역과 마지막 요약)…")
+        self.overlay.set_status("기록 종료 · 정리 중…", "paused")
+        for sp in list(self.pipe.sources):
+            self.pipe.detach_source(sp)
+        self.system_source = None
+        self._refresh_session_action()
+        duration = self.pipe.clock()
+        self.finishing = True
+        self.panel.btn_new.setEnabled(False)
+
+        def finish():
+            self.pipe.wait_idle(30 if final_summary else 3)
+            # 파이프라인이 마지막으로 보낸 결과(번역 등)가 화면 스레드에서 세션에 반영될 때까지 기다린다
+            if threading.current_thread() is threading.main_thread():
+                self.qapp.processEvents()
+            else:
+                ev = threading.Event()
+                self.b.sync.emit(ev)
+                ev.wait(5.0)
+            if self.recorder is not None:
+                self.recorder.close()
+                self.pipe.recorder = None
+                self.recorder = None
+            if self.summary is not None:
+                self.summary.stop(abort=not final_summary)
+                if final_summary and (s.entries or s.memo_lines()):
+                    self.summary.session = s
+                    self.summary.run_once(final=True, at=duration)
+            s.finish(duration)
+            path = s.export_markdown()
+            self.b.session_closed.emit(str(path))
+
+        if final_summary:
+            self._finish_thread = threading.Thread(target=finish, name="finish-session", daemon=True)
+            self._finish_thread.start()
+        else:
+            finish()
+
+    def _on_session_closed(self, path: str) -> None:
+        self.finishing = False
+        self.closing = None
+        self.panel.btn_new.setEnabled(True)
+        self.panel.set_status(f"저장했습니다: {path}")
+        self.overlay.set_status("기록 종료됨 · 메뉴에서 새 기록 시작", "paused")
+        self.tray.showMessage("NPU 실시간 자막", "회의 기록을 저장했습니다. 노트 창에서 요약·메모·녹음을 볼 수 있습니다.",
+                              QSystemTrayIcon.MessageIcon.Information, 4000)
+
+    def _set_live_status(self) -> None:
+        name = self._source_desc()
+        mic = " + 마이크" if "me" in self.pipe.sources else ""
+        lang = LANGUAGES.get(self.cfg.source_language, self.cfg.source_language).split(" ")[0]
+        text = f"듣는 중 · {name}{mic} · {lang}"
+        self.overlay.set_status("일시정지됨" if self.paused else text, "paused" if self.paused else "live")
+        self.panel.set_status(text)
+
+    # ================================================================== 파이프라인 이벤트
+    def _connect(self) -> None:
+        b = self.b
+        b.status.connect(self._on_status)
+        b.error.connect(self._on_error)
+        b.capture_status.connect(self._on_capture_status)
+        b.partial.connect(self._on_partial)
+        b.final.connect(self._on_final)
+        b.translation.connect(self._on_translation)
+        b.merged.connect(self._on_merged)
+        b.stats.connect(self.overlay.set_stats)
+        b.loaded.connect(self._on_loaded)
+        b.load_failed.connect(self._on_load_failed)
+        b.summary_partial.connect(lambda t: self.panel.set_summary(t))
+        b.summary_done.connect(self._on_summary_done)
+        b.summary_state.connect(self.panel.set_summary_busy)
+        b.play_pos.connect(self.panel.set_play_position)
+        b.play_state.connect(self._on_play_state)
+        b.hotkey.connect(self._on_hotkey)
+        b.file_done.connect(self._on_file_done)
+        b.session_closed.connect(self._on_session_closed)
+        b.sync.connect(lambda ev: ev.set())
+
+        p = self.panel
+        p.play_requested.connect(self.play_at)
+        p.stop_requested.connect(self.player.stop)
+        p.summarize_requested.connect(self._summarize_now)
+        p.pause_toggled.connect(lambda v: self.a_pause.setChecked(v))
+        p.end_requested.connect(self._confirm_end)
+        p.new_requested.connect(self.start_session)
+
+    @property
+    def target(self) -> Session | None:
+        """파이프라인 결과를 받을 세션: 기록 중인 세션, 없으면 마무리 중인 세션."""
+        return self.session or self.closing
+
+    def _current(self, seg_id: int) -> bool:
+        return self.target is not None and seg_id >= self.first_id
+
+    def _on_summary_done(self, text: str, dt: float) -> None:
+        s = self.target or self.panel.session
+        self.panel.set_summary(text, at=s.summary_at if s is not None else self.pipe.clock())
+
+    def _on_status(self, msg: str) -> None:
+        if not self.loaded:
+            self.overlay.set_status(msg, "loading")
+        self.panel.set_status(msg)
+
+    def _on_error(self, msg: str) -> None:
+        print(f"[오류] {msg}", file=sys.stderr, flush=True)
+        self.overlay.set_status(msg, "error")
+        self.panel.set_status(msg)
+        QTimer.singleShot(6000, lambda: self._set_live_status() if self.session and self.overlay.state == "error" else None)
+
+    def _on_capture_status(self, msg: str) -> None:
+        self.panel.set_status(msg)
+        if self.session is not None:
+            QTimer.singleShot(100, self._set_live_status)
+
+    def _on_load_failed(self, msg: str) -> None:
+        self.overlay.set_status(msg, "error")
+        self.panel.set_status(msg + "\n설치(setup.ps1)가 끝났는지, 모델 폴더가 있는지 확인하세요.")
+
+    def _on_partial(self, i: int, text: str, t0: float, sp: str) -> None:
+        if not self._current(i):
+            return
+        self.overlay.on_partial(i, text, t0, sp)
+        self.panel.set_partial(i, sp, text)
+
+    def _on_final(self, i, text, lang, t0, t1, sp, will) -> None:
+        if not self._current(i):
+            return
+        self.overlay.on_final(i, text, lang, t0, t1, sp, will)
+        self.target.add_final(i, text, lang, t0, t1, sp)
+        self.panel.clear_partial(i)
+        self.panel.mark_transcript_dirty()
+
+    def _on_translation(self, i: int, text: str, done: bool) -> None:
+        if not self._current(i):
+            return
+        self.overlay.on_translation(i, text, done)
+        if done:
+            self.target.add_translation(i, text)
+            self.panel.mark_transcript_dirty()
+
+    def _on_merged(self, ids: list, into: int) -> None:
+        if not self._current(into):
+            return
+        self.overlay.on_merged(ids, into)
+        self.target.merge(ids, into)
+
+    def _on_file_done(self) -> None:
+        self.panel.set_status("파일 재생이 끝났습니다. 남은 처리 후 기록을 마무리합니다…")
+        QTimer.singleShot(int(self.cfg.min_silence_ms + 1500), lambda: self.end_session(final_summary=True))
+
+    # ================================================================== 요약·재생·메모
+    def _next_summary_in(self):
+        if self.summary is None or self.session is None:
+            return None
+        return self.summary.seconds_until_next()
+
+    def _summarize_now(self) -> None:
+        if self.summary is None:
+            QMessageBox.information(self.panel, "요약", "요약 기능이 꺼져 있습니다 (설정 → 일반).")
+            return
+        if self.session is not None:
+            self.summary.request_now()
+        elif self.panel.session is not None and not self.summary.busy:
+            s = self.panel.session
+            threading.Thread(target=self._resummarize, args=(s, self.b), daemon=True).start()
+
+    def _resummarize(self, s: Session, bridge: Bridge) -> None:
+        """끝난 세션이나 지난 기록의 요약을 처음부터 다시 만든다."""
+        from .summarizer import SummaryWorker
+
+        w = SummaryWorker(self.cfg, self.summarizer, lambda: s.duration or s.audio_seconds(),
+                          on_partial=bridge.summary_partial.emit, on_done=bridge.summary_done.emit,
+                          on_state=bridge.summary_state.emit, on_error=bridge.error.emit)
+        w.session = s
+        s.summary = ""
+        w.run_once(final=True)
+
+    def _memo_clock(self):
+        if self.session is not None and self.panel.mode == "live":
+            return self.pipe.clock()
+        if self.player.playing:
+            return self.player.position
+        return None
+
+    def play_at(self, t: float) -> None:
+        s = self.session or self.panel.session
+        if s is None or not s.audio_path.exists():
+            self.panel.set_status("녹음 파일이 없습니다 (설정에서 '녹음 저장' 이 꺼져 있었을 수 있습니다).")
+            return
+        src = self.system_source
+        if self.session is not None and src is not None and not getattr(src, "excludes_self", False):
+            self.pipe.suppress.add("other")  # 기본 루프백이면 재생 소리가 다시 받아 적히지 않게
+        self.player.play(s.audio_path, t)
+
+    def _on_play_state(self, playing: bool) -> None:
+        self.panel.set_playing(playing)
+        if not playing:
+            self.pipe.suppress.discard("other")
+
+    # ================================================================== 메뉴·트레이·단축키
+    def _act(self, text, slot=None, checkable=False, checked=False, hint=""):
+        a = QAction(text + (f"\t{hint.upper()}" if hint else ""), self.qapp)
+        a.setCheckable(checkable)
+        if checkable:
+            a.setChecked(checked)
+            a.toggled.connect(slot)
+        elif slot:
+            a.triggered.connect(slot)
+        return a
+
+    def _build_menu(self) -> None:
+        cfg = self.cfg
+        m = QMenu()
+        self.a_pause = self._act("일시정지", self._set_paused, True, False, cfg.hotkey_pause)
+        self.a_session = self._act("기록 종료", self._toggle_session)
+        self.a_session.setEnabled(False)
+        m.addAction(self.a_pause)
+        m.addAction(self.a_session)
+        m.addSeparator()
+        self.a_panel = self._act("노트 창 보이기", self._toggle_panel, hint=cfg.hotkey_panel)
+        self.a_hide = self._act("자막 숨기기", lambda v: self.overlay.setVisible(not v), True, False, cfg.hotkey_show)
+        self.a_click = self._act("자막 클릭 통과", self.overlay.set_click_through, True, False, cfg.hotkey_click_through)
+        self.overlay.toggled_click_through.connect(
+            lambda v: (self.a_click.blockSignals(True), self.a_click.setChecked(v), self.a_click.blockSignals(False)))
+        self.a_star = self._act("★ 중요 표시", lambda: self.panel.add_bookmark(), hint=cfg.hotkey_bookmark)
+        for a in (self.a_panel, self.a_hide, self.a_click, self.a_star):
+            m.addAction(a)
+        m.addSeparator()
+
+        self.m_input = m.addMenu("소리 입력")
+        self.m_input.aboutToShow.connect(self._fill_input_menu)
+        self.m_lang = m.addMenu("원문 언어")
+        g = QActionGroup(self.m_lang)
+        for code, name in LANGUAGES.items():
+            a = QAction(name, self.m_lang, checkable=True)
+            a.setChecked(code == cfg.source_language)
+            a.triggered.connect(lambda _=False, c=code: self._set_language(c))
+            g.addAction(a)
+            self.m_lang.addAction(a)
+
+        m_cap = m.addMenu("자막 모양")
+        self.a_src = self._act("원문 함께 보기", self.overlay.set_show_source, True, self.overlay.show_source)
+        m_cap.addAction(self.a_src)
+        m_op = m_cap.addMenu("배경 불투명도")
+        g2 = QActionGroup(m_op)
+        for pct in (20, 40, 60, 78, 90):
+            a = QAction(f"{pct}%", m_op, checkable=True)
+            a.setChecked(abs(self.overlay.opacity * 100 - pct) < 3)
+            a.triggered.connect(lambda _=False, v=pct / 100: self.overlay.set_opacity(v))
+            g2.addAction(a)
+            m_op.addAction(a)
+        m_cap.addAction(self._act("글자 크게 (Ctrl+휠)", lambda: self.overlay.scale_font(1.1)))
+        m_cap.addAction(self._act("글자 작게", lambda: self.overlay.scale_font(1 / 1.1)))
+        m_cap.addAction(self._act("자막 지우기", self.overlay.clear))
+        m.addSeparator()
+        m.addAction(self._act("지난 기록 열기…", self.open_review))
+        m.addAction(self._act("회의록 내보내기 (Markdown)", self._export))
+        m.addAction(self._act("기록 폴더 열기", self._open_folder))
+        m.addAction(self._act("용어집·설정…", self.open_settings))
+        m.addSeparator()
+        m.addAction(self._act("프로그램 종료", self._quit_app))
+        self.menu = m
+        self.overlay.menu = m
+
+    def _fill_input_menu(self) -> None:
+        m = self.m_input
+        m.clear()
+        g = QActionGroup(m)
+        a = QAction("PC 전체 소리 (이 프로그램 제외)", m, checkable=True)
+        a.setChecked(self.cfg.capture_mode != "app")
+        a.triggered.connect(lambda: self._set_capture("system", ""))
+        g.addAction(a)
+        m.addAction(a)
+        try:
+            from .winaudio import list_audio_apps
+
+            apps = list_audio_apps()
+        except Exception:
+            apps = []
+        if self.cfg.capture_mode == "app" and self.cfg.capture_app and \
+                all(a["exe"] != self.cfg.capture_app for a in apps):
+            from .winaudio import KNOWN_APPS
+
+            exe = self.cfg.capture_app  # 골라 둔 앱이 지금 꺼져 있어도 목록에 남겨 둔다 (켜지면 자동 연결)
+            apps.insert(0, {"name": KNOWN_APPS.get(exe, exe.removesuffix(".exe")), "exe": exe,
+                            "active": False, "off": True})
+        if apps:
+            m.addSeparator()
+        for app in apps:
+            label = f"{app['name']} 소리만" + ("  (꺼져 있음 · 켜지면 연결)" if app.get("off") else "") +                 ("  ♪" if app["active"] else "")
+            a = QAction(label, m, checkable=True)
+            a.setChecked(self.cfg.capture_mode == "app" and self.cfg.capture_app == app["exe"])
+            a.triggered.connect(lambda _=False, exe=app["exe"]: self._set_capture("app", exe))
+            g.addAction(a)
+            m.addAction(a)
+        m.addSeparator()
+        mic = QAction("내 마이크도 기록 ('나')", m, checkable=True)
+        mic.setChecked(self.cfg.mic_enabled)
+        mic.toggled.connect(self._set_mic)
+        m.addAction(mic)
+
+    def _set_capture(self, mode: str, exe: str) -> None:
+        self.cfg.capture_mode, self.cfg.capture_app = mode, exe
+        self.cfg.save()
+        if self.session is not None and not self.args.file:
+            self._attach_system()
+            self.session.source = self._source_desc()
+            self.session.save_meta()
+            self._set_live_status()
+
+    def _set_mic(self, on: bool) -> None:
+        self.cfg.mic_enabled = on
+        self.cfg.save()
+        if self.session is not None and not self.args.file:
+            self._attach_mic(on)
+            self._set_live_status()
+
+    def _set_language(self, code: str) -> None:
+        self.cfg.source_language = code
+        self.cfg.save()
+        self.pipe.set_language(code)
+        if self.session is not None:
+            self._set_live_status()
+
+    def _set_paused(self, v: bool) -> None:
+        self.paused = v
+        self.pipe.set_paused(v)
+        self.panel.set_paused(v)
+        if self.session is not None:
+            self._set_live_status()
+
+    def _toggle_session(self) -> None:
+        if self.session is not None:
+            self._confirm_end()
+        else:
+            self.start_session()
+
+    def _confirm_end(self) -> None:
+        if self.session is None:
+            return
+        r = QMessageBox.question(self.panel if self.panel.isVisible() else None, "기록 종료",
+                                 "기록을 끝내고 마지막 요약을 정리할까요?\n(녹음·메모·요약은 자동 저장됩니다)")
+        if r == QMessageBox.StandardButton.Yes:
+            self.end_session(final_summary=True)
+
+    def _refresh_session_action(self) -> None:
+        self.a_session.setText("기록 종료" if self.session is not None else "새 기록 시작")
+
+    def _toggle_panel(self) -> None:
+        if self.panel.isVisible() and self.panel.isActiveWindow():
+            self.panel.hide()
+        else:
+            self._show_panel()
+
+    def _show_panel(self) -> None:
+        if self.panel.isMinimized():
+            self.panel.showNormal()
+        self.panel.show()
+        self.panel.raise_()
+        self.panel.activateWindow()
+
+    # ---- 이미 실행 중일 때 다시 실행하면 (작업 표시줄 아이콘 등) 새로 띄우지 않고 이쪽에 알린다 (main.py)
+    def _start_ipc(self) -> None:
+        self.ipc = QLocalServer(self.qapp)
+        QLocalServer.removeServer(IPC_NAME)
+        if not self.ipc.listen(IPC_NAME):
+            print(f"[알림] 실행 중 알림 통로를 열지 못했습니다: {self.ipc.errorString()}", file=sys.stderr, flush=True)
+            return
+        self.ipc.newConnection.connect(self._on_ipc)
+
+    def _on_ipc(self) -> None:
+        while self.ipc.hasPendingConnections():
+            sock = self.ipc.nextPendingConnection()
+            cmd = ""
+            if sock.bytesAvailable() or sock.waitForReadyRead(1000):
+                cmd = bytes(sock.readAll()).decode("utf-8", "ignore").strip()
+            sock.disconnectFromServer()
+            sock.deleteLater()
+            if cmd == "quit":
+                self._quit_app()
+            else:
+                self._show_panel()
+
+    def _build_tray(self) -> None:
+        self.tray = QSystemTrayIcon(self.icon)
+        self.tray.setToolTip("NPU 실시간 자막")
+        self.tray.setContextMenu(self.menu)
+        self.tray.activated.connect(
+            lambda r: self._toggle_panel() if r == QSystemTrayIcon.ActivationReason.Trigger else None)
+        self.tray.show()
+
+    def _start_hotkeys(self) -> None:
+        c = self.cfg
+        self.hotkeys = GlobalHotkeys({
+            c.hotkey_click_through: lambda: self.b.hotkey.emit("click"),
+            c.hotkey_pause: lambda: self.b.hotkey.emit("pause"),
+            c.hotkey_show: lambda: self.b.hotkey.emit("hide"),
+            c.hotkey_bookmark: lambda: self.b.hotkey.emit("star"),
+            c.hotkey_panel: lambda: self.b.hotkey.emit("panel"),
+        }, on_error=self.b.error.emit)
+        self.hotkeys.start()
+
+    def _on_hotkey(self, k: str) -> None:
+        if k == "click":
+            self.a_click.toggle()
+        elif k == "pause":
+            self.a_pause.toggle()
+        elif k == "hide":
+            self.a_hide.toggle()
+        elif k == "star":
+            if self.session is not None:
+                self.panel.add_bookmark()
+                self.overlay.set_status(f"★ 중요 표시 ({fmt_ts(self.pipe.clock())})", "live")
+                QTimer.singleShot(2500, self._set_live_status)
+        elif k == "panel":
+            self._toggle_panel()
+
+    # ================================================================== 지난 기록·내보내기·설정
+    def open_review(self) -> None:
+        if not SESSIONS_DIR.exists():
+            QMessageBox.information(None, "지난 기록", "아직 저장된 기록이 없습니다.")
+            return
+        folders = sorted([p for p in SESSIONS_DIR.iterdir() if p.is_dir()], reverse=True)
+        items, paths = [], []
+        for f in folders:
+            try:
+                s = Session.load(f)
+            except Exception:
+                continue
+            if self.session is not None and f == self.session.folder:
+                continue
+            items.append(f"{s.title}  ·  {fmt_ts(s.duration)}  ·  문장 {len(s.entries)}개")
+            paths.append(f)
+        if not items:
+            QMessageBox.information(None, "지난 기록", "열 수 있는 지난 기록이 없습니다.")
+            return
+        item, ok = QInputDialog.getItem(None, "지난 기록 열기", "기록:", items, 0, False)
+        if not ok:
+            return
+        self._open_review_window(Session.load(paths[items.index(item)]))
+
+    def _open_review_window(self, s: Session) -> None:
+        rb = Bridge()
+        player = Player(on_position=rb.play_pos.emit, on_state=rb.play_state.emit)
+        win = NotePanel(s, "review", clock=lambda: player.position if player.playing else None)
+        win.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        win.play_requested.connect(lambda t: player.play(s.audio_path, t) if s.audio_path.exists()
+                                   else win.set_status("녹음 파일이 없습니다."))
+        win.stop_requested.connect(player.stop)
+        rb.play_pos.connect(win.set_play_position)
+        rb.play_state.connect(win.set_playing)
+        rb.summary_partial.connect(lambda t: win.set_summary(t))
+        rb.summary_done.connect(lambda t, dt: (win.set_summary(t), s.export_markdown()))
+        rb.summary_state.connect(win.set_summary_busy)
+        rb.error.connect(win.set_status)
+
+        def resummarize():
+            if self.summarizer is None:
+                win.set_status("요약 모델이 아직 준비되지 않았거나 꺼져 있습니다.")
+                return
+            threading.Thread(target=self._resummarize, args=(s, rb), daemon=True).start()
+
+        win.summarize_requested.connect(resummarize)
+        win.memo_saved.connect(s.export_markdown)
+        win._keep = (rb, player)  # 창이 살아 있는 동안 참조 유지
+        win.destroyed.connect(lambda: self.review_windows.remove(win) if win in self.review_windows else None)
+        self.review_windows.append(win)
+        win.show()
+
+    def _export(self) -> None:
+        s = self.session or self.panel.session
+        if s is None:
+            return
+        if self.panel.session is s:
+            s.set_memo(self.panel.memo.lines())
+        path = s.export_markdown()
+        os.startfile(path)
+
+    def _open_folder(self) -> None:
+        target = (self.session or self.panel.session).folder if (self.session or self.panel.session) else SESSIONS_DIR
+        target.mkdir(parents=True, exist_ok=True)
+        os.startfile(target)
+
+    def open_settings(self) -> None:
+        from .settings_dialog import SettingsDialog
+
+        dlg = SettingsDialog(self.cfg, self.glossary, self.panel if self.panel.isVisible() else None)
+        if not dlg.exec():
+            return
+        new = dlg.result_config()
+        old = Config(**{f.name: getattr(self.cfg, f.name) for f in fields(Config)})
+        self.glossary.save_text(dlg.glossary_text())
+        for f in fields(Config):  # 모든 부품이 같은 cfg 객체를 보므로 값만 바꿔 넣는다
+            setattr(self.cfg, f.name, getattr(new, f.name))
+        self.cfg.save()
+        self.overlay.set_opacity(self.cfg.overlay_opacity)
+        self.overlay.update()
+        if old.source_language != self.cfg.source_language:
+            self.pipe.set_language(self.cfg.source_language)
+        if old.panel_always_on_top != self.cfg.panel_always_on_top:
+            self.panel.set_always_on_top(self.cfg.panel_always_on_top)
+        if self.session is not None and not self.args.file:
+            if (old.capture_mode, old.capture_app) != (self.cfg.capture_mode, self.cfg.capture_app):
+                self._attach_system()
+            if old.mic_enabled != self.cfg.mic_enabled:
+                self._attach_mic(self.cfg.mic_enabled)
+            self._set_live_status()
+        changed_dev = (old.stt_device, old.mt_device, old.summary_device, old.mt_enabled, old.summary_enabled) != \
+            (self.cfg.stt_device, self.cfg.mt_device, self.cfg.summary_device, self.cfg.mt_enabled,
+             self.cfg.summary_enabled)
+        if changed_dev:
+            QMessageBox.information(self.panel, "설정", "장치·번역·요약 켜기/끄기 변경은 프로그램을 다시 시작하면 적용됩니다.")
+
+    # ================================================================== 종료
+    def _quit_app(self) -> None:
+        """프로그램을 끝낸다.
+
+        qapp.quit() 는 쓰지 않는다: Qt 6 의 quit() 는 먼저 모든 창을 닫아 보고, 닫기를 거부하는 창이 있으면
+        (노트 창은 닫으면 트레이로 숨는다) 종료를 취소해 버린다. exit() 는 창과 상관없이 이벤트 루프를 끝내고,
+        _on_quit(aboutToQuit) 에서 저장을 마친다.
+        """
+        self.panel.quitting = True
+        self.qapp.exit(0)
+
+    def _on_quit(self) -> None:
+        import faulthandler
+
+        from .proc import exit_log, exit_step, hard_exit, start_exit_watchdog
+
+        # 안전장치 (app/proc.py 참고): 정리하다 어딘가 걸려도 반드시 끝낸다.
+        # 1) 바깥 감시 프로세스: 30초 안에 안 끝나면 끝낸다 (네이티브 코드가 GIL 을 쥐고 멈춰도 동작)
+        # 2) 20초 뒤 스스로 끝내는 타이머, 18초 뒤 멈춘 위치(스택)를 logs/last_exit.txt 에 남김
+        exit_step("quit: start")
+        start_exit_watchdog(30.0)
+        try:
+            log = exit_log()
+            if log:
+                faulthandler.dump_traceback_later(18, exit=False, file=log)
+        except Exception:
+            pass
+        watchdog = threading.Timer(20.0, hard_exit, args=(3,))
+        watchdog.daemon = True
+        watchdog.start()
+        if os.environ.get("NPU_CAPTION_TEST_HANG_ON_QUIT"):  # 자동 테스트: GIL 을 쥔 채 멈추는 상황 흉내
+            import ctypes
+
+            exit_step("quit: test hang (GIL held)")
+            ctypes.PyDLL("kernel32").Sleep(120000)
+        self.overlay.save_settings()
+        self.panel._save_memo()
+        self.panel.save_geometry()
+        exit_step("quit: settings and memo saved")
+        self.hotkeys.stop()
+        self.player.stop()
+        exit_step("quit: hotkeys, player stopped")
+        if self.session is not None:
+            self.end_session(final_summary=False)  # 빨리 끝내기: 마지막 요약 없이 저장
+        elif self.summary is not None:
+            self.summary.stop()
+        t = self._finish_thread
+        if t is not None and t.is_alive():  # 마지막 요약 중에 끄면 요약은 멈추고 저장은 마친다
+            if self.summary is not None:
+                self.summary._abort = True
+            t.join(10.0)
+        exit_step("quit: session saved")
+        self.pipe.stop()
+        self.tray.hide()
+        exit_step("quit: done")
+
+    def _debug_hooks(self) -> None:
+        """자동 테스트용: 자막·노트 창을 주기적으로 이미지로 저장 / 일정 시간 뒤 종료."""
+        snap_dir = os.environ.get("NPU_CAPTION_SNAPSHOT_DIR")
+        if snap_dir:
+            os.makedirs(snap_dir, exist_ok=True)
+            n = {"i": 0}
+
+            def snap():
+                n["i"] += 1
+                self.overlay.grab().save(os.path.join(snap_dir, f"overlay_{n['i']:03d}.png"))
+                if self.panel.isVisible():
+                    self.panel.grab().save(os.path.join(snap_dir, f"panel_{n['i']:03d}.png"))
+
+            self._snap_timer = QTimer()
+            self._snap_timer.timeout.connect(snap)
+            self._snap_timer.start(int(float(os.environ.get("NPU_CAPTION_SNAPSHOT_EVERY", "5")) * 1000))
+        ui_after = os.environ.get("NPU_CAPTION_TEST_UI")
+        if ui_after and snap_dir:  # 지정한 시각에 설정 창·지난 기록 창을 열어 이미지로 저장
+            QTimer.singleShot(int(float(ui_after) * 1000), lambda: self._test_ui(snap_dir))
+        end_after = os.environ.get("NPU_CAPTION_TEST_END")
+        if end_after:  # 지정한 시각에 '기록 종료' (마지막 요약 포함) 흉내
+            QTimer.singleShot(int(float(end_after) * 1000), lambda: self.end_session(final_summary=True))
+        quit_after = os.environ.get("NPU_CAPTION_QUIT_AFTER")
+        if quit_after:
+            QTimer.singleShot(int(float(quit_after) * 1000), self._quit_app)
+        memo_test = os.environ.get("NPU_CAPTION_TEST_MEMO")
+        if memo_test:  # "초:내용|초:내용" — 지정한 시각에 메모 줄 입력 흉내
+            for item in memo_test.split("|"):
+                sec, _, text = item.partition(":")
+                QTimer.singleShot(int(float(sec) * 1000), lambda t=text: self._type_memo(t))
+
+    def _test_ui(self, snap_dir: str) -> None:
+        from .settings_dialog import SettingsDialog
+
+        dlg = SettingsDialog(self.cfg, self.glossary)
+        dlg.show()
+        tabs = dlg.findChild(QTabWidget)
+        for i in range(tabs.count()):
+            tabs.setCurrentIndex(i)
+            self.qapp.processEvents()
+            dlg.grab().save(os.path.join(snap_dir, f"settings_{i}.png"))
+        dlg.close()
+        folders = sorted([p for p in SESSIONS_DIR.iterdir() if p.is_dir()], reverse=True)
+        target = self.panel.session.folder if self.panel.session else (folders[0] if folders else None)
+        if target is None:
+            return
+        self._open_review_window(Session.load(target))
+        win = self.review_windows[-1]
+        self.qapp.processEvents()
+        win.grab().save(os.path.join(snap_dir, "review_summary.png"))
+        win.tabs.setCurrentIndex(1)
+        self.qapp.processEvents()
+        QTimer.singleShot(500, lambda: win.grab().save(os.path.join(snap_dir, "review_transcript.png")))
+
+    def _type_memo(self, text: str) -> None:
+        from PySide6.QtGui import QTextCursor
+
+        cur = self.panel.memo.textCursor()
+        cur.movePosition(QTextCursor.MoveOperation.End)
+        if self.panel.memo.document().lastBlock().text().strip():
+            cur.insertBlock()
+        cur.insertText(text)
+        self.panel.memo.setTextCursor(cur)
+
+    def run(self) -> int:
+        return self.qapp.exec()

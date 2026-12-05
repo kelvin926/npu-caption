@@ -1,0 +1,94 @@
+"""OpenVINO GenAI LLMPipeline 공용 래퍼.
+
+같은 모델·같은 장치를 번역과 요약이 함께 쓰면 한 번만 올리고 lock 으로 번갈아 쓴다.
+"""
+from __future__ import annotations
+
+import re
+import threading
+from typing import Callable, Sequence
+
+import openvino_genai as ov_genai
+
+from .config import CACHE_DIR, model_dir
+
+_THINK_RE = re.compile(r"<think>.*?</think>", re.S)
+_registry: dict[tuple, "LLM"] = {}
+_registry_lock = threading.Lock()
+
+
+def strip_think(text: str) -> str:
+    text = _THINK_RE.sub("", text)
+    if "<think>" in text:  # 아직 닫히지 않은 생각 블록 (스트리밍 중)
+        text = text.split("<think>", 1)[0]
+    return text.replace("</think>", "").strip()
+
+
+class LLM:
+    def __init__(self, model: str, device: str, max_prompt_len: int = 1024):
+        path = model_dir(model)
+        if not path.exists():
+            raise FileNotFoundError(f"LLM 모델이 없습니다: {path}\n먼저 setup.ps1 을 실행하세요.")
+        self.device = device
+        is_npu = device.upper().startswith("NPU")
+        tag = f"-p{max_prompt_len}" if is_npu and max_prompt_len != 1024 else ""
+        cache = CACHE_DIR / f"{path.name}-{device.replace('.', '_')}{tag}"
+        cache.mkdir(parents=True, exist_ok=True)
+        props: dict = {"CACHE_DIR": str(cache)}
+        if is_npu:
+            props.update({"MAX_PROMPT_LEN": max_prompt_len, "MIN_RESPONSE_LEN": 256})
+        if device.upper().startswith("GPU"):
+            # 내장 GPU 기본값(KV 캐시 int8 압축)에서는 긴 요약을 다시 쓸 때 숫자·시각이 깨지는 일이 있었다
+            # (예: "30%" → "3,000m", "[00:23]" → "[00关心]"). f16 으로 두면 속도는 같고 깨짐이 사라진다.
+            props["KV_CACHE_PRECISION"] = "f16"
+        self.pipe = ov_genai.LLMPipeline(str(path), device, **props)
+        self.tok = self.pipe.get_tokenizer()
+        self.lock = threading.Lock()
+
+    def chat(
+        self,
+        system: str,
+        user: str,
+        max_new_tokens: int = 256,
+        on_partial: Callable[[str], None] | None = None,
+        should_stop: Callable[[], bool] | None = None,
+        history: Sequence[tuple[str, str]] = (),
+    ) -> str:
+        """history: 앞선 (사용자, 도우미) 대화 쌍. 번역에서는 (앞 원문, 그 번역) 을 넣어 맥락으로 쓴다."""
+        messages = [{"role": "system", "content": system}]
+        for u, a in history:
+            messages += [{"role": "user", "content": u}, {"role": "assistant", "content": a}]
+        messages.append({"role": "user", "content": user})
+        prompt = self.tok.apply_chat_template(
+            messages, add_generation_prompt=True, extra_context={"enable_thinking": False}
+        )
+        gen = self.pipe.get_generation_config()
+        gen.max_new_tokens = max_new_tokens
+        gen.do_sample = False
+        gen.apply_chat_template = False
+        acc: list[str] = []
+
+        def streamer(sub: str):
+            acc.append(sub)
+            if on_partial:
+                partial = strip_think("".join(acc))
+                if partial:
+                    on_partial(partial)
+            if should_stop and should_stop():
+                return ov_genai.StreamingStatus.STOP
+            return ov_genai.StreamingStatus.RUNNING
+
+        use_streamer = on_partial is not None or should_stop is not None
+        with self.lock:
+            res = self.pipe.generate(prompt, gen, streamer=streamer if use_streamer else None)
+        out = res.texts[0] if hasattr(res, "texts") else str(res)
+        return strip_think(out)
+
+
+def get_llm(model: str, device: str, max_prompt_len: int = 1024) -> LLM:
+    is_npu = device.upper().startswith("NPU")
+    key = (model, device.upper(), max_prompt_len if is_npu else 0)
+    with _registry_lock:
+        if key not in _registry:
+            _registry[key] = LLM(model, device, max_prompt_len)
+        return _registry[key]
