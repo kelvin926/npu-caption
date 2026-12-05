@@ -49,7 +49,7 @@ def build_config(args) -> Config:
 
 # ====================================================================== 콘솔 모드
 def run_headless(args, cfg: Config) -> int:
-    from .audio_io import FileSource, SystemCapture
+    from .audio_io import FileSource, MicCapture, SystemCapture
     from .glossary import Glossary
     from .pipeline import Events, Pipeline
     from .session import Recorder, Session, fmt_ts
@@ -60,11 +60,11 @@ def run_headless(args, cfg: Config) -> int:
     t_seen: dict[int, float] = {}
     lags: list[float] = []
 
-    def on_final(i, text, lang, t0, t1, sp, will):
+    def on_final(i, text, lang, t0, t1, sp, will, person=0):
         if text:
-            session.add_final(i, text, lang, t0, t1, sp)
+            session.add_final(i, text, lang, t0, t1, sp, person)
             t_seen[i] = time.monotonic()
-            who = "나" if sp == "me" else "상대"
+            who = "나" if sp == "me" else (f"화자{person}" if person else "상대")
             print(f"[{fmt_ts(t0)}] #{i} {who} ({lang}) {text}", flush=True)
 
     first_seen: dict[int, float] = {}  # 합쳐 번역한 줄: 가장 앞 조각이 확정된 시각
@@ -117,13 +117,16 @@ def run_headless(args, cfg: Config) -> int:
     if worker:
         worker.attach(session)
         worker.start()
-    feed = pipe.feeder("other")
+    key = "room" if cfg.capture_mode == "mic" and not args.file else "other"  # 대면 모드: 마이크만
+    feed = pipe.feeder(key)
     if args.file:
         src = FileSource(args.file, feed, speed=args.speed, on_done=finished.set)
+    elif key == "room":
+        src = MicCapture(feed, pipe.clock, on_status=lambda m: print(f"[상태] {m}", flush=True))
     else:
         src = SystemCapture(cfg.capture_mode, cfg.capture_app, feed, pipe.clock,
                             on_status=lambda m: print(f"[상태] {m}", flush=True))
-    pipe.attach_source("other", src)
+    pipe.attach_source(key, src)
     print(f"[상태] 입력: {src.device_name}  (Ctrl+C 로 종료)", flush=True)
     try:
         while not finished.wait(0.2):
@@ -131,7 +134,7 @@ def run_headless(args, cfg: Config) -> int:
         time.sleep(cfg.min_silence_ms / 1000 + 0.5)
     except KeyboardInterrupt:
         pass
-    pipe.detach_source("other")
+    pipe.detach_source(key)
     pipe.wait_idle(120)
     duration = pipe.clock()
     if pipe.recorder is not None:

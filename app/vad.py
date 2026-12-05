@@ -50,15 +50,19 @@ class Segment:
     t_start: float  # 세션 시작 기준 초
     t_end: float
     final: bool
-    speaker: str = "other"  # "other" = PC 소리(상대), "me" = 내 마이크
+    speaker: str = "other"  # "other" = PC 소리(상대), "me" = 내 마이크, "room" = 마이크만(대면, 여러 사람)
     dropped: bool = False  # 중간 결과를 보여 줬지만 잡음으로 판정돼 버려진 문장
 
 
 class IdAllocator:
-    """여러 입력(시스템 소리·마이크)이 함께 쓰는 문장 번호."""
+    """여러 입력(시스템 소리·마이크)이 함께 쓰는 문장 번호.
 
-    def __init__(self, start: int = 1):
-        self._it = itertools.count(start)
+    step=2 이면 문장마다 번호를 둘씩 잡아 둔다: 한 문장 안에서 사람이 바뀌어 둘로 나누면 뒤쪽이 다음 번호를 쓴다
+    (자막 창이 번호 순서로 줄을 세우므로 나눈 뒤쪽도 바로 다음 자리에 온다)."""
+
+    def __init__(self, start: int = 1, step: int = 1):
+        self.step = step
+        self._it = itertools.count(start, step)
         self._lock = threading.Lock()
 
     def __call__(self) -> int:
@@ -69,7 +73,7 @@ class IdAllocator:
     def peek(self) -> int:
         """다음에 나갈 번호 (이보다 작은 번호는 이전 세션 것)."""
         with self._lock:
-            return getattr(self, "last", 0) + 1
+            return getattr(self, "last", 1 - self.step) + self.step
 
 
 class Segmenter:

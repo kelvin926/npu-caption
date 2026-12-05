@@ -5,6 +5,7 @@
 - 창 높이만큼 문장을 채워 보여 준다 (설정의 '표시할 문장 수' 로 줄일 수 있다).
 - 네 변·모서리 어디를 끌어도 크기가 바뀐다. 마우스를 올리면 위쪽에 조절 단추가 나타난다.
 - 문장을 더블클릭하면 그 문장(원문과 번역)을 복사한다.
+- 목소리로 두 사람 이상을 나눴으면 문장 앞에 사람마다 다른 색으로 '화자 1 · ' (또는 붙인 이름) 을 단다.
 """
 from __future__ import annotations
 
@@ -16,11 +17,13 @@ from dataclasses import dataclass
 
 from PySide6.QtCore import QPoint, QPointF, QRect, QSettings, Qt, QTimer, Signal
 from PySide6.QtGui import (
-    QColor, QCursor, QFont, QFontMetrics, QGuiApplication, QPainter, QPainterPath, QPen, QTextLayout, QTextOption,
+    QColor, QCursor, QFont, QFontMetrics, QFontMetricsF, QGuiApplication, QPainter, QPainterPath, QPen, QTextLayout,
+    QTextOption,
 )
 from PySide6.QtWidgets import QMenu, QToolTip, QWidget
 
 from .config import Config
+from .session import person_color, person_label
 
 MAX_ROWS = 500  # 화면 기록 (넘치면 오래된 것부터 지운다. 노트 창의 '전체 기록' 에는 모두 남는다)
 EDGE = 7  # 가장자리에서 이만큼 안쪽을 끌면 크기 조절
@@ -61,6 +64,7 @@ class Row:
     korean: bool = False  # 원문이 이미 한국어라 번역하지 않음 (번역 글꼴로 크게)
     no_mt: bool = False  # 번역하지 않는 문장 (번역 멈춤, 내 말 번역 끔 등)
     speaker: str = "other"
+    person: int = 0  # 목소리로 나눈 사람 (0 = 모름)
 
     def copy_text(self) -> str:
         return "\n".join(t for t in (self.source, self.target) if t)
@@ -93,6 +97,8 @@ class CaptionOverlay(QWidget):
         self._toast_until = 0.0
         self._drag_from: QPoint | None = None
         self._lines_cache: dict[tuple, tuple[list[tuple[str, float]], int]] = {}
+        self.names: dict[str, str] = {}  # 화자 이름 (노트 창에서 붙인 것)
+        self._people: set[int] = set()  # 이번 기록에서 나온 사람들 (두 사람 이상이면 이름표를 단다)
 
         self.setWindowTitle("NPU 실시간 자막")
         flags = Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool
@@ -186,7 +192,7 @@ class CaptionOverlay(QWidget):
         self.update()
 
     def on_final(self, seg_id: int, text: str, lang: str, t0: float, t1: float, speaker: str,
-                 will_translate: bool) -> None:
+                 will_translate: bool, person: int = 0) -> None:
         if speaker == "me" and not self.cfg.show_mic_in_overlay:
             return
         if not text:
@@ -198,6 +204,10 @@ class CaptionOverlay(QWidget):
         row.source = text
         row.partial = False
         row.speaker = speaker
+        row.person = person
+        if person > 0 and person not in self._people:
+            self._people.add(person)
+            self._lines_cache.clear()  # 두 번째 사람이 나오면 앞 문장들에도 이름표가 붙는다
         row.translating = will_translate
         row.korean = not will_translate and _korean(text, lang)
         row.no_mt = not will_translate and not row.korean
@@ -225,8 +235,22 @@ class CaptionOverlay(QWidget):
 
     def clear(self) -> None:
         self.rows.clear()
+        self._people.clear()
         self._anchor, self._offset = None, 0
         self.update()
+
+    def set_names(self, names: dict) -> None:
+        """화자 이름이 바뀌면 (노트 창에서 이름 붙이기) 자막의 이름표도 바꾼다."""
+        self.names = dict(names)
+        self.update()
+
+    def _label(self, row: Row) -> tuple[str, QColor] | None:
+        """문장 앞 이름표 ('화자 2 · ', 색): 두 사람 이상 나왔거나 이름을 붙인 사람만."""
+        if row.person <= 0 or row.speaker == "me":
+            return None
+        if len(self._people) < 2 and str(row.person) not in self.names:
+            return None
+        return person_label(row.person, self.names) + " · ", QColor(person_color(row.person))
 
     # ------------------------------------------------------------------ 모양 바꾸기 (단추·메뉴·설정 창)
     def _changed(self) -> None:
@@ -507,9 +531,22 @@ class CaptionOverlay(QWidget):
 
         last: 맨 아래(최신) 문장인지. 번역을 기다리는 앞 조각들("Um," "Well, if that is so abundant,")은
         뒤 문장과 함께 번역되므로 조각마다 '…' 줄을 두지 않는다 (자리만 차지해서)."""
-        mode = self.cfg.overlay_mode
         if row.korean:  # 한국어 원문은 번역 글꼴로 크게
-            return [(fonts["tgt"], colors["tgt"], row.source)] if row.source else []
+            blocks = [(fonts["tgt"], colors["tgt"], row.source)] if row.source else []
+        else:
+            blocks = self._foreign_blocks(row, fonts, colors, last)
+        if blocks and row.speaker == "me":  # 내 말은 앞에 '나' 를 붙이고 색을 달리한다
+            f0, _, t0 = blocks[0]
+            blocks[0] = (f0, C_ME, "나 · " + t0)
+        label = self._label(row) if blocks else None
+        if label is not None:  # 이름표 글자는 _draw_lines 가 사람 색으로 칠한다
+            f0, c0, t0 = blocks[0]
+            blocks[0] = (f0, c0, label[0] + t0)
+        return blocks
+
+    def _foreign_blocks(self, row: Row, fonts: dict, colors: dict, last: bool) -> list[tuple[QFont, QColor, str]]:
+        """번역할(또는 번역하지 않는) 외국어 문장: 표시 방식(원문+번역 / 번역만 / 원문만)에 따라."""
+        mode = self.cfg.overlay_mode
         src = []
         if row.source:
             src = [(fonts["src_i"] if row.partial else fonts["src"],
@@ -532,9 +569,6 @@ class CaptionOverlay(QWidget):
                 blocks = src  # 번역하지 않는 문장(번역 멈춤 등)은 원문이라도
         else:
             blocks = tgt + src if self.cfg.overlay_target_first else src + tgt
-        if blocks and row.speaker == "me":  # 내 말은 앞에 '나' 를 붙이고 색을 달리한다
-            f0, _, t0 = blocks[0]
-            blocks[0] = (f0, C_ME, "나 · " + t0)
         return blocks
 
     def _lines(self, font: QFont, text: str, width: int) -> tuple[list[tuple[str, float]], int]:
@@ -578,26 +612,41 @@ class CaptionOverlay(QWidget):
         return sum(hs) + self._gap_lines() * (len(hs) - 1)
 
     # ------------------------------------------------------------------ 그리기
-    def _draw_lines(self, p: QPainter, font: QFont, lines, x: int, y: int, color: QColor, alpha: float) -> None:
+    def _draw_lines(self, p: QPainter, font: QFont, lines, x: int, y: int, color: QColor, alpha: float,
+                    label: tuple[str, QColor] | None = None) -> None:
+        """label: 첫 줄 맨 앞의 이름표 글자와 그 색 (나머지 글은 color)."""
         outline = int(self.cfg.overlay_outline)
         c = QColor(color)
         c.setAlphaF(c.alphaF() * alpha)
+        pieces: list[tuple[str, QColor, float, float]] = []  # (글, 색, x, 기준선 y)
+        for n, (text, base) in enumerate(lines):
+            if n == 0 and label is not None and text.startswith(label[0]):
+                lc = QColor(label[1])
+                lc.setAlphaF(lc.alphaF() * alpha)
+                w = QFontMetricsF(font).horizontalAdvance(label[0])
+                pieces += [(label[0], lc, x, y + base), (text[len(label[0]):], c, x + w, y + base)]
+            else:
+                pieces.append((text, c, x, y + base))
         if outline > 0:  # 글자 테두리: 배경을 투명하게 해도 영상 위에서 읽히게
-            path = QPainterPath()
-            for text, base in lines:
-                path.addText(QPointF(x, y + base), font, text)
             pen = QPen(QColor(0, 0, 0, int(235 * alpha)), outline * 2.2)
             pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-            p.strokePath(path, pen)
-            p.fillPath(path, c)
+            paths = []
+            for text, col, px, py in pieces:
+                path = QPainterPath()
+                path.addText(QPointF(px, py), font, text)
+                paths.append((path, col))
+            for path, _ in paths:
+                p.strokePath(path, pen)
+            for path, col in paths:
+                p.fillPath(path, col)
             return
         p.setFont(font)
         shadow = QColor(0, 0, 0, int(170 * alpha))
-        for text, base in lines:
+        for text, col, px, py in pieces:
             p.setPen(shadow)
-            p.drawText(QPointF(x + 1, y + base + 1), text)
-            p.setPen(c)
-            p.drawText(QPointF(x, y + base), text)
+            p.drawText(QPointF(px + 1, py + 1), text)
+            p.setPen(col)
+            p.drawText(QPointF(px, py), text)
 
     def _draw_buttons(self, p: QPainter, right: int, top: int, h: int, font: QFont) -> int:
         """머리줄 오른쪽에 조절 단추들을 그리고, 가장 왼쪽 단추의 x 를 돌려준다."""
@@ -716,8 +765,9 @@ class CaptionOverlay(QWidget):
                 else:
                     alpha = 0.92
                 yy = y
-                for font, color, (lines, h) in laid:
-                    self._draw_lines(p, font, lines, body.left(), yy, color, alpha)
+                label = self._label(row)
+                for k, (font, color, (lines, h)) in enumerate(laid):
+                    self._draw_lines(p, font, lines, body.left(), yy, color, alpha, label if k == 0 else None)
                     yy += h + gap_lines
                 self._row_rects.append((QRect(body.left(), y, body.width(), total), ids[idx]))
                 first_idx = idx

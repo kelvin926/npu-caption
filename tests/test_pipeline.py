@@ -59,8 +59,9 @@ def seg(i: int, final: bool = True, speaker: str = "other", t: float | None = No
 
 
 class PipelineFlowTest(unittest.TestCase):
-    def make(self, script, **cfg_kw):
+    def make(self, script, diarizer=None, **cfg_kw):
         cfg = Config()
+        cfg.diarize = diarizer is not None  # 진짜 목소리 모델은 읽지 않는다 (가짜를 넣을 때만 켠다)
         for k, v in cfg_kw.items():
             setattr(cfg, k, v)
         self.finals, self.translations, self.merged, self.partials, self.shown = [], {}, [], [], []
@@ -74,7 +75,7 @@ class PipelineFlowTest(unittest.TestCase):
                     self.shown.append((i, t))
 
         ev = Events(
-            final=lambda i, t, lang, a, b, sp, will: self.finals.append((i, t, lang, sp, will)),
+            final=lambda i, t, lang, a, b, sp, will, person=0: self.finals.append((i, t, lang, sp, will)),
             translation=on_tr,
             merged=lambda ids, into: self.merged.append((list(ids), into)),
             partial=lambda i, t, ts, sp: self.partials.append((i, t)),
@@ -82,6 +83,7 @@ class PipelineFlowTest(unittest.TestCase):
         p = Pipeline(cfg, ev)
         p.stt = FakeSTT(script)
         p.translator = FakeTranslator()
+        p.diarizer, p._diarizer_tried = diarizer, True
         p.start_workers()
         return p
 

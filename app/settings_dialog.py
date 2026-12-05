@@ -70,7 +70,8 @@ class SettingsDialog(QDialog):
         v = QVBoxLayout(w)
         self.r_system = QRadioButton("PC 전체 소리 (이 프로그램 소리 제외)")
         self.r_app = QRadioButton("특정 앱 소리만")
-        (self.r_app if cfg.capture_mode == "app" else self.r_system).setChecked(True)
+        self.r_room = QRadioButton("마이크만 (대면 회의·강의실 — 노트북 마이크로 방 안의 여러 사람을 듣고 구분)")
+        {"app": self.r_app, "mic": self.r_room}.get(cfg.capture_mode, self.r_system).setChecked(True)
         v.addWidget(self.r_system)
         v.addWidget(self.r_app)
         h = QHBoxLayout()
@@ -88,6 +89,7 @@ class SettingsDialog(QDialog):
         hint.setObjectName("Muted")
         hint.setWordWrap(True)
         v.addWidget(hint)
+        v.addWidget(self.r_room)
         v.addSpacing(10)
         self.mic = QCheckBox("내 마이크도 기록 ('나' 로 표시)")
         self.mic.setChecked(cfg.mic_enabled)
@@ -102,6 +104,29 @@ class SettingsDialog(QDialog):
         hint2.setObjectName("Muted")
         hint2.setWordWrap(True)
         v.addWidget(hint2)
+        self.r_room.toggled.connect(lambda on: self.mic.setEnabled(not on))  # 대면 모드는 마이크가 주 입력
+        self.mic.setEnabled(not self.r_room.isChecked())
+        v.addSpacing(10)
+        self.dia = QCheckBox("목소리로 사람 구분 (자막·기록에 '화자 1, 2 …', 노트 창에서 이름 붙이기)")
+        self.dia.setChecked(cfg.diarize)
+        v.addWidget(self.dia)
+        h = QHBoxLayout()
+        h.addSpacing(22)
+        h.addWidget(QLabel("같은 사람으로 볼 기준"))
+        self.dia_th = QSpinBox()
+        self.dia_th.setRange(25, 75)
+        self.dia_th.setSingleStep(5)
+        self.dia_th.setValue(round(cfg.diarize_threshold * 100))
+        h.addWidget(self.dia_th)
+        h.addStretch(1)
+        v.addLayout(h)
+        hint3 = QLabel("PC 소리(유튜브 강연·세미나·줌·팀즈)와 '마이크만' 입력에 적용됩니다. 기본 45. "
+                       "한 사람을 여러 명으로 나누면 낮추고, 다른 사람을 한 사람으로 묶으면 높이세요.")
+        hint3.setObjectName("Muted")
+        hint3.setWordWrap(True)
+        v.addWidget(hint3)
+        self.dia.toggled.connect(self.dia_th.setEnabled)
+        self.dia_th.setEnabled(cfg.diarize)
         v.addStretch(1)
         tabs.addTab(w, "소리 입력")
         self._refresh_apps()
@@ -169,11 +194,14 @@ class SettingsDialog(QDialog):
         self.dev_stt = self._dev_combo(cfg.stt_device)
         self.dev_mt = self._dev_combo(cfg.mt_device)
         self.dev_sum = self._dev_combo(cfg.summary_device)
+        self.dev_dia = self._dev_combo(cfg.diarize_device)
         f.addRow("음성 인식", self.dev_stt)
         f.addRow("번역", self.dev_mt)
         f.addRow("요약", self.dev_sum)
+        f.addRow("사람 구분", self.dev_dia)
         note = QLabel("장치를 바꾸면 프로그램을 다시 시작해야 적용됩니다. NPU 는 처음 쓸 때 컴파일에 몇 분 걸립니다.\n"
-                      "기본값: 인식 = 내장 GPU (NPU 보다 6배 빠름), 번역 = NPU, 요약 = 내장 GPU.\n"
+                      "기본값: 인식 = 내장 GPU (NPU 보다 6배 빠름), 번역 = NPU, 요약 = 내장 GPU,\n"
+                      "사람 구분 = 내장 GPU (문장당 수십 ms).\n"
                       "인식과 번역을 둘 다 NPU 에 두면 서로 NPU 를 다퉈 말이 빠를 때 번역이 크게 밀립니다.")
         note.setObjectName("Muted")
         note.setWordWrap(True)
@@ -192,12 +220,12 @@ class SettingsDialog(QDialog):
         v.addWidget(self.gloss, 1)
         tabs.addTab(w, "용어집")
 
-        # 스타일시트를 입히면 위/아래 화살표가 빈 칸으로 보여서 숫자만 직접 적게 한다 (휠·방향키로도 바뀜)
-        for sb in self.findChildren(QAbstractSpinBox):
-            sb.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
-
         lay = QVBoxLayout(self)
         lay.addWidget(tabs)
+        # 스타일시트를 입히면 위/아래 화살표가 빈 칸으로 보여서 숫자만 직접 적게 한다 (휠·방향키로도 바뀜).
+        # 탭들이 이 창에 붙은 뒤에 찾아야 한다 (그 전에는 이 창의 자식이 아니라 하나도 안 찾아진다)
+        for sb in self.findChildren(QAbstractSpinBox):
+            sb.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
         bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
         bb.button(QDialogButtonBox.StandardButton.Save).setText("저장")
         bb.button(QDialogButtonBox.StandardButton.Cancel).setText("취소")
@@ -257,10 +285,15 @@ class SettingsDialog(QDialog):
             exe = self.app.currentText().strip().split(" ")[-1].strip("()")  # 직접 적은 이름
         c.capture_app = (exe or "").lower()
         # 앱을 고르지 않았으면 PC 전체 소리로
-        c.capture_mode = "app" if self.r_app.isChecked() and c.capture_app else "system"
+        if self.r_room.isChecked():
+            c.capture_mode = "mic"
+        else:
+            c.capture_mode = "app" if self.r_app.isChecked() and c.capture_app else "system"
         c.mic_enabled = self.mic.isChecked()
         c.mic_translate = self.mic_tr.isChecked()
         c.show_mic_in_overlay = self.mic_ov.isChecked()
+        c.diarize = self.dia.isChecked()
+        c.diarize_threshold = self.dia_th.value() / 100
         c.overlay_mode = self.mode.currentData()
         c.overlay_target_first = self.target_first.isChecked()
         c.overlay_lines = self.lines.value()
@@ -278,6 +311,7 @@ class SettingsDialog(QDialog):
         c.stt_device = self.dev_stt.currentText().strip()
         c.mt_device = self.dev_mt.currentText().strip()
         c.summary_device = self.dev_sum.currentText().strip()
+        c.diarize_device = self.dev_dia.currentText().strip()
         return c
 
     def glossary_text(self) -> str:

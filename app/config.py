@@ -31,6 +31,11 @@ IPC_NAME = "NpuCaption-" + (os.environ.get("USERNAME") or "user")
 VAD_URL = "https://raw.githubusercontent.com/snakers4/silero-vad/master/src/silero_vad/data/silero_vad.onnx"
 VAD_PATH = MODELS_DIR / "silero_vad.onnx"
 
+# 사람(화자) 구분용 목소리 특징 모델: WeSpeaker ResNet34-LM (VoxCeleb, Apache-2.0, ONNX 26MB)
+SPEAKER_REPO = "Wespeaker/wespeaker-voxceleb-resnet34-LM"
+SPEAKER_FILE = "voxceleb_resnet34_LM.onnx"
+SPEAKER_PATH = MODELS_DIR / "wespeaker-voxceleb-resnet34-LM" / SPEAKER_FILE
+
 # 메뉴에 보여 줄 원문 언어 (Whisper 언어 코드 → 표시 이름)
 LANGUAGES = {
     "en": "영어",
@@ -101,12 +106,21 @@ class Config:
     partial_interval_s: float = 1.2  # 말하는 도중 중간 결과 간격 (0 이면 끔)
 
     # --- 소리 입력 ---
-    capture_mode: str = "system"  # "system" = PC 전체 소리(이 앱 제외), "app" = 특정 앱만
+    # "system" = PC 전체 소리(이 앱 제외), "app" = 특정 앱만,
+    # "mic" = 마이크만 (대면 회의·강의실: 노트북 마이크로 방 안의 여러 사람을 듣는다)
+    capture_mode: str = "system"
     capture_app: str = ""  # capture_mode == "app" 일 때 실행 파일 이름 (예: zoom.exe)
     mic_enabled: bool = False  # 내 마이크도 기록 ('나' 로 표시)
     mic_translate: bool = True
     show_mic_in_overlay: bool = True
     record_audio: bool = True  # 타임스탬프 재생을 위해 녹음 저장
+
+    # --- 사람 구분 (화자 분리) ---
+    # PC 소리·마이크만 입력의 문장마다 목소리로 '화자 1, 2 …' 를 붙인다 (두 사람 이상 나오면 자막·기록에 표시)
+    diarize: bool = True
+    diarize_device: str = "GPU.0"  # 문장당 평균 30~40ms (CPU 는 몇 배 느리다)
+    diarize_threshold: float = 0.45  # 같은 사람으로 볼 목소리 유사도 (높이면 더 잘게, 낮추면 더 뭉뚱그려 나눈다)
+    diarize_max_people: int = 10  # 한꺼번에 기억하는 사람 수 (넘치면 오래 말이 없던 사람을 잊는다)
 
     # --- 자막 창 ---
     overlay_opacity: float = 0.78  # 배경 불투명도 (0~1)
@@ -161,7 +175,7 @@ class Config:
                 for key, value in data.items():
                     if key in known:
                         setattr(cfg, key, value)
-        for key in ("stt_device", "mt_device", "summary_device"):
+        for key in ("stt_device", "mt_device", "summary_device", "diarize_device"):
             setattr(cfg, key, _integrated_only(getattr(cfg, key)))
         return cfg
 

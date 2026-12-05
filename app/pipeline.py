@@ -1,6 +1,7 @@
 """소리 → 문장 분할 → 음성 인식 → 번역 을 스레드로 묶는 파이프라인.
 
-입력은 여러 개일 수 있다: "other"(PC 소리 = 상대) 와 "me"(내 마이크).
+입력은 여러 개일 수 있다: "other"(PC 소리 = 상대), "me"(내 마이크), "room"(마이크만: 대면 회의).
+"other"·"room" 은 문장마다 목소리로 사람을 나눠 화자 번호(1, 2, …; 0 = 모름)를 붙인다 (app/speakers.py).
 UI 와는 콜백(Events)으로만 연결되므로, 화면 없이(콘솔) 실행하거나 테스트하기 쉽다.
 """
 from __future__ import annotations
@@ -48,6 +49,8 @@ _ECHO_WINDOW_S = 4.0  # 마이크 문장이 이 시간 안의 PC 소리 문장�
 _ECHO_SIMILARITY = 0.6
 _MT_MERGE_MAX_CHARS = 420  # 번역이 밀렸을 때 대기 중인 문장들을 이 길이까지 합쳐 한 번에 번역
 _PARTIAL_GAP_WHILE_MT_S = 3.0  # 번역 중에는 중간 결과(NPU 를 같이 씀)를 이보다 자주 하지 않는다
+DIARIZE_SOURCES = ("other", "room")  # 여러 사람이 섞여 들리는 입력 (내 마이크 'me' 는 한 사람)
+_SR = 16000
 
 
 def looks_korean(text: str, lang: str) -> bool:
@@ -118,8 +121,10 @@ class Events:
     error: Callable[[str], None] = lambda msg: None
     # seg_id, 원문, 세션 시각, 화자("other"/"me")
     partial: Callable[[int, str, float, str], None] = lambda i, t, ts, sp: None
-    # seg_id, 원문, 언어, 시작, 끝, 화자, 번역 예정 여부 (원문이 "" 이면 그 문장은 버려짐)
-    final: Callable[[int, str, str, float, float, str, bool], None] = lambda i, t, lang, a, b, sp, tr: None
+    # seg_id, 원문, 언어, 시작, 끝, 입력("other"/"me"/"room"), 번역 예정 여부, 사람 번호(0 = 모름)
+    # (원문이 "" 이면 그 문장은 버려짐)
+    final: Callable[[int, str, str, float, float, str, bool, int], None] = \
+        lambda i, t, lang, a, b, sp, tr, person: None
     # seg_id, 번역문, 완료 여부 (스트리밍 중에는 False 로 여러 번 호출됨)
     translation: Callable[[int, str, bool], None] = lambda i, t, done: None
     # 짧은 조각 문장들(앞 id 들)이 뒤 문장(id)과 합쳐져 한 번에 번역됨
@@ -137,6 +142,7 @@ class _MTJob:
     append_to: int | None = None
     # 끝나지 않은 말을 기다리는 동안 먼저 보여 줄 임시 번역 (확정하지 않고, 맥락·기록에도 넣지 않는다)
     draft: bool = False
+    person: int = 0  # 말한 사람 (다른 사람 말과는 합쳐 번역하지 않는다)
 
     def target(self) -> int | None:
         return self.seg_ids[-1] if self.seg_ids else self.append_to
@@ -161,10 +167,12 @@ class Pipeline:
         self._pending_since = 0.0
         self._pending_last = 0.0
         self._pending_speaker = "other"
+        self._pending_person = 0
         self._carry_from: int | None = None  # 꼬리가 원래 들어 있던 문장 id
         self._done_tr: dict[int, str] = {}  # 최근 완료된 번역 (꼬리 번역을 이어 붙일 때)
         self._drafted: tuple[int, ...] = ()  # 임시 번역을 이미 띄운 대기 문장들
-        self._stt_ctx: dict[str, tuple[str, float]] = {}  # 화자별 마지막 인식 문장과 끝 시각 (Whisper 프롬프트용)
+        # 입력별 마지막 인식 문장, 끝 시각, 사람 (Whisper 프롬프트용)
+        self._stt_ctx: dict[str, tuple[str, float, int]] = {}
         self.mt_paused = False  # 번역만 잠시 멈춤 (받아 적기는 계속)
         self._recent_other: list[tuple[float, float, str]] = []  # 에코 판정용 PC 소리 문장
         self._last_stt = 0.0
@@ -174,8 +182,10 @@ class Pipeline:
         self._last_partial_at: dict[str, float] = {}
         self.stt = None
         self.translator = None
+        self.diarizer = None  # speakers.Diarizer (사람 구분)
+        self._diarizer_tried = False
         self.segmenters: dict[str, Segmenter] = {}
-        self._ids = IdAllocator()
+        self._ids = IdAllocator(step=2)  # 둘째 번호는 문장 안에서 사람이 바뀌어 나눌 때 뒤쪽에
         self._t0 = time.monotonic()
         self.sources: dict[str, object] = {}
         self.recorder = None  # session.Recorder (있으면 들어오는 소리를 모두 녹음)
@@ -200,6 +210,8 @@ class Pipeline:
         t0 = time.perf_counter()
         self.stt = SpeechRecognizer(self.cfg, self.glossary)
         self.ev.status(f"음성 인식 준비 완료 ({time.perf_counter() - t0:.0f}초)")
+        if self.cfg.diarize:
+            self.get_diarizer()
         if self.cfg.mt_enabled:
             from .translator import Translator
 
@@ -210,6 +222,26 @@ class Pipeline:
                 self.ev.status("번역 모델이 아직 없어 요약 모델로 대신 번역합니다 (setup.ps1 을 다시 실행하세요)")
             else:
                 self.ev.status(f"번역 준비 완료 ({time.perf_counter() - t0:.0f}초)")
+
+    def get_diarizer(self):
+        """사람 구분기 (처음 부를 때 한 번만 준비한다. 모델이 없거나 실패하면 None — 구분 없이 받아 적는다)."""
+        if self.diarizer is None and not self._diarizer_tried:
+            self._diarizer_tried = True
+            from .config import CACHE_DIR, SPEAKER_PATH
+
+            if not SPEAKER_PATH.exists():
+                self.ev.status("사람 구분 모델이 없어 화자 구분 없이 받아 적습니다 (setup.ps1 을 다시 실행하면 받습니다)")
+                return None
+            dev = self.cfg.diarize_device or "GPU.0"
+            try:
+                from .speakers import Diarizer, VoiceEmbedder
+
+                self.ev.status(f"사람 구분 모델 준비 중… ({dev})")
+                emb = VoiceEmbedder(SPEAKER_PATH, dev, CACHE_DIR / f"wespeaker-{dev.replace('.', '_')}")
+                self.diarizer = Diarizer(emb, self.cfg.diarize_max_people, self.cfg.diarize_threshold)
+            except Exception as e:  # noqa: BLE001
+                self.ev.status(f"사람 구분을 켜지 못했습니다 (구분 없이 받아 적습니다): {e}")
+        return self.diarizer
 
     def _make_segmenter(self, speaker: str) -> Segmenter:
         return Segmenter(
@@ -274,7 +306,10 @@ class Pipeline:
         self._stt_ctx = {}
         self._context = []
         self._recent_other = []
+        self._pending_person = 0
         self.segmenters = {}
+        if self.diarizer is not None:
+            self.diarizer.reset()  # 새 기록은 '화자 1' 부터
         return self._ids.peek()
 
     def stop(self) -> None:
@@ -350,7 +385,7 @@ class Pipeline:
                 if p is not None and p.seg_id == seg.seg_id:
                     del self._partials[seg.speaker]
             if seg.dropped:
-                self.ev.final(seg.seg_id, "", "", seg.t_start, seg.t_end, seg.speaker, False)
+                self.ev.final(seg.seg_id, "", "", seg.t_start, seg.t_end, seg.speaker, False, 0)
             else:
                 self._stt_q.put(seg)
         else:
@@ -394,22 +429,47 @@ class Pipeline:
                     return self._partials.pop(sp)
         return None
 
-    def _stt_context(self, seg: Segment) -> str:
-        """같은 사람이 바로 앞(1.5초 안)에서 한 말: Whisper 가 끊긴 말을 이어 받아 적게 프롬프트로 넘긴다."""
+    def _stt_context(self, seg: Segment, person: int | None = None) -> str:
+        """같은 사람이 바로 앞(1.5초 안)에서 한 말: Whisper 가 끊긴 말을 이어 받아 적게 프롬프트로 넘긴다.
+        person 이 None 이면 (중간 결과) 사람은 따지지 않는다."""
         prev = self._stt_ctx.get(seg.speaker)
-        if prev and -0.5 <= seg.t_start - prev[1] <= _CONTEXT_GAP_S:
+        if prev and -0.5 <= seg.t_start - prev[1] <= _CONTEXT_GAP_S and (person is None or prev[2] == person):
             return prev[0]
         return ""
 
+    def _diarize(self, seg: Segment) -> list[tuple[Segment, int]]:
+        """문장 → [(문장, 사람 번호)]. 문장 안에서 사람이 바뀌었으면 둘로 나눈다 (뒤쪽은 seg_id + 1)."""
+        if seg.speaker not in DIARIZE_SOURCES or not self.cfg.diarize:
+            return [(seg, 0)]
+        d = self.get_diarizer()
+        if d is None:
+            return [(seg, 0)]
+        try:
+            parts = d.process(seg.speaker, seg.audio)
+        except Exception as e:  # noqa: BLE001
+            self.ev.error(f"사람 구분 오류: {e}")
+            return [(seg, 0)]
+        if len(parts) < 2:
+            return [(seg, parts[0][1] if parts else 0)]
+        (cut, first), (_, second) = parts[0], parts[1]
+        t_cut = seg.t_start + cut / _SR
+        return [(Segment(seg.seg_id, seg.audio[:cut], seg.t_start, t_cut, True, seg.speaker), first),
+                (Segment(seg.seg_id + 1, seg.audio[cut:], t_cut, seg.t_end, True, seg.speaker), second)]
+
     def _transcribe(self, seg: Segment) -> None:
-        r = self.stt.transcribe(seg.audio, self._stt_context(seg))
         if seg.final:
-            self._last_stt = r.seconds
-        self.ev.stats(self._stt_q.qsize(), self._mt_q.qsize(), self._last_stt, self._last_mt)
-        if not seg.final:
-            if r.text:
-                self.ev.partial(seg.seg_id, r.text, seg.t_start, seg.speaker)
+            for part, person in self._diarize(seg):
+                self._transcribe_final(part, person)
             return
+        r = self.stt.transcribe(seg.audio, self._stt_context(seg))
+        self.ev.stats(self._stt_q.qsize(), self._mt_q.qsize(), self._last_stt, self._last_mt)
+        if r.text:
+            self.ev.partial(seg.seg_id, r.text, seg.t_start, seg.speaker)
+
+    def _transcribe_final(self, seg: Segment, person: int) -> None:
+        r = self.stt.transcribe(seg.audio, self._stt_context(seg, person))
+        self._last_stt = r.seconds
+        self.ev.stats(self._stt_q.qsize(), self._mt_q.qsize(), self._last_stt, self._last_mt)
         text = r.text
         if text and seg.speaker == "me" and self._is_echo(text, seg.t_start, seg.t_end):
             text = ""  # 스피커 소리가 마이크로 다시 들어온 것
@@ -417,22 +477,23 @@ class Pipeline:
             self._recent_other.append((seg.t_start, seg.t_end, text))
             self._recent_other = [x for x in self._recent_other if x[1] > seg.t_end - 30]
         if text:
-            self._stt_ctx[seg.speaker] = (text, seg.t_end)
+            self._stt_ctx[seg.speaker] = (text, seg.t_end, person)
         will_translate = bool(
             text and self.translator is not None and not self.mt_paused and not looks_korean(text, r.language)
             and (seg.speaker != "me" or self.cfg.mic_translate)
         )
-        self.ev.final(seg.seg_id, text, r.language, seg.t_start, seg.t_end, seg.speaker, will_translate)
+        self.ev.final(seg.seg_id, text, r.language, seg.t_start, seg.t_end, seg.speaker, will_translate, person)
         if not text:
             return
         if will_translate:
-            if self._pending and self._pending_speaker != seg.speaker:
+            if self._pending and (self._pending_speaker, self._pending_person) != (seg.speaker, person):
                 self._submit_pending()  # 다른 사람 말과는 합치지 않는다
             now = time.monotonic()
             if not self._pending:
                 self._pending_since = now
             self._pending.append((seg.seg_id, text))
             self._pending_speaker = seg.speaker
+            self._pending_person = person
             self._pending_last = now
             self._advance_pending()
         else:
@@ -459,7 +520,7 @@ class Pipeline:
         ids = [i for i, _ in self._pending if i is not None]
         speaker = self._pending_speaker
         carry = self._carry_from if not ids else None
-        self._mt_q.put(_MTJob(ids, head, speaker, carry))
+        self._mt_q.put(_MTJob(ids, head, speaker, carry, person=self._pending_person))
         self._pending = [(None, tail)]  # 꼬리는 마지막 문장 것: 다음 말과 합쳐 번역
         self._carry_from = ids[-1] if ids else self._carry_from
         self._pending_since = time.monotonic()
@@ -480,7 +541,7 @@ class Pipeline:
         carry = self._carry_from if not ids else None
         self._pending = []
         self._carry_from = None
-        self._mt_q.put(_MTJob(ids, text, self._pending_speaker, carry))
+        self._mt_q.put(_MTJob(ids, text, self._pending_speaker, carry, person=self._pending_person))
 
     def translation_busy(self) -> bool:
         """번역 중이거나 번역할 문장이 기다리는 중 (요약·중간 결과가 양보할 때 본다)."""
@@ -504,11 +565,13 @@ class Pipeline:
                 if not self._mt_q.queue:
                     break
                 nxt = self._mt_q.queue[0]
-                if nxt.draft or nxt.speaker != job.speaker or len(job.text) + len(nxt.text) + 1 > _MT_MERGE_MAX_CHARS:
+                if nxt.draft or (nxt.speaker, nxt.person) != (job.speaker, job.person) or \
+                        len(job.text) + len(nxt.text) + 1 > _MT_MERGE_MAX_CHARS:
                     break
                 self._mt_q.queue.popleft()
             ids = job.seg_ids + nxt.seg_ids
-            job = _MTJob(ids, job.text + " " + nxt.text, job.speaker, None if ids else job.append_to)
+            job = _MTJob(ids, job.text + " " + nxt.text, job.speaker, None if ids else job.append_to,
+                         person=job.person)
         return job
 
     def _check_pending(self) -> None:
@@ -530,7 +593,8 @@ class Pipeline:
             ids = self._pending_ids()
             if ids and ids != self._drafted:
                 self._drafted = ids
-                self._mt_q.put(_MTJob(list(ids), mark_cut(text), self._pending_speaker, draft=True))
+                self._mt_q.put(_MTJob(list(ids), mark_cut(text), self._pending_speaker, draft=True,
+                                      person=self._pending_person))
 
     def _pending_ids(self) -> tuple[int, ...]:
         return tuple(i for i, _ in self._pending if i is not None)

@@ -1,7 +1,7 @@
 """회의 한 번(세션)의 기록: 인식·번역 결과, 메모, 요약, 녹음.
 
 세션마다 폴더 하나 (~/.npu-caption/sessions/20261205_093000/):
-  meta.json          제목, 시작·종료 시각, 입력 장치
+  meta.json          제목, 시작·종료 시각, 입력 장치, 화자 이름 {"1": "김 교수"}
   transcript.jsonl   인식·번역 결과 (추가만 하는 로그, 다시 읽으면 재구성)
   memo.json          메모 [{t, text}]  (t = 녹음 시작 기준 초)
   summary.md         최신 요약
@@ -31,7 +31,20 @@ def fmt_ts(sec: float) -> str:
     return f"{h:d}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
 
 
-SPEAKER_LABEL = {"other": "상대", "me": "나"}
+SPEAKER_LABEL = {"other": "상대", "me": "나", "room": "참석자"}
+
+# 사람(화자)마다 쓰는 색: 어두운 배경에서 잘 보이고 서로 잘 구별되는 밝은 색
+PERSON_COLORS = ["#7FD8FF", "#FFB86B", "#A6F07A", "#FF9EC7", "#C9A7FF", "#FFE45C", "#6EE7D8", "#FF8A80"]
+
+
+def person_color(person: int) -> str:
+    return PERSON_COLORS[(person - 1) % len(PERSON_COLORS)] if person > 0 else "#8a93a3"
+
+
+def person_label(person: int, names: dict | None = None) -> str:
+    """사용자가 붙인 이름, 없으면 '화자 N'."""
+    name = (names or {}).get(str(person), "").strip()
+    return name or f"화자 {person}"
 
 
 @dataclass
@@ -44,6 +57,7 @@ class Entry:
     text: str
     ko: str = ""
     merged_into: int | None = None  # 짧은 조각이 뒤 문장과 합쳐져 번역된 경우
+    person: int = 0  # 목소리로 나눈 사람 번호 (0 = 모름 / 구분 안 함)
 
 
 @dataclass
@@ -64,6 +78,7 @@ class Session:
     memo: list[MemoLine] = field(default_factory=list)
     summary: str = ""
     summary_at: float = 0.0  # 요약이 마지막으로 반영한 세션 시각
+    speaker_names: dict[str, str] = field(default_factory=dict)  # 사람 번호(문자열) → 이름
     _lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
 
     # ------------------------------------------------------------------ 생성/불러오기
@@ -89,7 +104,8 @@ class Session:
         started = datetime.fromisoformat(meta["started"]) if "started" in meta else \
             datetime.fromtimestamp(folder.stat().st_ctime)
         s = cls(folder=folder, started=started, title=meta.get("title", folder.name), source=meta.get("source", ""),
-                ended=meta.get("ended", ""), duration=float(meta.get("duration", 0.0)))
+                ended=meta.get("ended", ""), duration=float(meta.get("duration", 0.0)),
+                speaker_names={str(k): str(v) for k, v in (meta.get("speakers") or {}).items() if str(v).strip()})
         tp = folder / "transcript.jsonl"
         if tp.exists():
             for line in tp.read_text(encoding="utf-8").splitlines():
@@ -100,7 +116,8 @@ class Session:
                 kind = ev.get("type")
                 if kind == "segment":
                     s.entries[ev["id"]] = Entry(ev["id"], ev["t0"], ev["t1"], ev.get("speaker", "other"),
-                                                ev.get("lang", ""), ev["text"], ev.get("ko", ""))
+                                                ev.get("lang", ""), ev["text"], ev.get("ko", ""),
+                                                person=int(ev.get("person", 0) or 0))
                 elif kind == "translation" and ev["id"] in s.entries:
                     s.entries[ev["id"]].ko = ev["ko"]
                 elif kind == "merge":
@@ -140,15 +157,17 @@ class Session:
 
     def save_meta(self) -> None:
         meta = {"title": self.title, "started": self.started.isoformat(timespec="seconds"), "source": self.source,
-                "ended": self.ended, "duration": round(self.duration, 1), "summary_at": round(self.summary_at, 1)}
+                "ended": self.ended, "duration": round(self.duration, 1), "summary_at": round(self.summary_at, 1),
+                "speakers": self.speaker_names}
         (self.folder / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
 
     # ------------------------------------------------------------------ 인식·번역
-    def add_final(self, seg_id: int, text: str, lang: str, t0: float, t1: float, speaker: str = "other") -> None:
+    def add_final(self, seg_id: int, text: str, lang: str, t0: float, t1: float, speaker: str = "other",
+                  person: int = 0) -> None:
         if not text:
             return
         with self._lock:
-            e = Entry(seg_id, round(t0, 2), round(t1, 2), speaker, lang, text)
+            e = Entry(seg_id, round(t0, 2), round(t1, 2), speaker, lang, text, person=person)
             self.entries[seg_id] = e
             self._append({"type": "segment", **{k: v for k, v in asdict(e).items() if k != "merged_into"}})
 
@@ -169,13 +188,51 @@ class Session:
         with self._lock:
             return sorted(self.entries.values(), key=lambda e: (e.t0, e.id))
 
+    # ------------------------------------------------------------------ 화자 (사람) 이름
+    def multi_people(self) -> bool:
+        """목소리로 두 사람 이상을 나눴는가 (한 사람뿐이면 '화자 1' 대신 예전처럼 '상대' 로 적는다)."""
+        with self._lock:
+            people = {e.person for e in self.entries.values() if e.person and e.speaker != "me"}
+        return len(people) >= 2
+
+    def who(self, e: Entry, multi: bool | None = None) -> str:
+        """기록·내보내기에 적을 말한 사람: 나 / 이름 / 화자 N / 상대."""
+        if e.speaker == "me":
+            return SPEAKER_LABEL["me"]
+        if e.person > 0:
+            if str(e.person) in self.speaker_names:
+                return person_label(e.person, self.speaker_names)
+            if multi if multi is not None else self.multi_people():
+                return person_label(e.person)
+        return SPEAKER_LABEL.get(e.speaker, e.speaker)
+
+    def people(self) -> list[tuple[int, int]]:
+        """[(사람 번호, 문장 수)] 번호 순."""
+        counts: dict[int, int] = {}
+        with self._lock:
+            for e in self.entries.values():
+                if e.person > 0 and e.speaker != "me":
+                    counts[e.person] = counts.get(e.person, 0) + 1
+        return sorted(counts.items())
+
+    def rename_speaker(self, person: int, name: str) -> None:
+        """화자 이름 붙이기 (빈 이름이면 '화자 N' 으로 되돌린다)."""
+        with self._lock:
+            name = " ".join(name.split())[:30]
+            if name:
+                self.speaker_names[str(person)] = name
+            else:
+                self.speaker_names.pop(str(person), None)
+            self.save_meta()
+
     def new_lines(self, cursor: int, limit_chars: int = 6000) -> tuple[list[str], int]:
         """요약용: 확정된 순서대로 cursor 이후 문장들을 '[mm:ss] 화자: 번역 (원문: …)' 으로. (줄들, 새 cursor)"""
         with self._lock:
             items = list(self.entries.values())[cursor:]
         out, used, n = [], 0, 0
+        multi = self.multi_people()
         for e in items:
-            line = self._summary_line(e)
+            line = self._summary_line(e, multi)
             if out and used + len(line) > limit_chars:
                 break
             out.append(line)
@@ -185,13 +242,13 @@ class Session:
 
     def lines_between(self, t_from: float, t_to: float) -> list[str]:
         """요약용: [mm:ss] 화자: 번역 (원문: …)"""
-        return [self._summary_line(e) for e in self.ordered_entries() if t_from <= e.t0 < t_to]
+        multi = self.multi_people()
+        return [self._summary_line(e, multi) for e in self.ordered_entries() if t_from <= e.t0 < t_to]
 
-    @staticmethod
-    def _summary_line(e: "Entry") -> str:
+    def _summary_line(self, e: "Entry", multi: bool | None = None) -> str:
         # 번역을 앞에 두면 요약 모델이 한국어로 정리한다 (원문을 앞에 두면 영어 문장을 그대로 옮겨 적곤 했다).
         # 원문은 잘못 들린 말·어색한 번역을 바로잡는 참고용으로 뒤에 붙인다.
-        line = f"[{fmt_ts(e.t0)}] {SPEAKER_LABEL.get(e.speaker, e.speaker)}: "
+        line = f"[{fmt_ts(e.t0)}] {self.who(e, multi)}: "
         if e.ko and e.ko.strip() != e.text.strip():
             return line + f"{e.ko} (원문: {e.text})"
         return line + e.text
@@ -233,9 +290,14 @@ class Session:
             memos = [m for m in self.memo if m.text.strip()]
             out += ["## 메모", ""]
             out += [f"- **[{fmt_ts(m.t) if m.t >= 0 else '--:--'}]** {m.text}" for m in memos] or ["(메모 없음)"]
+            people = self.people()
+            if len(people) >= 2 or self.speaker_names:
+                out += ["", "## 참석자 (목소리로 나눔)", ""]
+                out += [f"- {person_label(n, self.speaker_names)}: {c}문장" for n, c in people]
             out += ["", "## 전체 기록", ""]
+            multi = self.multi_people()
             for e in self.ordered_entries():
-                who = SPEAKER_LABEL.get(e.speaker, e.speaker)
+                who = self.who(e, multi)
                 out.append(f"**[{fmt_ts(e.t0)}] {who}** {e.text}  ")
                 if e.ko:
                     out.append(f"→ {e.ko}")
@@ -247,17 +309,18 @@ class Session:
         """내보내기용 줄: 합쳐 번역한 조각들은 한 줄로 (시작은 첫 조각, 원문은 이어 붙임)."""
         rows: list[dict] = []
         pending: dict[int, list[Entry]] = {}
+        multi = self.multi_people()
         for e in self.ordered_entries():
             if e.merged_into is not None and e.merged_into in self.entries:
                 pending.setdefault(e.merged_into, []).append(e)
                 continue
             parts = pending.pop(e.id, []) + [e]
-            row = {"t0": parts[0].t0, "t1": e.t1, "speaker": SPEAKER_LABEL.get(e.speaker, e.speaker),
+            row = {"t0": parts[0].t0, "t1": e.t1, "speaker": self.who(e, multi), "person": e.person,
                    "text": " ".join(p.text for p in parts).strip(), "ko": e.ko}
             rows.append(row)
         for into, parts in pending.items():  # 합칠 대상이 아직 없는 조각 (기록 중) 은 그대로
             for p in parts:
-                rows.append({"t0": p.t0, "t1": p.t1, "speaker": SPEAKER_LABEL.get(p.speaker, p.speaker),
+                rows.append({"t0": p.t0, "t1": p.t1, "speaker": self.who(p, multi), "person": p.person,
                              "text": p.text, "ko": p.ko})
         rows.sort(key=lambda r: r["t0"])
         return rows
@@ -275,7 +338,8 @@ class Session:
         return path
 
     def export_srt(self, path: Path | None = None, with_source: bool = True) -> Path:
-        """녹음(audio.wav)이나 원본 영상에 맞춰 볼 수 있는 자막 파일. 번역 아래 줄에 원문."""
+        """녹음(audio.wav)이나 원본 영상에 맞춰 볼 수 있는 자막 파일. 번역 아래 줄에 원문.
+        여러 사람을 나눴으면 첫 줄 앞에 [화자 1] 처럼 말한 사람을 붙인다."""
         def ts(sec: float) -> str:
             ms = int(round(max(0.0, sec) * 1000))
             h, ms = divmod(ms, 3_600_000)
@@ -285,10 +349,13 @@ class Session:
 
         path = path or self.folder / "subtitles.srt"
         out = []
+        tag = self.multi_people() or bool(self.speaker_names)
         for n, r in enumerate(self.lines_for_export(), 1):
             lines = [r["ko"]] if r["ko"] else []
             if with_source or not lines:
                 lines.append(r["text"])
+            if tag and (r["person"] or r["speaker"] == SPEAKER_LABEL["me"]):
+                lines[0] = f"[{r['speaker']}] {lines[0]}"
             out += [str(n), f"{ts(r['t0'])} --> {ts(max(r['t1'], r['t0'] + 0.8))}", *lines, ""]
         path.write_text("\n".join(out), encoding="utf-8")
         return path

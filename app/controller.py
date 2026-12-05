@@ -22,14 +22,14 @@ from .overlay import BG_COLORS, BOLD, MODES, OPACITY_STEPS, OUTLINES, TEXT_COLOR
 from .panel import NotePanel
 from .pipeline import Events, Pipeline
 from .player import Player
-from .session import Recorder, Session, fmt_ts
+from .session import Recorder, Session, fmt_ts, person_label
 
 
 class Bridge(QObject):
     status = Signal(str)
     error = Signal(str)
     partial = Signal(int, str, float, str)
-    final = Signal(int, str, str, float, float, str, bool)
+    final = Signal(int, str, str, float, float, str, bool, int)
     translation = Signal(int, str, bool)
     merged = Signal(list, int)
     stats = Signal(int, int, float, float)
@@ -144,10 +144,17 @@ class App:
             self.panel.set_mode("ended")
 
     # ================================================================== 세션
+    def _room_mode(self) -> bool:
+        """마이크만 듣는 대면 모드 (회의실·강의실: 노트북 마이크로 여러 사람)."""
+        return self.cfg.capture_mode == "mic" and not self.args.file
+
     def _source_desc(self) -> str:
         if self.args.file:
             return f"파일: {os.path.basename(self.args.file)}"
-        return self.system_source.device_name if self.system_source else ""
+        name = self.system_source.device_name if self.system_source else ""
+        if self._room_mode():
+            return "마이크 (대면)" + (f" · {name}" if name else "")
+        return name
 
     def start_session(self) -> None:
         if not self.loaded or self.session is not None or self.finishing:
@@ -163,13 +170,12 @@ class App:
             self.summary.attach(self.session)
             self.summary.start()
         self.overlay.clear()
+        self.overlay.set_names(self.session.speaker_names)
         self.panel.set_session(self.session)
         self.panel.set_mode("live")
         self.panel.set_summary("", busy=False)
         self.panel._summary_at = ""
-        self._attach_system()
-        if self.cfg.mic_enabled and not self.args.file:
-            self._attach_mic(True)
+        self._apply_inputs()
         self.session.source = self._source_desc()
         self.session.save_meta()
         self.paused = False
@@ -179,20 +185,34 @@ class App:
         self._refresh_session_action()
         self._set_live_status()
 
-    def _attach_system(self) -> None:
-        from .audio_io import FileSource, SystemCapture
+    def _apply_inputs(self) -> None:
+        """설정대로 입력을 붙인다: PC 소리(또는 대면 모드의 마이크) + 필요하면 내 마이크('나')."""
+        self._attach_system()
+        want_me = self.cfg.mic_enabled and not self._room_mode() and not self.args.file
+        if want_me != ("me" in self.pipe.sources):
+            self._attach_mic(want_me)
 
-        feed = self.pipe.feeder("other")
+    def _attach_system(self) -> None:
+        """주 입력: PC 소리("other") 또는 대면 모드의 마이크("room", 여러 사람을 목소리로 나눈다)."""
+        from .audio_io import FileSource, MicCapture, SystemCapture
+
+        room = self._room_mode()
+        key, unused = ("room", "other") if room else ("other", "room")
+        if unused in self.pipe.sources:
+            self.pipe.detach_source(unused)
+        feed = self.pipe.feeder(key)
         if self.args.file:
             src = FileSource(self.args.file, feed, speed=self.args.speed, on_done=self.b.file_done.emit)
+        elif room:
+            src = MicCapture(feed, self.pipe.clock, on_status=self.b.capture_status.emit)
         else:
             src = SystemCapture(self.cfg.capture_mode, self.cfg.capture_app, feed, self.pipe.clock,
                                 on_status=self.b.capture_status.emit)
         try:
-            self.pipe.attach_source("other", src)
+            self.pipe.attach_source(key, src)
             self.system_source = src
         except Exception as e:  # noqa: BLE001
-            self.b.error.emit(f"소리 입력을 열 수 없습니다: {e}")
+            self.b.error.emit(f"{'마이크를' if room else '소리 입력을'} 열 수 없습니다: {e}")
 
     def _attach_mic(self, on: bool) -> None:
         from .audio_io import MicCapture
@@ -298,6 +318,8 @@ class App:
         p.pause_toggled.connect(lambda v: self.a_pause.setChecked(v))
         p.end_requested.connect(self._confirm_end)
         p.new_requested.connect(self.start_session)
+        p.names_changed.connect(lambda: self.overlay.set_names(p.session.speaker_names) if p.session else None)
+        p.names_changed.connect(lambda: p.session.export_markdown() if p.session and p.mode != "live" else None)
 
     @property
     def target(self) -> Session | None:
@@ -337,11 +359,11 @@ class App:
         self.overlay.on_partial(i, text, t0, sp)
         self.panel.set_partial(i, sp, text)
 
-    def _on_final(self, i, text, lang, t0, t1, sp, will) -> None:
+    def _on_final(self, i, text, lang, t0, t1, sp, will, person=0) -> None:
         if not self._current(i):
             return
-        self.overlay.on_final(i, text, lang, t0, t1, sp, will)
-        self.target.add_final(i, text, lang, t0, t1, sp)
+        self.overlay.on_final(i, text, lang, t0, t1, sp, will, person)
+        self.target.add_final(i, text, lang, t0, t1, sp, person)
         self.panel.clear_partial(i)
         self.panel.mark_transcript_dirty()
 
@@ -404,13 +426,14 @@ class App:
             return
         src = self.system_source
         if self.session is not None and src is not None and not getattr(src, "excludes_self", False):
-            self.pipe.suppress.add("other")  # 기본 루프백이면 재생 소리가 다시 받아 적히지 않게
+            # 기본 루프백이면 재생 소리가 다시 받아 적히지 않게 (대면 모드는 마이크가 스피커 소리를 듣는다)
+            self.pipe.suppress.update(("other", "room"))
         self.player.play(s.audio_path, t)
 
     def _on_play_state(self, playing: bool) -> None:
         self.panel.set_playing(playing)
         if not playing:
-            self.pipe.suppress.discard("other")
+            self.pipe.suppress.difference_update(("other", "room"))
 
     # ================================================================== 메뉴·트레이·단축키
     def _act(self, text, slot=None, checkable=False, checked=False, hint=""):
@@ -440,7 +463,8 @@ class App:
         self.a_star = self._act("★ 중요 표시", lambda: self.panel.add_bookmark(), hint=cfg.hotkey_bookmark)
         self.a_mt = self._act("번역 잠시 멈춤 (받아 적기는 계속)", self._set_mt_paused, True, False, cfg.hotkey_mt_pause)
         self.a_mt.setEnabled(cfg.mt_enabled)
-        for a in (self.a_panel, self.a_hide, self.a_click, self.a_star, self.a_mt):
+        self.a_names = self._act("화자 이름 정하기…", self._rename_speakers)
+        for a in (self.a_panel, self.a_hide, self.a_click, self.a_star, self.a_mt, self.a_names):
             m.addAction(a)
         m.addSeparator()
 
@@ -526,8 +550,13 @@ class App:
         m.clear()
         g = QActionGroup(m)
         a = QAction("PC 전체 소리 (이 프로그램 제외)", m, checkable=True)
-        a.setChecked(self.cfg.capture_mode != "app")
+        a.setChecked(self.cfg.capture_mode not in ("app", "mic"))
         a.triggered.connect(lambda: self._set_capture("system", ""))
+        g.addAction(a)
+        m.addAction(a)
+        a = QAction("마이크만 (대면 회의·강의실, 여러 사람 구분)", m, checkable=True)
+        a.setChecked(self.cfg.capture_mode == "mic")
+        a.triggered.connect(lambda: self._set_capture("mic", self.cfg.capture_app))
         g.addAction(a)
         m.addAction(a)
         try:
@@ -555,14 +584,19 @@ class App:
         m.addSeparator()
         mic = QAction("내 마이크도 기록 ('나')", m, checkable=True)
         mic.setChecked(self.cfg.mic_enabled)
+        mic.setEnabled(self.cfg.capture_mode != "mic")  # 대면 모드는 마이크가 이미 주 입력
         mic.toggled.connect(self._set_mic)
         m.addAction(mic)
+        dia = QAction("목소리로 사람 구분 (화자 1, 2 …)", m, checkable=True)
+        dia.setChecked(self.cfg.diarize)
+        dia.toggled.connect(self._set_diarize)
+        m.addAction(dia)
 
     def _set_capture(self, mode: str, exe: str) -> None:
         self.cfg.capture_mode, self.cfg.capture_app = mode, exe
         self.cfg.save()
         if self.session is not None and not self.args.file:
-            self._attach_system()
+            self._apply_inputs()
             self.session.source = self._source_desc()
             self.session.save_meta()
             self._set_live_status()
@@ -571,8 +605,31 @@ class App:
         self.cfg.mic_enabled = on
         self.cfg.save()
         if self.session is not None and not self.args.file:
-            self._attach_mic(on)
+            self._apply_inputs()
             self._set_live_status()
+
+    def _set_diarize(self, on: bool) -> None:
+        self.cfg.diarize = on
+        self.cfg.save()
+        self.overlay.toast("목소리로 사람 구분 켬" if on else "사람 구분 끔", 2.5)
+
+    def _rename_speakers(self) -> None:
+        """메뉴 '화자 이름 정하기…': 지금까지 나온 사람 중 하나를 골라 이름을 붙인다."""
+        s = self.panel.session
+        if s is None:
+            QMessageBox.information(None, "화자 이름", "열린 기록이 없습니다.")
+            return
+        people = s.people()
+        if not people:
+            QMessageBox.information(self.panel if self.panel.isVisible() else None, "화자 이름",
+                                    "아직 목소리로 나눈 사람이 없습니다.\n두 사람 이상이 말하면 자막과 기록에 "
+                                    "'화자 1', '화자 2' 가 붙고, 여기서 이름을 바꿀 수 있습니다.")
+            return
+        items = [f"{person_label(n, s.speaker_names)}  ·  {c}문장" for n, c in people]
+        item, ok = QInputDialog.getItem(self.panel if self.panel.isVisible() else None, "화자 이름 정하기",
+                                        "이름을 붙일 사람:", items, 0, False)
+        if ok:
+            self.panel.rename_person(people[items.index(item)][0])
 
     def _set_language(self, code: str) -> None:
         self.cfg.source_language = code
@@ -777,6 +834,7 @@ class App:
         menu.addAction("이 기록 폴더 열기", lambda: os.startfile(s.folder))
         win.btn_menu.setMenu(menu)
         win.memo_saved.connect(s.export_markdown)
+        win.names_changed.connect(s.export_markdown)
         win._keep = (rb, player)  # 창이 살아 있는 동안 참조 유지
         win.destroyed.connect(lambda: self.review_windows.remove(win) if win in self.review_windows else None)
         self.review_windows.append(win)
@@ -835,14 +893,18 @@ class App:
         if old.panel_always_on_top != self.cfg.panel_always_on_top:
             self.panel.set_always_on_top(self.cfg.panel_always_on_top)
         if self.session is not None and not self.args.file:
-            if (old.capture_mode, old.capture_app) != (self.cfg.capture_mode, self.cfg.capture_app):
-                self._attach_system()
-            if old.mic_enabled != self.cfg.mic_enabled:
-                self._attach_mic(self.cfg.mic_enabled)
+            if (old.capture_mode, old.capture_app, old.mic_enabled) != \
+                    (self.cfg.capture_mode, self.cfg.capture_app, self.cfg.mic_enabled):
+                self._apply_inputs()
+                self.session.source = self._source_desc()
+                self.session.save_meta()
             self._set_live_status()
-        changed_dev = (old.stt_device, old.mt_device, old.summary_device, old.mt_enabled, old.summary_enabled) != \
+        if self.pipe.diarizer is not None:  # 사람 구분 기준은 지금 기록에도 바로
+            self.pipe.diarizer.configure(self.cfg.diarize_threshold, self.cfg.diarize_max_people)
+        changed_dev = (old.stt_device, old.mt_device, old.summary_device, old.mt_enabled, old.summary_enabled,
+                       old.diarize_device) != \
             (self.cfg.stt_device, self.cfg.mt_device, self.cfg.summary_device, self.cfg.mt_enabled,
-             self.cfg.summary_enabled)
+             self.cfg.summary_enabled, self.cfg.diarize_device)
         if changed_dev:
             QMessageBox.information(self.panel, "설정", "장치·번역·요약 켜기/끄기 변경은 프로그램을 다시 시작하면 적용됩니다.")
 

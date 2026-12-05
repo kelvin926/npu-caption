@@ -14,12 +14,12 @@ from typing import Callable
 from PySide6.QtCore import QSettings, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QGuiApplication, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
-    QHBoxLayout, QLabel, QLineEdit, QMenu, QPushButton, QSplitter, QTabWidget, QTextBrowser, QToolButton,
-    QVBoxLayout, QWidget,
+    QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMenu, QPushButton, QSplitter, QTabWidget, QTextBrowser,
+    QToolButton, QVBoxLayout, QWidget,
 )
 
 from .memo_edit import MemoEdit
-from .session import SPEAKER_LABEL, Session, fmt_ts
+from .session import Session, fmt_ts, person_color, person_label
 
 STYLE = """
 QWidget#NotePanel { background: #12151b; }
@@ -71,6 +71,7 @@ class NotePanel(QWidget):
     end_requested = Signal()
     new_requested = Signal()
     memo_saved = Signal()
+    names_changed = Signal()  # 화자 이름을 바꿈 (자막 창 이름표도 바꾸게)
 
     def __init__(self, session: Session | None, mode: str = "live",
                  clock: Callable[[], float | None] | None = None, menu: QMenu | None = None):
@@ -326,16 +327,25 @@ class NotePanel(QWidget):
 
         parts = []
         hits = 0
+        multi = self.session.multi_people()
+        names = self.session.speaker_names
         for e in self.session.ordered_entries():
             if pat is not None and not (pat.search(e.text) or pat.search(e.ko or "")):
                 continue
             hits += 1
-            who = SPEAKER_LABEL.get(e.speaker, e.speaker)
-            who_color = "#78c8be" if e.speaker == "me" else "#8a93a3"
+            who = html.escape(self.session.who(e, multi))
+            if e.speaker == "me":
+                who_html = f"<span style='color:#78c8be;font-size:12px'>{who}</span>"
+            elif e.person > 0 and (multi or str(e.person) in names):
+                # 누르면 이름 붙이기 (화자 1 → 김 교수)
+                who_html = (f"<a href='p:{e.person}' style='color:{person_color(e.person)};font-size:12px;"
+                            f"font-weight:600;text-decoration:none'>{who}</a>")
+            else:
+                who_html = f"<span style='color:#8a93a3;font-size:12px'>{who}</span>"
             parts.append(
                 f"<p style='margin:0 0 9px 0'>"
                 f"<a href='t:{e.t0}' style='color:#7aa2f7;text-decoration:none'>{fmt_ts(e.t0)}</a>"
-                f"&nbsp;<span style='color:{who_color};font-size:12px'>{who}</span><br>"
+                f"&nbsp;{who_html}<br>"
                 f"<span style='color:#c5ccd6'>{mark(e.text)}</span>"
                 + (f"<br><span style='color:#ffffff;font-size:14px'>{mark(e.ko)}</span>" if e.ko else "")
                 + "</p>"
@@ -343,6 +353,9 @@ class NotePanel(QWidget):
         if self._partial is not None and pat is None:
             _, sp, text = self._partial
             parts.append(f"<p style='margin:0'><span style='color:#6b7385'><i>{html.escape(text)} …</i></span></p>")
+        if multi and pat is None:
+            parts.insert(0, "<p style='color:#6b7385;font-size:12px'>목소리로 사람을 나눴습니다. "
+                            "'화자' 이름을 누르면 이름을 붙일 수 있습니다.</p>")
         if pat is not None:
             parts.insert(0, f"<p style='color:#8a93a3;font-size:12px'>‘{html.escape(query)}’ — {hits}개 문장</p>")
             at_bottom = False
@@ -408,6 +421,22 @@ class NotePanel(QWidget):
                 self.play_requested.emit(max(0.0, float(s[2:]) - 1.0))
             except ValueError:
                 pass
+        elif s.startswith("p:") and s[2:].isdigit():
+            self.rename_person(int(s[2:]))
+
+    def rename_person(self, person: int) -> None:
+        """화자 N 에 이름 붙이기 (이 기록의 자막·기록·내보내기에 모두 반영)."""
+        if self.session is None:
+            return
+        cur = self.session.speaker_names.get(str(person), "")
+        name, ok = QInputDialog.getText(self if self.isVisible() else None, "화자 이름",
+                                        f"화자 {person} 의 이름 (비워 두면 '화자 {person}'):", text=cur)
+        if not ok:
+            return
+        self.session.rename_speaker(person, name)
+        self.set_status(f"{person_label(person)} → {person_label(person, self.session.speaker_names)}")
+        self._render_transcript()
+        self.names_changed.emit()
 
     # ------------------------------------------------------------------ 메모
     def add_bookmark(self, text: str = "★ 중요") -> None:
