@@ -43,6 +43,12 @@ SPLIT_SIDE_S = 1.5  # 나눈 앞뒤가 각각 이 이상
 SPLIT_SIM = 0.25  # 앞쪽과 뒤쪽 평균 목소리가 이보다 다르면 (그리고 각 쪽은 고르면) 나눌 후보
 SPLIT_SIDE_SIM = 0.45  # 한쪽 안의 창들은 서로 이만큼은 비슷해야 (한 사람이어야) 한다
 SPLIT_NEW_S = 3.0  # 처음 듣는 목소리 쪽이 이보다 짧으면 나누지 않는다 (웃음·흉내·감탄을 새 사람으로 오해)
+# 대면 모드(노트북 마이크): 카페에서 두 사람이 3분 이야기한 녹음은 같은 사람끼리도 목소리 유사도가 0.3~0.5 로
+# 흩어져 (다른 사람과는 0.28 안팎), 기준(0.45) 아래면 곧 새 사람으로 만들던 방식으로는 9~13명이 됐다.
+# 마이크에서는 가장 닮은 사람과도 (기준 - 0.15) 보다 덜 닮고 2.5초 넘게 말했을 때만 새 사람으로 만들고,
+# 그 사이면 가장 닮은 사람으로 둔다. 잘못된 '화자 N' 이 쏟아지는 것보다 덜 나누는 편이 낫다.
+ROOM_NEW_GAP = 0.15
+ROOM_MIN_NEW_S = 2.5
 
 def _mel_banks() -> np.ndarray:
     """Kaldi(torchaudio.compliance.kaldi) 와 같은 삼각 mel 필터 (80 x 257, 마지막 나이퀴스트 칸은 0)."""
@@ -175,10 +181,16 @@ class SpeakerTracker:
     말한 사람을 잊고 새 사람에게는 새 번호를 준다. 번호를 돌려쓰면 '화자 3' 이 엉뚱한 사람이 되기 때문."""
 
     def __init__(self, match: float = MATCH, weak: float = WEAK, min_new_s: float = MIN_NEW_S,
-                 max_people: int = 10, numbers: Callable[[], int] | None = None):
+                 max_people: int = 10, numbers: Callable[[], int] | None = None,
+                 new_gap: float = 0.0):
         self.match, self.weak, self.min_new_s, self.max_people = match, weak, min_new_s, max_people
+        # 새 사람은 가장 닮은 사람과도 (match - new_gap) 보다 덜 닮았을 때만 (0 이면 그 사람이 아니면 곧 새 사람)
+        self.new_gap = new_gap
         self.people: list[_Person] = []
         self.last = 0
+        self.prev_last = 0  # last 바로 전 값 (undo 로 되돌릴 때)
+        self.created = 0  # 마지막 assign 이 새로 만든 사람 번호 (아니면 0)
+        self._added: _Person | None = None  # 마지막 assign 이 목소리를 보탠 사람
         self.next_num = 1
         self._numbers = numbers  # 새 번호를 주는 곳 (여러 입력이 번호를 나눠 쓸 때)
         self.turn = 0
@@ -203,17 +215,22 @@ class SpeakerTracker:
 
     def assign(self, e: np.ndarray | None, seconds: float) -> int:
         self.turn += 1
+        self.created = 0
+        self._added = None
         if e is None:  # 너무 짧아 목소리를 모름: 바로 앞 사람
             return self.last
         sims = self.scores(e)
         best = int(np.argmax(sims)) if sims else -1
         top = sims[best] if sims else -1.0
+        new_sim = self.match - max(0.0, self.new_gap)
         if top >= self.match:
             p = self.people[best]
             if seconds >= 1.0:  # 짧은 문장의 목소리는 중심을 흔들기만 한다
                 p.add(e, seconds)
-        elif seconds >= self.min_new_s:
+                self._added = p
+        elif seconds >= self.min_new_s and top < new_sim:
             p = self._new(e, seconds)
+            self.created = p.num
         elif best >= 0 and (top >= self.weak or self.last == 0):
             p = self.people[best]
         elif self.last:
@@ -221,8 +238,21 @@ class SpeakerTracker:
         else:
             return 0
         p.heard = self.turn
-        self.last = p.num
+        self.prev_last, self.last = self.last, p.num
         return p.num
+
+    def undo(self, person: int) -> None:
+        """마지막 assign 을 되돌린다: 그 문장은 받아 적어 보니 비었다 (잡음·음악)."""
+        if self.last != person:
+            return
+        if self.created == person and self.people and self.people[-1].num == person:
+            self.people.pop()
+        elif self._added is not None and self._added.recent:
+            self._added.recent.pop()
+            if self._added.recent:
+                self._added.centroid = _unit(np.mean(self._added.recent, axis=0))
+        self.last = self.prev_last if any(p.num == self.prev_last for p in self.people) else 0
+        self.created, self._added = 0, None
 
 
 def find_change(starts: list[int], embs: np.ndarray, win: int, n: int, side: int) -> tuple[int, float] | None:
@@ -300,8 +330,12 @@ class Diarizer:
     def _tracker(self, source: str) -> SpeakerTracker:
         t = self.trackers.get(source)
         if t is None:
-            t = self.trackers[source] = SpeakerTracker(match=self.match, max_people=self.max_people,
-                                                       numbers=self._number)
+            if source == "room":  # 노트북 마이크: 목소리 특징이 흐려 새 사람을 아껴 만든다 (ROOM_NEW_SIM 참고)
+                t = SpeakerTracker(match=self.match, max_people=self.max_people, numbers=self._number,
+                                   new_gap=ROOM_NEW_GAP, min_new_s=ROOM_MIN_NEW_S)
+            else:
+                t = SpeakerTracker(match=self.match, max_people=self.max_people, numbers=self._number)
+            self.trackers[source] = t
         return t
 
     def process(self, source: str, audio: np.ndarray) -> list[tuple[int, int]]:
@@ -346,6 +380,19 @@ class Diarizer:
         if known_r and sl[bl] < t.weak and c >= SPLIT_NEW_S * SAMPLE_RATE:
             return c, left, right
         return None
+
+    def discard(self, source: str, person: int) -> None:
+        """방금 person 으로 정한 문장이 받아 적어 보니 비었다 (잡음·음악·옆자리 소리).
+        그 목소리를 그 사람에게서 빼고, 그 문장으로 새로 만든 사람이면 없던 일로 한다 (번호도 돌려 쓴다:
+        글이 없으니 아직 어느 줄에도 그 번호가 붙지 않았다). 잡음마다 '화자 N' 이 늘어나던 것을 막는다."""
+        with self._lock:
+            t = self.trackers.get(source)
+            if t is None or not person:
+                return
+            created = t.created == person
+            t.undo(person)
+            if created and self._next_num - 1 == person and all(p.num != person for p in t.people):
+                self._next_num = person  # 번호도 돌려 다음 사람이 이 번호를 쓴다 (아직 아무 줄에도 안 붙었다)
 
     def count(self) -> int:
         """지금까지 나온 사람 수 (모든 입력, 잊은 사람 포함)."""

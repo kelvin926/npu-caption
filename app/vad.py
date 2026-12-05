@@ -54,6 +54,50 @@ class Segment:
     dropped: bool = False  # 중간 결과를 보여 줬지만 잡음으로 판정돼 버려진 문장
 
 
+def loudness(audio: np.ndarray) -> float:
+    """문장의 소리 크기 (dBFS): 50 ms 마다 잰 RMS 중 큰 쪽(90번째 백분위). 말소리의 크기를 보려는 것이라
+    문장 안의 쉼·무음 길이에 흔들리지 않게 평균 대신 큰 쪽을 쓴다."""
+    hop = SR // 20
+    n = audio.size // hop
+    if n == 0:
+        return -120.0
+    rms = np.sqrt(np.mean(np.square(audio[: n * hop].reshape(n, hop), dtype=np.float64), axis=1))
+    return float(20 * np.log10(np.percentile(rms, 90) + 1e-9))
+
+
+class LevelGate:
+    """대면(마이크만) 모드: 지금 대화보다 한참 작은 소리의 문장은 주변 소리로 보고 버린다.
+
+    카페에서 써 보니 옆자리 말소리·배경 음악도 말소리로 잡혀, Whisper 가 "감사합니다." 나 엉뚱한 영어 문장을
+    지어내고 사람 구분은 그때마다 새 '화자' 를 만들었다 (3분에 13명). 노트북 앞 사람들의 말은 -12 ~ -26 dB,
+    그런 구간은 -31 ~ -42 dB 였다. 받아 적힌 최근 문장들의 크기(큰 쪽 75%)를 기준으로, 그보다 margin_db
+    넘게 작으면 버린다. 처음 몇 문장은 기준이 없으니 그대로 받는다.
+    """
+
+    KEEP = 30  # 기준을 잡을 최근 문장 수
+    MIN_REF = 3  # 기준을 쓰기 시작할 문장 수
+
+    def __init__(self, margin_db: float = 12.0):
+        self.margin = margin_db
+        self.levels: deque[float] = deque(maxlen=self.KEEP)
+
+    def reference(self) -> float | None:
+        if len(self.levels) < self.MIN_REF:
+            return None
+        return float(np.percentile(list(self.levels), 75))
+
+    def accept(self, level: float) -> bool:
+        ref = self.reference()
+        return self.margin <= 0 or ref is None or level >= ref - self.margin
+
+    def add(self, level: float) -> None:
+        """받아 적힌(글이 나온) 문장의 크기를 기준에 보탠다."""
+        self.levels.append(level)
+
+    def reset(self) -> None:
+        self.levels.clear()
+
+
 class IdAllocator:
     """여러 입력(시스템 소리·마이크)이 함께 쓰는 문장 번호.
 

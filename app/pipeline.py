@@ -17,7 +17,7 @@ from typing import Callable
 import numpy as np
 
 from .config import VAD_PATH, Config
-from .vad import IdAllocator, Segment, Segmenter, SileroVAD
+from .vad import IdAllocator, LevelGate, Segment, Segmenter, SileroVAD, loudness
 
 _HANGUL = re.compile(r"[가-힣]")
 # 말하다 0.5초만 쉬어도 음성 인식 단위가 끊겨서 "An overwhelming amount of artificial intelligence" 처럼
@@ -184,6 +184,7 @@ class Pipeline:
         self.translator = None
         self.diarizer = None  # speakers.Diarizer (사람 구분)
         self._diarizer_tried = False
+        self._room_gate = LevelGate()  # 마이크만(대면) 모드: 대화보다 한참 작은 주변 소리 거르기
         self.segmenters: dict[str, Segmenter] = {}
         self._ids = IdAllocator(step=2)  # 둘째 번호는 문장 안에서 사람이 바뀌어 나눌 때 뒤쪽에
         self._t0 = time.monotonic()
@@ -308,6 +309,7 @@ class Pipeline:
         self._recent_other = []
         self._pending_person = 0
         self.segmenters = {}
+        self._room_gate.reset()
         if self.diarizer is not None:
             self.diarizer.reset()  # 새 기록은 '화자 1' 부터
         return self._ids.peek()
@@ -456,17 +458,39 @@ class Pipeline:
         return [(Segment(seg.seg_id, seg.audio[:cut], seg.t_start, t_cut, True, seg.speaker), first),
                 (Segment(seg.seg_id + 1, seg.audio[cut:], t_cut, seg.t_end, True, seg.speaker), second)]
 
+    def _background(self, seg: Segment) -> float | None:
+        """마이크만(대면) 모드에서 이 문장이 주변 소리면 None, 아니면 소리 크기(dB). 다른 입력은 거르지 않는다 (0.0)."""
+        if seg.speaker != "room" or self.cfg.room_gate_db <= 0:
+            return 0.0
+        level = loudness(seg.audio)
+        self._room_gate.margin = self.cfg.room_gate_db
+        return level if self._room_gate.accept(level) else None
+
     def _transcribe(self, seg: Segment) -> None:
+        level = self._background(seg)
         if seg.final:
-            for part, person in self._diarize(seg):
-                self._transcribe_final(part, person)
+            if level is None:  # 옆자리 말소리·음악: 받아 적지도, 사람으로 세지도 않는다 (떠 있던 중간 결과는 지운다)
+                self.ev.final(seg.seg_id, "", "", seg.t_start, seg.t_end, seg.speaker, False, 0)
+                return
+            parts = self._diarize(seg)
+            got = False
+            for part, person in parts:
+                text = self._transcribe_final(part, person)
+                got = got or bool(text)
+                if not text and person and len(parts) == 1 and self.diarizer is not None:
+                    self.diarizer.discard(seg.speaker, person)  # 잡음으로 새 '화자' 를 만들지 않게
+            if got and seg.speaker == "room":
+                self._room_gate.add(level)
+            return
+        if level is None:
             return
         r = self.stt.transcribe(seg.audio, self._stt_context(seg))
         self.ev.stats(self._stt_q.qsize(), self._mt_q.qsize(), self._last_stt, self._last_mt)
         if r.text:
             self.ev.partial(seg.seg_id, r.text, seg.t_start, seg.speaker)
 
-    def _transcribe_final(self, seg: Segment, person: int) -> None:
+    def _transcribe_final(self, seg: Segment, person: int) -> str:
+        """받아 적고 자막·번역으로 넘긴다. 받아 적은 글을 돌려준다 (잡음이면 "")."""
         r = self.stt.transcribe(seg.audio, self._stt_context(seg, person))
         self._last_stt = r.seconds
         self.ev.stats(self._stt_q.qsize(), self._mt_q.qsize(), self._last_stt, self._last_mt)
@@ -482,9 +506,10 @@ class Pipeline:
             text and self.translator is not None and not self.mt_paused and not looks_korean(text, r.language)
             and (seg.speaker != "me" or self.cfg.mic_translate)
         )
-        self.ev.final(seg.seg_id, text, r.language, seg.t_start, seg.t_end, seg.speaker, will_translate, person)
+        self.ev.final(seg.seg_id, text, r.language, seg.t_start, seg.t_end, seg.speaker, will_translate,
+                      person if text else 0)
         if not text:
-            return
+            return ""
         if will_translate:
             if self._pending and (self._pending_speaker, self._pending_person) != (seg.speaker, person):
                 self._submit_pending()  # 다른 사람 말과는 합치지 않는다
@@ -498,6 +523,7 @@ class Pipeline:
             self._advance_pending()
         else:
             self._submit_pending()  # 한국어 문장이 끼면 미뤄 둔 말은 바로 번역
+        return text
 
     def _pending_text(self) -> str:
         return " ".join(t for _, t in self._pending)

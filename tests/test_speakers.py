@@ -83,6 +83,21 @@ class TrackerTest(unittest.TestCase):
         self.assertIn(1, nums)  # 많이 말한 사람은 잊지 않는다
         self.assertIn(4, nums)
 
+    def test_room_mic_makes_new_people_sparingly(self):
+        # 노트북 마이크 (카페): 같은 사람끼리도 0.3~0.5 로 흐리다. 기준 0.45 아래라고 바로 새 사람을 만들지 않는다
+        v1 = voice(1)
+        u = voice(2) - float(voice(2) @ v1) * v1
+        blurred = 0.38 * v1 + np.sqrt(1 - 0.38 ** 2) * u / np.linalg.norm(u)  # 사람 1 과 유사도 0.38
+        plain = SpeakerTracker()
+        plain.assign(v1, 3.0)
+        self.assertEqual(plain.assign(blurred, 3.0), 2)  # PC 소리: 지금처럼 새 사람
+        room = SpeakerTracker(new_gap=0.15, min_new_s=2.5)
+        self.assertEqual(room.assign(v1, 3.0), 1)
+        self.assertEqual(room.assign(blurred, 3.0), 1)  # 가장 닮은 사람으로
+        self.assertEqual(room.assign(voice(3), 2.0), 1)  # 확실히 다른 목소리라도 짧으면 (2.5초 미만)
+        self.assertEqual(room.assign(voice(3), 3.0), 2)
+        self.assertEqual(len(room.people), 2)
+
     def test_find_change_between_two_voices(self):
         n = 8 * SAMPLE_RATE
         starts = list(range(0, n - WIN_SAMPLES + 1, HOP_SAMPLES))
@@ -118,6 +133,23 @@ class DiarizerTest(unittest.TestCase):
         d.reset()  # 새 기록은 '화자 1' 부터
         self.assertEqual(d.process("other", speech((2, 3))), [(3 * SAMPLE_RATE, 1)])
 
+    def test_empty_sentence_undoes_its_person(self):
+        d = Diarizer(FakeEmbedder())
+        d.process("room", speech((1, 3)))
+        self.assertEqual(d.process("room", speech((4, 3))), [(3 * SAMPLE_RATE, 2)])
+        d.discard("room", 2)  # 받아 적어 보니 잡음: '화자 2' 는 없던 일
+        self.assertEqual((d.count(), len(d.trackers["room"].people), d.trackers["room"].last), (1, 1, 1))
+        self.assertEqual(d.process("room", speech((5, 3))), [(3 * SAMPLE_RATE, 2)])  # 번호 2 를 다시 쓴다
+        p1 = d.trackers["room"].people[0]
+        n = len(p1.recent)
+        d.process("room", speech((1, 3)))
+        self.assertEqual(len(p1.recent), n + 1)
+        d.discard("room", 1)  # 아는 사람에게 보탠 잡음 목소리도 뺀다
+        self.assertEqual(len(p1.recent), n)
+        d.discard("room", 9)  # 엉뚱한 번호는 무시
+        d.discard("other", 1)
+        self.assertEqual(d.count(), 2)
+
     def test_id_allocator_keeps_room_for_split(self):
         a = IdAllocator(step=2)
         self.assertEqual(a.peek(), 1)
@@ -150,10 +182,14 @@ class FakeDiarizer:
     def __init__(self, plan):
         self.plan = plan  # seg_id -> [(끝 샘플, 사람)]
         self.calls: list[str] = []
+        self.discarded: list[tuple[str, int]] = []
 
     def process(self, source, audio):
         self.calls.append(source)
         return self.plan.get(int(audio[0]), [(len(audio), 1)])
+
+    def discard(self, source, person):
+        self.discarded.append((source, person))
 
     def reset(self):
         pass
@@ -229,6 +265,29 @@ class PipelinePersonTest(unittest.TestCase):
         self.assertEqual(self.finals[9][1:3], ("room", 1))
         self.assertEqual(p.diarizer.calls, ["room"])
         self.assertIn(9, self.translations)  # 대면 모드 말은 '내 말 번역' 설정과 상관없이 번역
+
+    def test_room_background_is_dropped_before_diarizing(self):
+        def room(i, amp):  # 첫 샘플은 문장 번호 (FakeSTT 용), 나머지는 소리 크기
+            a = np.full(16000, amp, np.float32)
+            a[0] = i
+            return seg(i, "room", a)
+
+        p = self.make({1: "처음 문장입니다.", 3: "둘째 문장이에요.", 5: "셋째 문장입니다.", 7: "감사합니다", 9: "넷째 문장."}, {})
+        self.run_segments(p, [room(1, 0.1), room(3, 0.08), room(5, 0.1), room(7, 0.003), room(9, 0.05)])
+        self.assertEqual(self.finals[7][:3], ("", "room", 0))  # -50 dB: 옆자리 소리 (받아 적지도 세지도 않음)
+        self.assertEqual(self.finals[9][0], "넷째 문장.")  # -26 dB: 조금 먼 사람은 받는다
+        self.assertEqual(p.diarizer.calls, ["room"] * 4)
+        p.cfg.room_gate_db = 0  # 끄면 그대로
+        p.stt.script[11] = "작은 소리"
+        self.run_segments(p, [room(11, 0.003)])
+        self.assertEqual(self.finals[11][0], "작은 소리")
+
+    def test_empty_sentence_does_not_keep_its_person(self):
+        p = self.make({1: "", 3: "정상 문장입니다."}, {1: [(16000, 3)], 3: [(16000, 1)]})
+        self.run_segments(p, [seg(1, "room"), seg(3, "room")])
+        self.assertEqual(p.diarizer.discarded, [("room", 3)])
+        self.assertEqual(self.finals[1][2], 0)  # 빈 줄에는 사람 번호도 붙이지 않는다
+        self.assertEqual(self.finals[3][2], 1)
 
     def test_backlog_merges_only_same_person(self):
         p = Pipeline(Config(), Events())

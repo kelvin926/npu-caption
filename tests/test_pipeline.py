@@ -447,6 +447,69 @@ class PipelineFlowTest(unittest.TestCase):
         self.assertFalse(mostly_prompt_terms("We compared SimLingo with LinkVLA on the benchmark.", hint))
 
 
+class NoisyRoomTest(unittest.TestCase):
+    """카페(노트북 마이크)에서 써 보고 고친 것: 영어 용어 힌트, 잡음에 지어낸 문장, 주변 소리 거르기."""
+
+    def recognizer(self, language="ko"):
+        from collections import deque
+
+        from app.stt import SpeechRecognizer
+
+        r = SpeechRecognizer.__new__(SpeechRecognizer)  # 모델 없이 판단 부분만
+        r.language, r._recent_scripts, r._lock = language, deque(maxlen=6), threading.Lock()
+        return r
+
+    def test_english_glossary_hint_not_used_for_korean(self):
+        r = self.recognizer()
+        self.assertFalse(r._hint_ok("ko"))
+        self.assertFalse(r._hint_ok("ja"))
+        self.assertTrue(r._hint_ok("en"))
+        self.assertTrue(r._hint_ok("auto"))  # 아직 모름: 넣는다
+        r._recent_scripts.extend(["ko", "ko", "latin"])
+        self.assertFalse(r._hint_ok("auto"))  # 요즘 한국어가 대부분
+        hints = []
+        r._run = lambda audio, lang, ctx="", hint=True: hints.append(hint) or "이거 하나는 깊게 해야겠다."
+        self.assertEqual(r.transcribe(np.ones(16000, np.float32)).text, "이거 하나는 깊게 해야겠다.")
+        self.assertEqual(hints, [False])
+
+    def test_chinese_inside_korean_is_retried_without_context(self):
+        r = self.recognizer()
+        calls = []
+
+        def run(audio, lang, ctx="", hint=True):
+            calls.append(ctx)
+            return "근데 실폐的特性 괜찮은 시즌" if ctx else "근데 실패해도 괜찮은 식으로"
+
+        r._run = run
+        self.assertEqual(r.transcribe(np.ones(16000, np.float32), "그게 문제긴 하지").text, "근데 실패해도 괜찮은 식으로")
+        self.assertEqual(calls, ["그게 문제긴 하지", ""])
+
+    def test_lone_thanks_on_noise_is_dropped_whatever_the_length(self):
+        from app.stt import SpeechRecognizer
+
+        long = np.zeros(16000 * 12, np.float32)  # 카페 녹음: 12초 옆자리 소리 → "감사합니다."
+        for t in ("감사합니다.", "감사합니다", "Thank you very much.", "Thank you.", "okay"):
+            self.assertTrue(SpeechRecognizer._is_hallucination(t, long), t)
+        self.assertFalse(SpeechRecognizer._is_hallucination("발표 들어 주셔서 감사합니다.", long))
+        self.assertFalse(SpeechRecognizer._is_hallucination("Thank you for the question.", long))
+
+    def test_level_gate(self):
+        from app.vad import LevelGate, loudness
+
+        self.assertAlmostEqual(loudness(np.full(16000, 0.1, np.float32)), -20.0, places=1)
+        self.assertLess(loudness(np.zeros(100, np.float32)), -100)
+        g = LevelGate(12)
+        self.assertTrue(g.accept(-40))  # 기준이 없을 때(처음 몇 문장)는 받는다
+        for lv in (-15, -18, -20):
+            g.add(lv)
+        self.assertTrue(g.accept(-26))  # 조금 먼 사람
+        self.assertFalse(g.accept(-35))  # 옆자리 말소리·음악
+        g.margin = 0
+        self.assertTrue(g.accept(-60))  # 0 이면 끔
+        g.reset()
+        self.assertIsNone(g.reference())
+
+
 class SessionTest(unittest.TestCase):
     def test_save_load_export(self):
         with tempfile.TemporaryDirectory() as d:

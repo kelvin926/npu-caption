@@ -114,6 +114,8 @@ class Config:
     mic_translate: bool = True
     show_mic_in_overlay: bool = True
     record_audio: bool = True  # 타임스탬프 재생을 위해 녹음 저장
+    # 마이크만(대면) 모드: 지금 대화보다 이만큼(dB) 넘게 작은 문장은 주변 소리(옆자리 말소리·음악)로 보고 버린다. 0 = 끔
+    room_gate_db: float = 12.0
 
     # --- 사람 구분 (화자 분리) ---
     # PC 소리·마이크만 입력의 문장마다 목소리로 '화자 1, 2 …' 를 붙인다 (두 사람 이상 나오면 자막·기록에 표시)
