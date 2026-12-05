@@ -493,6 +493,42 @@ class NoisyRoomTest(unittest.TestCase):
         self.assertFalse(SpeechRecognizer._is_hallucination("발표 들어 주셔서 감사합니다.", long))
         self.assertFalse(SpeechRecognizer._is_hallucination("Thank you for the question.", long))
 
+    def test_room_mic_falls_back_when_raw_capture_fails(self):
+        from unittest import mock
+
+        from app import audio_io
+
+        class FakeMic:
+            def __init__(self, on_audio, clock, on_status=None):
+                self.device_name, self.paused, self.started = "기본 마이크", False, False
+
+            def start(self):
+                self.started = True
+
+            def stop(self):
+                pass
+
+        class BrokenRaw:
+            def __init__(self, *a, **k):
+                pass
+
+            def start(self):
+                raise OSError("원음 안 됨")
+
+        msgs = []
+        with mock.patch.object(audio_io, "MicCapture", FakeMic), \
+                mock.patch("app.winaudio.RawMicCapture", BrokenRaw):
+            m = audio_io.RoomMic(lambda y, t: None, time.monotonic, on_status=msgs.append, raw=True)
+            m.paused = True
+            m.start()
+        self.assertIsInstance(m.inner, FakeMic)
+        self.assertTrue(m.inner.started and m.inner.paused)  # 멈춤 상태도 넘겨받는다
+        self.assertFalse(m.raw)
+        self.assertEqual(m.device_name, "기본 마이크")
+        self.assertIn("기본 방식", msgs[0])
+        m.paused = False
+        self.assertFalse(m.inner.paused)
+
     def test_level_gate(self):
         from app.vad import LevelGate, loudness
 

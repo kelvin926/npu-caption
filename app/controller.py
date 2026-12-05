@@ -153,7 +153,8 @@ class App:
             return f"파일: {os.path.basename(self.args.file)}"
         name = self.system_source.device_name if self.system_source else ""
         if self._room_mode():
-            return "마이크 (대면)" + (f" · {name}" if name else "")
+            raw = " · 원음" if getattr(self.system_source, "raw", False) else ""
+            return "마이크 (대면)" + (f" · {name}" if name else "") + raw
         return name
 
     def start_session(self) -> None:
@@ -194,7 +195,7 @@ class App:
 
     def _attach_system(self) -> None:
         """주 입력: PC 소리("other") 또는 대면 모드의 마이크("room", 여러 사람을 목소리로 나눈다)."""
-        from .audio_io import FileSource, MicCapture, SystemCapture
+        from .audio_io import FileSource, RoomMic, SystemCapture
 
         room = self._room_mode()
         key, unused = ("room", "other") if room else ("other", "room")
@@ -204,7 +205,7 @@ class App:
         if self.args.file:
             src = FileSource(self.args.file, feed, speed=self.args.speed, on_done=self.b.file_done.emit)
         elif room:
-            src = MicCapture(feed, self.pipe.clock, on_status=self.b.capture_status.emit)
+            src = RoomMic(feed, self.pipe.clock, on_status=self.b.capture_status.emit, raw=self.cfg.mic_raw)
         else:
             src = SystemCapture(self.cfg.capture_mode, self.cfg.capture_app, feed, self.pipe.clock,
                                 on_status=self.b.capture_status.emit)
@@ -893,8 +894,8 @@ class App:
         if old.panel_always_on_top != self.cfg.panel_always_on_top:
             self.panel.set_always_on_top(self.cfg.panel_always_on_top)
         if self.session is not None and not self.args.file:
-            if (old.capture_mode, old.capture_app, old.mic_enabled) != \
-                    (self.cfg.capture_mode, self.cfg.capture_app, self.cfg.mic_enabled):
+            if (old.capture_mode, old.capture_app, old.mic_enabled, old.mic_raw) != \
+                    (self.cfg.capture_mode, self.cfg.capture_app, self.cfg.mic_enabled, self.cfg.mic_raw):
                 self._apply_inputs()
                 self.session.source = self._source_desc()
                 self.session.save_meta()

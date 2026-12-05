@@ -49,7 +49,7 @@ def build_config(args) -> Config:
 
 # ====================================================================== 콘솔 모드
 def run_headless(args, cfg: Config) -> int:
-    from .audio_io import FileSource, MicCapture, SystemCapture
+    from .audio_io import FileSource, RoomMic, SystemCapture
     from .glossary import Glossary
     from .pipeline import Events, Pipeline
     from .session import Recorder, Session, fmt_ts
@@ -122,7 +122,7 @@ def run_headless(args, cfg: Config) -> int:
     if args.file:
         src = FileSource(args.file, feed, speed=args.speed, on_done=finished.set)
     elif key == "room":
-        src = MicCapture(feed, pipe.clock, on_status=lambda m: print(f"[상태] {m}", flush=True))
+        src = RoomMic(feed, pipe.clock, on_status=lambda m: print(f"[상태] {m}", flush=True), raw=cfg.mic_raw)
     else:
         src = SystemCapture(cfg.capture_mode, cfg.capture_app, feed, pipe.clock,
                             on_status=lambda m: print(f"[상태] {m}", flush=True))

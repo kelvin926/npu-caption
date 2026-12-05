@@ -106,6 +106,16 @@ class SettingsDialog(QDialog):
         v.addWidget(hint2)
         self.r_room.toggled.connect(lambda on: self.mic.setEnabled(not on))  # 대면 모드는 마이크가 주 입력
         self.mic.setEnabled(not self.r_room.isChecked())
+        self.mic_raw = QCheckBox("마이크만: 원음으로 받기 (Windows 잡음 제거·목소리 보정 끔)")
+        self.mic_raw.setChecked(cfg.mic_raw)
+        v.addWidget(self.mic_raw)
+        hint_r = QLabel("노트북 마이크의 보정은 잡음과 함께 목소리 특징도 깎아 사람 구분이 잘 안 됩니다. "
+                        "원음은 잡음이 더 들어오지만 목소리가 덜 뭉개집니다. 마이크가 지원하지 않으면 보정된 소리로 받습니다.")
+        hint_r.setObjectName("Muted")
+        hint_r.setWordWrap(True)
+        v.addWidget(hint_r)
+        self.r_room.toggled.connect(self.mic_raw.setEnabled)
+        self.mic_raw.setEnabled(self.r_room.isChecked())
         h = QHBoxLayout()
         h.addWidget(QLabel("마이크만: 주변 소리 거르기"))
         self.gate = QSpinBox()
@@ -311,6 +321,7 @@ class SettingsDialog(QDialog):
         c.diarize = self.dia.isChecked()
         c.diarize_threshold = self.dia_th.value() / 100
         c.room_gate_db = float(self.gate.value())
+        c.mic_raw = self.mic_raw.isChecked()
         c.overlay_mode = self.mode.currentData()
         c.overlay_target_first = self.target_first.isChecked()
         c.overlay_lines = self.lines.value()

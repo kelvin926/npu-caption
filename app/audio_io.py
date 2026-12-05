@@ -3,6 +3,7 @@
 - LoopbackCapture: Windows WASAPI 루프백으로 '지금 스피커/헤드셋으로 나가는 소리'를 받는다.
   (Zoom, Teams, Chrome 등 모든 앱 소리가 섞여 들어온다)
 - FileSource: WAV 파일을 실시간처럼 흘려보낸다 (테스트, 녹음 파일 자막용).
+- MicCapture: 기본 마이크 (PortAudio). RoomMic: 대면 모드 마이크 (원음을 먼저 시도, 안 되면 MicCapture).
 
 둘 다 콜백으로 (16 kHz mono float32 배열, 마지막 샘플의 세션 시각) 을 넘긴다.
 """
@@ -181,6 +182,64 @@ class MicCapture:
         if self._pa is not None:
             self._pa.terminate()
             self._pa = None
+
+
+class RoomMic:
+    """마이크만(대면) 모드의 마이크.
+
+    raw 면 Windows 소리 보정 없는 원음(winaudio.RawMicCapture, WASAPI RAW)으로 받는다. 장치가 원음을 지원하지 않으면
+    RawMicCapture 가 보정된 소리로 받고, 그 방식 자체가 안 되면 지금까지 쓰던 MicCapture 로 받는다."""
+
+    def __init__(self, on_audio: AudioCallback, clock: Callable[[], float],
+                 on_status: Callable[[str], None] | None = None, raw: bool = True):
+        self.on_audio = on_audio
+        self.clock = clock
+        self.on_status = on_status or (lambda s: None)
+        self.want_raw = raw
+        self.inner = None
+        self._paused = False
+
+    @property
+    def paused(self) -> bool:
+        return self._paused
+
+    @paused.setter
+    def paused(self, value: bool) -> None:
+        self._paused = value
+        if self.inner is not None:
+            self.inner.paused = value
+
+    @property
+    def device_name(self) -> str:
+        return self.inner.device_name if self.inner is not None else ""
+
+    @property
+    def raw(self) -> bool:
+        """지금 원음으로 받고 있는가."""
+        return bool(getattr(self.inner, "raw", False))
+
+    def start(self) -> None:
+        import sys
+
+        if self.want_raw and sys.platform == "win32":
+            try:
+                from .winaudio import RawMicCapture
+
+                src = RawMicCapture(self.on_audio, self.clock, on_status=self.on_status, raw=True)
+                src.paused = self._paused
+                src.start()
+                self.inner = src
+                return
+            except Exception as e:  # noqa: BLE001
+                self.on_status(f"마이크 원음으로 받지 못해 기본 방식으로 받습니다: {e}")
+        src = MicCapture(self.on_audio, self.clock, on_status=self.on_status)
+        src.paused = self._paused
+        src.start()
+        self.inner = src
+
+    def stop(self) -> None:
+        if self.inner is not None:
+            self.inner.stop()
 
 
 class SystemCapture:

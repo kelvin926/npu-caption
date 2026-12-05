@@ -1,10 +1,12 @@
-"""Windows 프로세스 루프백 캡처 (Windows 10 2004 이상).
+"""Windows 소리 캡처 (WASAPI, 이벤트 방식).
 
-특정 앱(과 그 하위 프로세스)의 소리만 받거나(INCLUDE), 특정 앱만 빼고 PC 전체 소리를 받는다(EXCLUDE).
-- Zoom 만 / Teams 만 / Chrome 만 자막 → INCLUDE
-- PC 전체 소리지만 이 프로그램이 내는 소리(녹음 재생)는 빼기 → EXCLUDE(자기 자신)
-
-ActivateAudioInterfaceAsync("VAD\\Process_Loopback") 로 IAudioClient 를 얻어 이벤트 방식으로 읽는다.
+1. 프로세스 루프백 (Windows 10 2004 이상): 특정 앱(과 그 하위 프로세스)의 소리만 받거나(INCLUDE),
+   특정 앱만 빼고 PC 전체 소리를 받는다(EXCLUDE).
+   - Zoom 만 / Teams 만 / Chrome 만 자막 → INCLUDE
+   - PC 전체 소리지만 이 프로그램이 내는 소리(녹음 재생)는 빼기 → EXCLUDE(자기 자신)
+   ActivateAudioInterfaceAsync("VAD\\Process_Loopback") 로 IAudioClient 를 얻는다.
+2. 마이크 원음 (RawMicCapture): 기본 마이크를 Windows 소리 보정(잡음 제거·목소리 집중·자동 음량 등) 없이
+   받는다 (IAudioClient2::SetClientProperties 의 AUDCLNT_STREAMOPTIONS_RAW).
 """
 from __future__ import annotations
 
@@ -35,7 +37,13 @@ AUDCLNT_STREAMFLAGS_EVENTCALLBACK = 0x00040000
 AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM = 0x80000000
 AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY = 0x08000000
 AUDCLNT_BUFFERFLAGS_SILENT = 0x2
+AUDCLNT_STREAMOPTIONS_RAW = 0x1
 WAVE_FORMAT_PCM = 1
+CLSCTX_ALL = 23
+E_CAPTURE, E_CONSOLE = 1, 0  # EDataFlow.eCapture, ERole.eConsole (Windows '기본 장치')
+CLSID_MMDeviceEnumerator = GUID("{BCDE0395-E52F-467C-8E3D-C4579291692E}")
+PKEY_DEVICE_FRIENDLY_NAME = ("{a45c254e-df1c-4efd-8020-67d146a850e0}", 14)
+PKEY_RAW_PROCESSING_SUPPORTED = ("{8943b373-388c-4395-b557-bc6dbaffafdb}", 2)  # 장치가 원음을 지원한다고 알리는가
 
 
 # ---------------------------------------------------------------------- 구조체
@@ -57,6 +65,10 @@ class AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS(ctypes.Structure):
 
 class AUDIOCLIENT_ACTIVATION_PARAMS(ctypes.Structure):
     _fields_ = [("ActivationType", ctypes.c_int), ("ProcessLoopbackParams", AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS)]
+
+
+class AudioClientProperties(ctypes.Structure):
+    _fields_ = [("cbSize", c_uint32), ("bIsOffload", wt.BOOL), ("eCategory", ctypes.c_int), ("Options", ctypes.c_int)]
 
 
 class BLOB(ctypes.Structure):
@@ -108,6 +120,20 @@ class IAudioClient(IUnknown):
         COMMETHOD([], HRESULT, "Reset"),
         COMMETHOD([], HRESULT, "SetEventHandle", (["in"], wt.HANDLE, "eventHandle")),
         COMMETHOD([], HRESULT, "GetService", (["in"], POINTER(GUID), "riid"), (["out"], POINTER(POINTER(IUnknown)), "ppv")),
+    ]
+
+
+class IAudioClient2(IAudioClient):
+    _iid_ = GUID("{726778CD-F60A-4eda-82DE-E47610CD78AA}")
+    _methods_ = [
+        COMMETHOD([], HRESULT, "IsOffloadCapable", (["in"], ctypes.c_int, "Category"),
+                  (["out"], POINTER(wt.BOOL), "pbOffloadCapable")),
+        COMMETHOD([], HRESULT, "SetClientProperties", (["in"], POINTER(AudioClientProperties), "pProperties")),
+        COMMETHOD([], HRESULT, "GetBufferSizeLimits",
+                  (["in"], POINTER(WAVEFORMATEX), "pFormat"),
+                  (["in"], wt.BOOL, "bEventDriven"),
+                  (["out"], POINTER(c_int64), "phnsMinBufferDuration"),
+                  (["out"], POINTER(c_int64), "phnsMaxBufferDuration")),
     ]
 
 
@@ -201,32 +227,33 @@ def _activate(pid: int, mode: int) -> IAudioClient:
     return client
 
 
-class ProcessLoopbackCapture:
-    """프로세스 루프백 캡처. on_audio(16 kHz mono float32, 세션 시각) 으로 넘긴다.
+class _EventCapture:
+    """IAudioClient 를 이벤트 방식으로 읽어 on_audio(16 kHz mono float32, 세션 시각) 으로 넘긴다.
+    _open() 이 초기화된 (IAudioClient, 표본율, 채널 수) 를 돌려준다."""
 
-    pid: 대상 프로세스(트리의 루트). exclude=True 면 그 프로세스 트리를 '제외한' 전체 소리.
-    """
+    _what = "소리 캡처"
 
-    def __init__(self, pid: int, exclude: bool, on_audio: Callable[[np.ndarray, float], None],
-                 clock: Callable[[], float], label: str = "", on_status: Callable[[str], None] | None = None):
-        self.pid = pid
-        self.exclude = exclude
+    def __init__(self, on_audio: Callable[[np.ndarray, float], None], clock: Callable[[], float],
+                 on_status: Callable[[str], None] | None = None):
         self.on_audio = on_audio
         self.clock = clock
         self.on_status = on_status or (lambda s: None)
-        self.device_name = label or (f"PC 전체 소리 (PID {pid} 제외)" if exclude else f"PID {pid}")
+        self.device_name = ""
         self.paused = False
         self._stop = threading.Event()
         self._started = threading.Event()
         self._error: Exception | None = None
         self._t: threading.Thread | None = None
 
+    def _open(self) -> tuple[IAudioClient, int, int]:
+        raise NotImplementedError
+
     def start(self) -> None:
         self._stop.clear()
-        self._t = threading.Thread(target=self._run, name="process-loopback", daemon=True)
+        self._t = threading.Thread(target=self._run, name=type(self).__name__, daemon=True)
         self._t.start()
         if not self._started.wait(6.0):
-            raise TimeoutError("프로세스 루프백 시작 시간 초과")
+            raise TimeoutError(f"{self._what} 시작 시간 초과")
         if self._error is not None:
             raise self._error
 
@@ -235,25 +262,7 @@ class ProcessLoopbackCapture:
         event = None
         client = None
         try:
-            mode = (PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE if self.exclude
-                    else PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE)
-            client = _activate(self.pid, mode)
-            # 16 kHz mono 16-bit 로 바로 받는다 (Windows 가 변환). 실패하면 48 kHz stereo 로.
-            fmt, rate, ch = None, 0, 0
-            last_err = None
-            for rate, ch in ((SR, 1), (48000, 2), (44100, 2)):
-                fmt = WAVEFORMATEX(WAVE_FORMAT_PCM, ch, rate, rate * ch * 2, ch * 2, 16, 0)
-                try:
-                    client.Initialize(AUDCLNT_SHAREMODE_SHARED,
-                                      AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
-                                      | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-                                      2_000_000, 0, byref(fmt), None)
-                    break
-                except Exception as e:  # noqa: BLE001
-                    last_err = e
-                    client = _activate(self.pid, mode)  # 실패한 클라이언트는 다시 초기화할 수 없다
-            else:
-                raise OSError(f"오디오 형식 설정 실패: {last_err}")
+            client, rate, ch = self._open()
             unk = client.GetService(byref(IAudioCaptureClient._iid_))
             capture = unk.QueryInterface(IAudioCaptureClient)
             event = _kernel32.CreateEventW(None, False, False, None)
@@ -288,7 +297,7 @@ class ProcessLoopbackCapture:
         except Exception as e:  # noqa: BLE001
             self._error = e
             self._started.set()
-            self.on_status(f"앱 소리 캡처 오류: {e}")
+            self.on_status(f"{self._what} 오류: {e}")
         finally:
             if event:
                 _kernel32.CloseHandle(event)
@@ -299,6 +308,110 @@ class ProcessLoopbackCapture:
         self._stop.set()
         if self._t is not None:
             self._t.join(timeout=2.0)
+
+
+def _initialize(make: Callable[[], IAudioClient], flags: int) -> tuple[IAudioClient, int, int]:
+    """16 kHz mono 16-bit 로 바로 받는다 (Windows 가 변환). 안 되면 48 kHz / 44.1 kHz 로.
+    make() 는 새 클라이언트를 만든다: 초기화에 실패한 클라이언트는 다시 초기화할 수 없다."""
+    last_err = None
+    for rate, ch in ((SR, 1), (48000, 1), (48000, 2), (44100, 2)):
+        client = make()
+        fmt = WAVEFORMATEX(WAVE_FORMAT_PCM, ch, rate, rate * ch * 2, ch * 2, 16, 0)
+        try:
+            client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+                              | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+                              2_000_000, 0, byref(fmt), None)
+            return client, rate, ch
+        except Exception as e:  # noqa: BLE001
+            last_err = e
+    raise OSError(f"오디오 형식 설정 실패: {last_err}")
+
+
+class ProcessLoopbackCapture(_EventCapture):
+    """프로세스 루프백 캡처.
+
+    pid: 대상 프로세스(트리의 루트). exclude=True 면 그 프로세스 트리를 '제외한' 전체 소리.
+    """
+
+    _what = "앱 소리 캡처"
+
+    def __init__(self, pid: int, exclude: bool, on_audio: Callable[[np.ndarray, float], None],
+                 clock: Callable[[], float], label: str = "", on_status: Callable[[str], None] | None = None):
+        super().__init__(on_audio, clock, on_status)
+        self.pid = pid
+        self.exclude = exclude
+        self.device_name = label or (f"PC 전체 소리 (PID {pid} 제외)" if exclude else f"PID {pid}")
+
+    def _open(self) -> tuple[IAudioClient, int, int]:
+        mode = (PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE if self.exclude
+                else PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE)
+        return _initialize(lambda: _activate(self.pid, mode), AUDCLNT_STREAMFLAGS_LOOPBACK)
+
+
+def _prop(store, key: tuple[str, int]):
+    """장치 속성 하나 (없거나 못 읽으면 None)."""
+    from pycaw.api.mmdeviceapi import PROPERTYKEY
+
+    pk = PROPERTYKEY()
+    pk.fmtid = GUID(key[0])
+    pk.pid = key[1]
+    try:
+        v = store.GetValue(pk)
+        out = v.GetValue()
+        v.clear()
+    except Exception:  # noqa: BLE001
+        return None
+    return None if isinstance(out, str) and out.endswith(":?") else out
+
+
+class RawMicCapture(_EventCapture):
+    """Windows 기본 마이크를 소리 보정 없이(원음) 받는다.
+
+    노트북 마이크는 Windows·제조사의 보정(잡음 제거, 목소리 집중, 빔포밍, 자동 음량)을 거친다. 카페 녹음은 바닥 소음이
+    -60 dB 로 지나치게 조용했다: 잡음을 깎으며 목소리 특징도 깎여, 두 사람의 목소리 유사도가 0.28 / 0.34 로 거의 같게
+    나왔다 (깨끗한 소리에서는 같은 사람 0.6~0.8). 원음은 잡음이 그대로 들어오지만 목소리는 덜 뭉개진다.
+
+    raw=False 이거나 장치가 원음을 지원하지 않으면 보정된 소리로 받는다 (self.raw 로 확인)."""
+
+    _what = "마이크 캡처"
+
+    def __init__(self, on_audio: Callable[[np.ndarray, float], None], clock: Callable[[], float],
+                 on_status: Callable[[str], None] | None = None, raw: bool = True):
+        super().__init__(on_audio, clock, on_status)
+        self.want_raw = raw
+        self.raw = False
+
+    def _open(self) -> tuple[IAudioClient, int, int]:
+        from pycaw.api.mmdeviceapi import IMMDeviceEnumerator
+
+        enum = comtypes.CoCreateInstance(CLSID_MMDeviceEnumerator, IMMDeviceEnumerator, comtypes.CLSCTX_INPROC_SERVER)
+        dev = enum.GetDefaultAudioEndpoint(E_CAPTURE, E_CONSOLE)
+        store = dev.OpenPropertyStore(0)  # STGM_READ
+        name = _prop(store, PKEY_DEVICE_FRIENDLY_NAME) or "마이크"
+        supported = _prop(store, PKEY_RAW_PROCESSING_SUPPORTED)  # True / False / None(알리지 않음: 시도해 본다)
+
+        def make(raw: bool) -> IAudioClient2:
+            client = dev.Activate(byref(IAudioClient2._iid_), CLSCTX_ALL, None).QueryInterface(IAudioClient2)
+            if raw:
+                props = AudioClientProperties(ctypes.sizeof(AudioClientProperties), 0, 0, AUDCLNT_STREAMOPTIONS_RAW)
+                client.SetClientProperties(byref(props))
+            return client
+
+        last_err: Exception | None = None
+        for raw in ([True, False] if self.want_raw and supported is not False else [False]):
+            try:
+                opened = _initialize(lambda: make(raw), 0)
+            except Exception as e:  # noqa: BLE001
+                last_err = e
+                continue
+            self.raw = raw
+            self.device_name = name
+            if self.want_raw and not raw:
+                self.on_status(f"마이크: {name} — 원음을 지원하지 않아 Windows 보정을 거친 소리로 받습니다")
+            else:
+                self.on_status(f"마이크: {name}" + (" (원음, Windows 소리 보정 없이)" if raw else ""))
+            return opened
+        raise OSError(f"마이크를 열 수 없습니다: {last_err}")
 
 
 # ---------------------------------------------------------------------- 앱 목록
