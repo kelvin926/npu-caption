@@ -146,6 +146,11 @@ class Translator:
         self.system = (_SYSTEM_KO.replace("영어", self.src_name) if korean
                        else _SYSTEM.format(target=cfg.target_language))
 
+    def _system(self) -> str:
+        """지시문 + 설정의 '번역 지시 추가' (설정 창에서 바꾸면 다음 문장부터 바로 반영)."""
+        extra = (getattr(self.cfg, "mt_extra_prompt", "") or "").strip()
+        return f"{self.system} {extra}" if extra else self.system
+
     def _glossary_block(self, text: str) -> str:
         """이번 문장에 나온 용어만 한 줄로: "(용어: LiDAR = 라이다, VLA)".
         문장에 없는 용어까지 넣으면 모델이 그 용어로 없는 말을 지어냈다 ("VLA, SimLingo 같은 기술이 …").
@@ -219,7 +224,7 @@ class Translator:
             return looped[0] or bool(abort and abort())
 
         budget = token_budget(text)
-        out = self.llm.chat(self.system, user, max_new_tokens=budget, on_partial=partial_cb, should_stop=stop)
+        out = self.llm.chat(self._system(), user, max_new_tokens=budget, on_partial=partial_cb, should_stop=stop)
         out = collapse_repeats(_clean(out))
         if abort and abort():
             return out, time.perf_counter() - t0
@@ -227,7 +232,7 @@ class Translator:
             # 번역하라는 지시를 분명히 붙여 한 번 더 (되풀이로 멈췄으면 뒷부분이 잘려 있다)
             first, first_looped = out, looped[0]
             latest[0], looped[0] = "", False
-            out = self.llm.chat(self.system, self._single(text), max_new_tokens=budget, on_partial=partial_cb,
+            out = self.llm.chat(self._system(), self._single(text), max_new_tokens=budget, on_partial=partial_cb,
                                 should_stop=stop)
             out = collapse_repeats(_clean(out))
             if (looped[0] and not first_looped) or (not out.strip() and first.strip()):

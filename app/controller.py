@@ -18,7 +18,7 @@ from .config import IPC_NAME, LANGUAGES, SESSIONS_DIR, Config
 from .glossary import Glossary
 from .hotkeys import GlobalHotkeys
 from .icon import make_qicon
-from .overlay import CaptionOverlay
+from .overlay import BG_COLORS, BOLD, MODES, OPACITY_STEPS, OUTLINES, TEXT_COLORS, CaptionOverlay
 from .panel import NotePanel
 from .pipeline import Events, Pipeline
 from .player import Player
@@ -75,6 +75,8 @@ class App:
         self.finishing = False  # 기록 종료 후 마지막 정리 중
         self.system_source = None
         self.review_windows: list = []
+        self.history_win = None  # 기록 검색 창
+        self.mt_paused = False
 
         self.pipe = Pipeline(cfg, Events(
             status=self.b.status.emit, error=self.b.error.emit, partial=self.b.partial.emit,
@@ -84,6 +86,12 @@ class App:
         self.player = Player(on_position=self.b.play_pos.emit, on_state=self.b.play_state.emit)
 
         self.overlay = CaptionOverlay(cfg)
+        # 자막 창에서 글자 크기·배경·표시 내용을 바꾸면 잠시 뒤 설정에 저장 (연달아 바꿀 때 한 번만)
+        self._style_save = QTimer()
+        self._style_save.setSingleShot(True)
+        self._style_save.setInterval(800)
+        self._style_save.timeout.connect(self._save_style)
+        self.overlay.style_changed.connect(self._style_save.start)
         self._build_menu()
         self.panel = NotePanel(None, "live", clock=self._memo_clock, menu=self.menu)
         self.panel.next_summary_in = self._next_summary_in
@@ -256,7 +264,7 @@ class App:
         name = self._source_desc()
         mic = " + 마이크" if "me" in self.pipe.sources else ""
         lang = LANGUAGES.get(self.cfg.source_language, self.cfg.source_language).split(" ")[0]
-        text = f"듣는 중 · {name}{mic} · {lang}"
+        text = f"듣는 중 · {name}{mic} · {lang}" + (" · 번역 멈춤" if self.mt_paused else "")
         self.overlay.set_status("일시정지됨" if self.paused else text, "paused" if self.paused else "live")
         self.panel.set_status(text)
 
@@ -430,7 +438,9 @@ class App:
         self.overlay.toggled_click_through.connect(
             lambda v: (self.a_click.blockSignals(True), self.a_click.setChecked(v), self.a_click.blockSignals(False)))
         self.a_star = self._act("★ 중요 표시", lambda: self.panel.add_bookmark(), hint=cfg.hotkey_bookmark)
-        for a in (self.a_panel, self.a_hide, self.a_click, self.a_star):
+        self.a_mt = self._act("번역 잠시 멈춤 (받아 적기는 계속)", self._set_mt_paused, True, False, cfg.hotkey_mt_pause)
+        self.a_mt.setEnabled(cfg.mt_enabled)
+        for a in (self.a_panel, self.a_hide, self.a_click, self.a_star, self.a_mt):
             m.addAction(a)
         m.addSeparator()
 
@@ -445,29 +455,71 @@ class App:
             g.addAction(a)
             self.m_lang.addAction(a)
 
-        m_cap = m.addMenu("자막 모양")
-        self.a_src = self._act("원문 함께 보기", self.overlay.set_show_source, True, self.overlay.show_source)
-        m_cap.addAction(self.a_src)
-        m_op = m_cap.addMenu("배경 불투명도")
-        g2 = QActionGroup(m_op)
-        for pct in (20, 40, 60, 78, 90):
-            a = QAction(f"{pct}%", m_op, checkable=True)
-            a.setChecked(abs(self.overlay.opacity * 100 - pct) < 3)
-            a.triggered.connect(lambda _=False, v=pct / 100: self.overlay.set_opacity(v))
-            g2.addAction(a)
-            m_op.addAction(a)
-        m_cap.addAction(self._act("글자 크게 (Ctrl+휠)", lambda: self.overlay.scale_font(1.1)))
-        m_cap.addAction(self._act("글자 작게", lambda: self.overlay.scale_font(1 / 1.1)))
-        m_cap.addAction(self._act("자막 지우기", self.overlay.clear))
+        self.m_cap = m.addMenu("자막 모양")
+        self.m_cap.aboutToShow.connect(self._fill_caption_menu)
+        self._fill_caption_menu()  # 처음 한 번 채워 둔다 (비어 있으면 하위 메뉴 화살표가 안 보임)
         m.addSeparator()
         m.addAction(self._act("지난 기록 열기…", self.open_review))
-        m.addAction(self._act("회의록 내보내기 (Markdown)", self._export))
+        m.addAction(self._act("기록 검색…", self.open_history))
+        m_exp = m.addMenu("내보내기")
+        m_exp.addAction(self._act("회의록 (Markdown)", lambda: self._export("md")))
+        m_exp.addAction(self._act("표 (CSV · 엑셀)", lambda: self._export("csv")))
+        m_exp.addAction(self._act("자막 파일 (SRT · 번역+원문)", lambda: self._export("srt")))
+        m_exp.addAction(self._act("자막 파일 (SRT · 번역만)", lambda: self._export("srt_ko")))
         m.addAction(self._act("기록 폴더 열기", self._open_folder))
         m.addAction(self._act("용어집·설정…", self.open_settings))
         m.addSeparator()
         m.addAction(self._act("프로그램 종료", self._quit_app))
         self.menu = m
         self.overlay.menu = m
+
+    def _fill_caption_menu(self) -> None:
+        """자막 모양 메뉴: 열 때마다 지금 값으로 다시 만든다 (자막 창 단추·휠로 바뀐 값과 맞추기)."""
+        m, ov, cfg = self.m_cap, self.overlay, self.cfg
+        m.clear()
+
+        def choice(title: str, options: dict, current, apply) -> None:
+            sub = m.addMenu(title)
+            g = QActionGroup(sub)
+            for key, name in options.items():
+                a = QAction(name, sub, checkable=True)
+                a.setChecked(key == current)
+                a.triggered.connect(lambda _=False, k=key: apply(k))
+                g.addAction(a)
+                sub.addAction(a)
+
+        def toggle(title: str, value: bool, apply) -> None:
+            a = QAction(title, m, checkable=True)
+            a.setChecked(value)
+            a.toggled.connect(apply)
+            m.addAction(a)
+
+        choice("보여 줄 내용", MODES, cfg.overlay_mode, ov.set_mode)
+        toggle("번역을 원문 위에", cfg.overlay_target_first, lambda v: ov.set_style(overlay_target_first=v))
+        m.addSeparator()
+        choice("글자 색", TEXT_COLORS, cfg.overlay_text_color, lambda v: ov.set_style(overlay_text_color=v))
+        choice("배경색", BG_COLORS, cfg.overlay_bg_color, lambda v: ov.set_style(overlay_bg_color=v))
+        cur = min(OPACITY_STEPS, key=lambda v: abs(v - cfg.overlay_opacity))
+        choice("배경 불투명도", {v: f"{round(v * 100)}%" + (" (투명)" if v == 0 else "") for v in OPACITY_STEPS},
+               cur, ov.set_opacity)
+        choice("글자 테두리", OUTLINES, cfg.overlay_outline, lambda v: ov.set_style(overlay_outline=v))
+        choice("굵게", BOLD, cfg.overlay_bold, lambda v: ov.set_style(overlay_bold=v))
+        m.addSeparator()
+        toggle("지난 문장 흐리게", cfg.overlay_fade, lambda v: ov.set_style(overlay_fade=v))
+        toggle("인식·번역 시간 표시", cfg.overlay_show_stats, lambda v: ov.set_style(overlay_show_stats=v))
+        toggle("자막 창 항상 위", cfg.overlay_on_top, ov.set_on_top)
+        m.addSeparator()
+        m.addAction(self._act("글자 크게 (Ctrl+휠)", lambda: ov.scale_font(1.1)))
+        m.addAction(self._act("글자 작게", lambda: ov.scale_font(1 / 1.1)))
+        a = self._act("최신 문장으로 (휠로 지난 문장 보기)", ov.follow_latest)
+        a.setEnabled(not ov.following)
+        m.addAction(a)
+        m.addAction(self._act("마지막 문장 복사", ov.copy_latest))
+        m.addAction(self._act("자막 지우기", ov.clear))
+
+    def _save_style(self) -> None:
+        self.cfg.save()
+        self.overlay.save_settings()
 
     def _fill_input_menu(self) -> None:
         m = self.m_input
@@ -533,6 +585,14 @@ class App:
         self.paused = v
         self.pipe.set_paused(v)
         self.panel.set_paused(v)
+        if self.session is not None:
+            self._set_live_status()
+
+    def _set_mt_paused(self, v: bool) -> None:
+        """번역만 잠시 멈춘다: 받아 적기·기록은 계속 (영어를 그대로 들어도 될 때 NPU 를 쉬게)."""
+        self.mt_paused = v
+        self.pipe.set_mt_paused(v)
+        self.overlay.toast("번역 멈춤 · 원문만 받아 적습니다" if v else "번역 다시 시작", 2.5)
         if self.session is not None:
             self._set_live_status()
 
@@ -604,6 +664,7 @@ class App:
             c.hotkey_show: lambda: self.b.hotkey.emit("hide"),
             c.hotkey_bookmark: lambda: self.b.hotkey.emit("star"),
             c.hotkey_panel: lambda: self.b.hotkey.emit("panel"),
+            c.hotkey_mt_pause: lambda: self.b.hotkey.emit("mtpause"),
         }, on_error=self.b.error.emit)
         self.hotkeys.start()
 
@@ -621,6 +682,8 @@ class App:
                 QTimer.singleShot(2500, self._set_live_status)
         elif k == "panel":
             self._toggle_panel()
+        elif k == "mtpause" and self.a_mt.isEnabled():
+            self.a_mt.toggle()
 
     # ================================================================== 지난 기록·내보내기·설정
     def open_review(self) -> None:
@@ -646,7 +709,45 @@ class App:
             return
         self._open_review_window(Session.load(paths[items.index(item)]))
 
-    def _open_review_window(self, s: Session) -> None:
+    def open_history(self) -> None:
+        """기록 검색 창: 모든 기록의 원문·번역에서 낱말 찾기."""
+        from .history import HistorySearch
+
+        if self.history_win is None:
+            self.history_win = HistorySearch()
+            self.history_win.setWindowIcon(self.icon)
+            self.history_win.open_requested.connect(self._open_found)
+        w = self.history_win
+        if w.isMinimized():
+            w.showNormal()
+        w.show()
+        w.raise_()
+        w.activateWindow()
+        w.query.setFocus()
+        if not w._rows:
+            w.search()
+
+    def _open_found(self, folder, query: str) -> None:
+        """찾은 문장의 기록을 열고 '전체 기록' 탭에서 그 낱말을 표시한다."""
+        live = self.session or self.panel.session
+        if live is not None and live.folder == folder:  # 지금 노트 창에 열린 기록이면 그 창에서
+            win = self.panel
+            self._show_panel()
+        else:
+            win = next((w for w in self.review_windows if w.session is not None and w.session.folder == folder), None)
+            if win is None:
+                try:
+                    win = self._open_review_window(Session.load(folder))
+                except Exception as e:  # noqa: BLE001
+                    self.history_win.info.setText(f"기록을 열 수 없습니다: {e}")
+                    return
+            win.show()
+            win.raise_()
+            win.activateWindow()
+        win.tabs.setCurrentIndex(1)
+        win.find.setText(query)
+
+    def _open_review_window(self, s: Session) -> NotePanel:
         rb = Bridge()
         player = Player(on_position=rb.play_pos.emit, on_state=rb.play_state.emit)
         win = NotePanel(s, "review", clock=lambda: player.position if player.playing else None)
@@ -668,20 +769,47 @@ class App:
             threading.Thread(target=self._resummarize, args=(s, rb), daemon=True).start()
 
         win.summarize_requested.connect(resummarize)
+        menu = QMenu(win)  # 지난 기록 창의 ⋯ 단추: 이 기록 내보내기
+        for label, kind in (("회의록 내보내기 (Markdown)", "md"), ("표로 내보내기 (CSV · 엑셀)", "csv"),
+                            ("자막 파일 (SRT · 번역+원문)", "srt"), ("자막 파일 (SRT · 번역만)", "srt_ko")):
+            menu.addAction(label, lambda k=kind: self._export(k, s, win))
+        menu.addSeparator()
+        menu.addAction("이 기록 폴더 열기", lambda: os.startfile(s.folder))
+        win.btn_menu.setMenu(menu)
         win.memo_saved.connect(s.export_markdown)
         win._keep = (rb, player)  # 창이 살아 있는 동안 참조 유지
         win.destroyed.connect(lambda: self.review_windows.remove(win) if win in self.review_windows else None)
         self.review_windows.append(win)
         win.show()
+        return win
 
-    def _export(self) -> None:
-        s = self.session or self.panel.session
+    def _export(self, kind: str = "md", s: Session | None = None, win: NotePanel | None = None) -> None:
+        win = win or self.panel
+        s = s or self.session or self.panel.session
         if s is None:
+            QMessageBox.information(None, "내보내기", "내보낼 기록이 없습니다. 지난 기록은 그 창의 ⋯ 메뉴에서 내보내세요.")
             return
-        if self.panel.session is s:
-            s.set_memo(self.panel.memo.lines())
-        path = s.export_markdown()
-        os.startfile(path)
+        if win.session is s:
+            s.set_memo(win.memo.lines())
+        try:
+            if kind == "csv":
+                path = s.export_csv()
+            elif kind == "srt":
+                path = s.export_srt(with_source=True)
+            elif kind == "srt_ko":
+                path = s.export_srt(s.folder / "subtitles_ko.srt", with_source=False)
+            else:
+                path = s.export_markdown()
+        except OSError as e:
+            self._on_error(f"내보내지 못했습니다: {e}")
+            return
+        if kind == "md":
+            os.startfile(path)
+        else:  # 표·자막 파일은 탐색기에서 골라 쓰도록 폴더를 열고 파일을 선택해 둔다
+            import subprocess
+
+            subprocess.Popen(["explorer", "/select,", str(path)])
+        win.set_status(f"내보냈습니다: {path}")
 
     def _open_folder(self) -> None:
         target = (self.session or self.panel.session).folder if (self.session or self.panel.session) else SESSIONS_DIR
@@ -700,8 +828,8 @@ class App:
         for f in fields(Config):  # 모든 부품이 같은 cfg 객체를 보므로 값만 바꿔 넣는다
             setattr(self.cfg, f.name, getattr(new, f.name))
         self.cfg.save()
-        self.overlay.set_opacity(self.cfg.overlay_opacity)
-        self.overlay.update()
+        self.overlay.apply_config()
+        self.a_mt.setEnabled(self.cfg.mt_enabled)
         if old.source_language != self.cfg.source_language:
             self.pipe.set_language(self.cfg.source_language)
         if old.panel_always_on_top != self.cfg.panel_always_on_top:
@@ -799,6 +927,12 @@ class App:
         quit_after = os.environ.get("NPU_CAPTION_QUIT_AFTER")
         if quit_after:
             QTimer.singleShot(int(float(quit_after) * 1000), self._quit_app)
+        mt_test = os.environ.get("NPU_CAPTION_TEST_MTPAUSE")
+        if mt_test:  # "켤 초:끌 초" — 번역 잠시 멈춤 흉내
+            on, _, off = mt_test.partition(":")
+            QTimer.singleShot(int(float(on) * 1000), lambda: self.a_mt.setChecked(True))
+            if off:
+                QTimer.singleShot(int(float(off) * 1000), lambda: self.a_mt.setChecked(False))
         memo_test = os.environ.get("NPU_CAPTION_TEST_MEMO")
         if memo_test:  # "초:내용|초:내용" — 지정한 시각에 메모 줄 입력 흉내
             for item in memo_test.split("|"):
@@ -816,6 +950,19 @@ class App:
             self.qapp.processEvents()
             dlg.grab().save(os.path.join(snap_dir, f"settings_{i}.png"))
         dlg.close()
+        self._fill_caption_menu()  # 자막 모양 메뉴가 지금 값으로 만들어지는지
+        self.overlay.grab().save(os.path.join(snap_dir, "overlay_at_ui.png"))
+        self.open_history()
+        self.history_win.query.setText("money")
+        self.history_win.search()
+        self.qapp.processEvents()
+        self.history_win.grab().save(os.path.join(snap_dir, "history.png"))
+        if self.history_win._rows:
+            self.history_win._open_row(0, 0)
+            self.qapp.processEvents()
+            found = self.review_windows[-1] if self.review_windows else self.panel
+            QTimer.singleShot(400, lambda: found.grab().save(os.path.join(snap_dir, "history_opened.png")))
+        self.history_win.close()
         folders = sorted([p for p in SESSIONS_DIR.iterdir() if p.is_dir()], reverse=True)
         target = self.panel.session.folder if self.panel.session else (folders[0] if folders else None)
         if target is None:

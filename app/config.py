@@ -52,7 +52,7 @@ def model_dir(repo_id: str) -> Path:
 
 MT_MODEL = "local/A.X-4.0-Light-int4-cw-ov"
 OLD_MT_MODEL = "OpenVINO/Qwen3-8B-int4-cw-ov"  # 설정 버전 1 의 기본 번역 모델
-CONFIG_VERSION = 2
+CONFIG_VERSION = 3
 
 
 def _integrated_only(device: str) -> str:
@@ -80,6 +80,8 @@ class Config:
     mt_device: str = "NPU"
     target_language: str = "한국어"
     mt_context_segments: int = 3  # 번역 시 넘길 직전 문장 수 (지금 번역기는 앞 문장을 넘기지 않는다)
+    # 번역 지시문 끝에 덧붙일 말 (예: "자율주행 연구실 회의입니다. 논문 이름은 영어 그대로 두세요.")
+    mt_extra_prompt: str = ""
 
     # --- 실시간 요약 (LLM) ---
     summary_enabled: bool = True
@@ -108,7 +110,16 @@ class Config:
 
     # --- 자막 창 ---
     overlay_opacity: float = 0.78  # 배경 불투명도 (0~1)
-    overlay_lines: int = 3  # 화면에 남겨 둘 문장 수
+    overlay_lines: int = 0  # 화면에 보일 최대 문장 수 (0 = 창 높이만큼). 지난 문장은 휠로 올려 본다
+    overlay_mode: str = "both"  # both = 원문+번역, target = 번역만, source = 원문만
+    overlay_target_first: bool = False  # 번역을 원문 위에
+    overlay_text_color: str = "#FFFFFF"
+    overlay_bg_color: str = "#0E1016"
+    overlay_bold: str = "target"  # target = 번역만 굵게, both, none
+    overlay_outline: int = 0  # 글자 테두리 두께 (배경을 투명하게 하고 영상 위에 띄울 때)
+    overlay_fade: bool = True  # 지난 문장일수록 흐리게
+    overlay_show_stats: bool = True  # 오른쪽 위에 인식·번역 시간
+    overlay_on_top: bool = True
     font_family: str = "Malgun Gothic"
     font_size_source: int = 14
     font_size_target: int = 20
@@ -126,6 +137,7 @@ class Config:
     hotkey_show: str = "ctrl+alt+h"
     hotkey_bookmark: str = "ctrl+alt+b"
     hotkey_panel: str = "ctrl+alt+n"
+    hotkey_mt_pause: str = "ctrl+alt+m"  # 번역만 멈춤 / 다시 (받아 적기는 계속)
 
     config_version: int = CONFIG_VERSION
 
@@ -139,9 +151,12 @@ class Config:
                     data = json.loads(path.read_text(encoding="utf-8"))
                 except (OSError, json.JSONDecodeError):
                     continue
-                if data.get("config_version", 1) < 2 and data.get("mt_model") == OLD_MT_MODEL:
+                version = data.get("config_version", 1)
+                if version < 2 and data.get("mt_model") == OLD_MT_MODEL:
                     # 예전 설정 파일은 모든 값을 저장해 두어서, 기본 번역 모델이 바뀐 것을 따라가지 못한다
                     data["mt_model"] = MT_MODEL
+                if version < 3 and data.get("overlay_lines") == 3:
+                    data["overlay_lines"] = 0  # 예전 기본값(3문장만) → 창 높이만큼
                 data["config_version"] = CONFIG_VERSION
                 for key, value in data.items():
                     if key in known:

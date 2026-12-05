@@ -1,25 +1,55 @@
-"""반투명 자막 창 (항상 위, 테두리 없음, 클릭 통과 전환 가능)."""
+"""반투명 자막 창 (항상 위, 테두리 없음, 클릭 통과 전환 가능).
+
+- 이번 기록의 문장을 모두(최대 MAX_ROWS 개) 들고 있어서, 마우스 휠로 지난 문장을 거슬러 올라가 볼 수 있다.
+  올려 보는 동안에는 새 문장이 와도 화면이 움직이지 않고, 아래에 '최신 문장으로' 단추가 뜬다.
+- 창 높이만큼 문장을 채워 보여 준다 (설정의 '표시할 문장 수' 로 줄일 수 있다).
+- 네 변·모서리 어디를 끌어도 크기가 바뀐다. 마우스를 올리면 위쪽에 조절 단추가 나타난다.
+- 문장을 더블클릭하면 그 문장(원문과 번역)을 복사한다.
+"""
 from __future__ import annotations
 
+import re
+import time
+from bisect import bisect_right
 from collections import OrderedDict
 from dataclasses import dataclass
 
-from PySide6.QtCore import QPoint, QRect, QSettings, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QGuiApplication, QPainter, QPainterPath, QPen
-from PySide6.QtWidgets import QMenu, QSizeGrip, QWidget
+from PySide6.QtCore import QPoint, QPointF, QRect, QSettings, Qt, QTimer, Signal
+from PySide6.QtGui import (
+    QColor, QCursor, QFont, QFontMetrics, QGuiApplication, QPainter, QPainterPath, QPen, QTextLayout, QTextOption,
+)
+from PySide6.QtWidgets import QMenu, QToolTip, QWidget
 
 from .config import Config
 
-# 색 (어두운 반투명 배경 위)
-C_SOURCE = QColor(200, 207, 217)
-C_SOURCE_PARTIAL = QColor(165, 172, 184)
-C_TARGET = QColor(255, 255, 255)
-C_TARGET_PENDING = QColor(205, 212, 222)
-C_HEADER = QColor(255, 255, 255, 140)
-C_SHADOW = QColor(0, 0, 0, 170)
+MAX_ROWS = 500  # 화면 기록 (넘치면 오래된 것부터 지운다. 노트 창의 '전체 기록' 에는 모두 남는다)
+EDGE = 7  # 가장자리에서 이만큼 안쪽을 끌면 크기 조절
+CORNER = 16  # 오른쪽 아래 모서리는 넓게 잡는다
+
+TEXT_COLORS = {"#FFFFFF": "흰색", "#FFE45C": "노랑", "#A6F07A": "연두", "#7FD8FF": "하늘색", "#FFB3D9": "분홍"}
+BG_COLORS = {"#0E1016": "검정", "#14213D": "남색", "#2B2F36": "회색", "#103A2E": "짙은 초록"}
+MODES = {"both": "원문+번역", "target": "번역만", "source": "원문만"}
+OPACITY_STEPS = (0.0, 0.2, 0.4, 0.6, 0.78, 0.95)
+OUTLINES = {0: "없음", 1: "얇게", 2: "보통", 3: "굵게"}
+BOLD = {"target": "번역만 굵게", "both": "모두 굵게", "none": "굵게 안 함"}
+
+C_HEADER = QColor(255, 255, 255, 150)
 C_ME = QColor(120, 200, 190)  # 내 마이크 문장 표시
 DOT = {"loading": QColor(240, 180, 60), "live": QColor(80, 200, 120), "paused": QColor(150, 150, 150),
        "error": QColor(235, 90, 80)}
+_HANGUL = re.compile(r"[가-힣]")
+
+
+def _mix(a: QColor, b: QColor, t: float) -> QColor:
+    return QColor(int(a.red() * (1 - t) + b.red() * t), int(a.green() * (1 - t) + b.green() * t),
+                  int(a.blue() * (1 - t) + b.blue() * t))
+
+
+def _korean(text: str, lang: str) -> bool:
+    if lang == "ko":
+        return True
+    letters = [c for c in text if c.isalpha()]
+    return bool(letters) and len(_HANGUL.findall(text)) / len(letters) > 0.5
 
 
 @dataclass
@@ -27,13 +57,18 @@ class Row:
     source: str = ""
     target: str = ""
     partial: bool = True  # 원문이 아직 중간 결과인지
-    translating: bool = False  # 번역 생성 중인지
-    skip_translation: bool = False  # 원문이 이미 한국어라 번역하지 않음
+    translating: bool = False  # 번역 생성 중인지 (임시 번역 포함)
+    korean: bool = False  # 원문이 이미 한국어라 번역하지 않음 (번역 글꼴로 크게)
+    no_mt: bool = False  # 번역하지 않는 문장 (번역 멈춤, 내 말 번역 끔 등)
     speaker: str = "other"
+
+    def copy_text(self) -> str:
+        return "\n".join(t for t in (self.source, self.target) if t)
 
 
 class CaptionOverlay(QWidget):
     toggled_click_through = Signal(bool)
+    style_changed = Signal()  # 글자 크기·배경·표시 내용을 바꿈 → 설정 저장
 
     def __init__(self, cfg: Config):
         super().__init__(None)
@@ -44,20 +79,45 @@ class CaptionOverlay(QWidget):
         self.status_text = "준비 중…"
         self.stats_text = ""
         self.click_through = False
-        self.opacity = float(self.settings.value("opacity", cfg.overlay_opacity))
         self.font_scale = float(self.settings.value("font_scale", 1.0))
-        self.show_source = self.settings.value("show_source", True) in (True, "true", "1", 1)
-        self._drag_from: QPoint | None = None
+        self._migrate_qsettings()
         self.menu: QMenu | None = None
+        # 스크롤: None 이면 최신 문장을 따라간다. 아니면 이 문장(id)의 아래쪽이 창 아래 끝에서 offset 만큼 내려가 있다
+        self._anchor: int | None = None
+        self._offset = 0
+        self._hover = False
+        self._buttons: list[tuple[str, QRect, str]] = []
+        self._row_rects: list[tuple[QRect, int]] = []
+        self._latest_rect: QRect | None = None
+        self._toast = ""
+        self._toast_until = 0.0
+        self._drag_from: QPoint | None = None
+        self._lines_cache: dict[tuple, tuple[list[tuple[str, float]], int]] = {}
 
         self.setWindowTitle("NPU 실시간 자막")
-        self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.Tool)
+        flags = Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool
+        if cfg.overlay_on_top:
+            flags |= Qt.WindowType.WindowStaysOnTopHint
+        self.setWindowFlags(flags)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
-        self.setMinimumSize(420, 110)
-        self.grip = QSizeGrip(self)
-        self.grip.setFixedSize(16, 16)
+        self.setMouseTracking(True)
+        self.setMinimumSize(360, 90)
         self._restore_geometry()
+
+    def _migrate_qsettings(self) -> None:
+        """예전에는 불투명도·원문 표시를 QSettings 에 따로 두었다 → 설정(config.json)으로 옮긴다."""
+        s = self.settings
+        if s.contains("show_source"):
+            if s.value("show_source") in (False, "false", "0", 0) and self.cfg.overlay_mode == "both":
+                self.cfg.overlay_mode = "target"
+            s.remove("show_source")
+        if s.contains("opacity"):
+            try:
+                self.cfg.overlay_opacity = float(s.value("opacity"))
+            except (TypeError, ValueError):
+                pass
+            s.remove("opacity")
 
     # ------------------------------------------------------------------ 위치/크기
     def _restore_geometry(self) -> None:
@@ -73,14 +133,8 @@ class CaptionOverlay(QWidget):
 
     def save_settings(self) -> None:
         self.settings.setValue("geometry", self.saveGeometry())
-        self.settings.setValue("opacity", self.opacity)
         self.settings.setValue("font_scale", self.font_scale)
-        self.settings.setValue("show_source", self.show_source)
         self.settings.sync()
-
-    def resizeEvent(self, e) -> None:  # noqa: N802
-        self.grip.move(self.width() - self.grip.width() - 4, self.height() - self.grip.height() - 4)
-        super().resizeEvent(e)
 
     # ------------------------------------------------------------------ 상태 표시
     def set_status(self, text: str, state: str | None = None) -> None:
@@ -101,15 +155,23 @@ class CaptionOverlay(QWidget):
         self.stats_text = " · ".join(parts)
         self.update()
 
+    def toast(self, text: str, seconds: float = 1.6) -> None:
+        """머리줄에 잠깐 알림 ("복사했습니다")."""
+        self._toast = text
+        self._toast_until = time.monotonic() + seconds
+        self.update()
+        QTimer.singleShot(int(seconds * 1000) + 50, self.update)
+
     # ------------------------------------------------------------------ 자막 데이터
     def _row(self, seg_id: int) -> Row:
         if seg_id not in self.rows:
+            out_of_order = bool(self.rows) and seg_id < next(reversed(self.rows))
             self.rows[seg_id] = Row()
-            # 순서 보장 (seg_id 오름차순)
-            self.rows = OrderedDict(sorted(self.rows.items()))
-            while len(self.rows) > max(1, self.cfg.overlay_lines):
+            if out_of_order:  # 마이크·PC 소리 문장이 엇갈려 끝나면: 순서 보장 (seg_id 오름차순)
+                self.rows = OrderedDict(sorted(self.rows.items()))
+            while len(self.rows) > MAX_ROWS:
                 self.rows.popitem(last=False)
-        return self.rows[seg_id]
+        return self.rows.get(seg_id) or Row()
 
     def on_partial(self, seg_id: int, text: str, t0: float, speaker: str = "other") -> None:
         if speaker == "me" and not self.cfg.show_mic_in_overlay:
@@ -117,7 +179,7 @@ class CaptionOverlay(QWidget):
         if seg_id in self.rows and not self.rows[seg_id].partial:
             return  # 이미 확정된 문장
         if self.rows and seg_id < next(iter(self.rows)):
-            return  # 화면에서 밀려난 오래된 문장
+            return  # 기록에서 밀려난 오래된 문장
         row = self._row(seg_id)
         row.source = text
         row.speaker = speaker
@@ -137,7 +199,8 @@ class CaptionOverlay(QWidget):
         row.partial = False
         row.speaker = speaker
         row.translating = will_translate
-        row.skip_translation = not will_translate
+        row.korean = not will_translate and _korean(text, lang)
+        row.no_mt = not will_translate and not row.korean
         self.update()
 
     def on_translation(self, seg_id: int, text: str, done: bool) -> None:
@@ -162,52 +225,246 @@ class CaptionOverlay(QWidget):
 
     def clear(self) -> None:
         self.rows.clear()
+        self._anchor, self._offset = None, 0
         self.update()
 
-    # ------------------------------------------------------------------ 설정 변경
-    def set_opacity(self, value: float) -> None:
-        self.opacity = min(max(value, 0.05), 1.0)
+    # ------------------------------------------------------------------ 모양 바꾸기 (단추·메뉴·설정 창)
+    def _changed(self) -> None:
+        self._lines_cache.clear()
         self.update()
+        self.style_changed.emit()
+
+    def set_opacity(self, value: float) -> None:
+        self.cfg.overlay_opacity = min(max(value, 0.0), 1.0)
+        self._changed()
+
+    def cycle_opacity(self) -> None:
+        cur = self.cfg.overlay_opacity
+        nxt = next((v for v in OPACITY_STEPS if v > cur + 0.01), OPACITY_STEPS[0])
+        self.set_opacity(nxt)
+        self.toast(f"배경 {round(nxt * 100)}%")
 
     def scale_font(self, factor: float) -> None:
-        self.font_scale = min(max(self.font_scale * factor, 0.6), 2.5)
-        self.update()
+        self.font_scale = min(max(self.font_scale * factor, 0.5), 3.0)
+        self._changed()
 
-    def set_show_source(self, show: bool) -> None:
-        self.show_source = show
+    def set_mode(self, mode: str) -> None:
+        self.cfg.overlay_mode = mode if mode in MODES else "both"
+        self._changed()
+
+    def cycle_mode(self) -> None:
+        keys = list(MODES)
+        self.set_mode(keys[(keys.index(self.cfg.overlay_mode) + 1) % len(keys)] if self.cfg.overlay_mode in keys
+                      else "both")
+        self.toast(MODES[self.cfg.overlay_mode])
+
+    def set_style(self, **kw) -> None:
+        """overlay_text_color, overlay_bg_color, overlay_outline, overlay_bold, overlay_fade, … 를 바꾼다."""
+        for k, v in kw.items():
+            setattr(self.cfg, k, v)
+        self._changed()
+
+    def set_on_top(self, on: bool) -> None:
+        self.cfg.overlay_on_top = on
+        geo = self.geometry()
+        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, on)
+        self.setGeometry(geo)
+        self.show()
+        self._changed()
+
+    def apply_config(self) -> None:
+        """설정 창에서 바꾼 값을 반영한다."""
+        if bool(self.windowFlags() & Qt.WindowType.WindowStaysOnTopHint) != self.cfg.overlay_on_top:
+            self.set_on_top(self.cfg.overlay_on_top)
+        self._lines_cache.clear()
         self.update()
 
     def set_click_through(self, enabled: bool) -> None:
         if enabled == self.click_through:
             return
         self.click_through = enabled
+        self._hover = False
         geo = self.geometry()
         self.setWindowFlag(Qt.WindowType.WindowTransparentForInput, enabled)
-        self.grip.setVisible(not enabled)
         self.setGeometry(geo)
         self.show()
         self.toggled_click_through.emit(enabled)
         self.update()
 
+    # ------------------------------------------------------------------ 복사
+    def copy_row(self, seg_id: int) -> None:
+        row = self.rows.get(seg_id)
+        if row is None or not row.copy_text():
+            return
+        QGuiApplication.clipboard().setText(row.copy_text())
+        self.toast("복사했습니다")
+
+    def copy_latest(self) -> None:
+        for seg_id, row in reversed(self.rows.items()):
+            if not row.partial and row.copy_text():
+                self.copy_row(seg_id)
+                return
+
+    # ------------------------------------------------------------------ 스크롤
+    @property
+    def following(self) -> bool:
+        return self._anchor is None
+
+    def follow_latest(self) -> None:
+        self._anchor, self._offset = None, 0
+        self.update()
+
+    def scroll_by(self, px: int) -> None:
+        """px > 0 이면 지난 문장 쪽(위)으로."""
+        ids = list(self.rows)
+        if not ids:
+            return
+        last = len(ids) - 1
+        bi = last if self._anchor is None else max(0, bisect_right(ids, self._anchor) - 1)
+        off = (0 if self._anchor is None else self._offset) + px
+        gap = self._gap_rows()
+        while bi > 0 and off > self._row_height(ids[bi]) + gap:
+            off -= self._row_height(ids[bi]) + gap
+            bi -= 1
+        while off < 0:
+            if bi >= last:
+                off = 0
+                break
+            bi += 1
+            off += self._row_height(ids[bi]) + gap
+        # 맨 위 문장 위로 빈 공간이 생기지 않게
+        above = sum(self._row_height(i) + gap for i in ids[:bi + 1]) - gap
+        view = self._body_rect().height()
+        if above - off < view:
+            off = max(0, above - view)
+        if bi >= last and off <= 0:
+            self.follow_latest()
+            return
+        self._anchor, self._offset = ids[bi], int(off)
+        self.update()
+
+    def newer_count(self) -> int:
+        if self._anchor is None:
+            return 0
+        return sum(1 for i, r in self.rows.items() if i > self._anchor and (r.source or r.target))
+
     # ------------------------------------------------------------------ 마우스
+    def _edges(self, pos: QPoint):
+        w, h = self.width(), self.height()
+        if pos.x() >= w - CORNER and pos.y() >= h - CORNER:
+            return Qt.Edge.RightEdge | Qt.Edge.BottomEdge
+        e = Qt.Edge(0)
+        if pos.x() <= EDGE:
+            e |= Qt.Edge.LeftEdge
+        elif pos.x() >= w - EDGE:
+            e |= Qt.Edge.RightEdge
+        if pos.y() <= EDGE:
+            e |= Qt.Edge.TopEdge
+        elif pos.y() >= h - EDGE:
+            e |= Qt.Edge.BottomEdge
+        return e
+
+    @staticmethod
+    def _edge_cursor(e) -> Qt.CursorShape:
+        lr = bool(e & (Qt.Edge.LeftEdge | Qt.Edge.RightEdge))
+        tb = bool(e & (Qt.Edge.TopEdge | Qt.Edge.BottomEdge))
+        if lr and tb:
+            main = (e & Qt.Edge.LeftEdge and e & Qt.Edge.TopEdge) or (e & Qt.Edge.RightEdge and e & Qt.Edge.BottomEdge)
+            return Qt.CursorShape.SizeFDiagCursor if main else Qt.CursorShape.SizeBDiagCursor
+        if lr:
+            return Qt.CursorShape.SizeHorCursor
+        if tb:
+            return Qt.CursorShape.SizeVerCursor
+        return Qt.CursorShape.ArrowCursor
+
+    def _button_at(self, pos: QPoint) -> tuple[str, QRect, str] | None:
+        return next((b for b in self._buttons if b[1].contains(pos)), None)
+
+    def _press_button(self, key: str) -> None:
+        if key == "smaller":
+            self.scale_font(1 / 1.1)
+        elif key == "bigger":
+            self.scale_font(1.1)
+        elif key == "bg":
+            self.cycle_opacity()
+        elif key == "mode":
+            self.cycle_mode()
+        elif key == "copy":
+            self.copy_latest()
+        elif key == "lock":
+            self.set_click_through(True)
+        elif key == "menu" and self.menu is not None:
+            self.menu.exec(QCursor.pos())
+
     def mousePressEvent(self, e) -> None:  # noqa: N802
+        pos = e.position().toPoint()
         if e.button() == Qt.MouseButton.LeftButton:
+            b = self._button_at(pos)
+            if b is not None:
+                self._press_button(b[0])
+                return
+            if self._latest_rect is not None and self._latest_rect.contains(pos):
+                self.follow_latest()
+                return
+            edges = self._edges(pos)
+            if edges and self.windowHandle() is not None and self.windowHandle().startSystemResize(edges):
+                return
             self._drag_from = e.globalPosition().toPoint() - self.frameGeometry().topLeft()
         elif e.button() == Qt.MouseButton.RightButton and self.menu is not None:
             self.menu.exec(e.globalPosition().toPoint())
 
     def mouseMoveEvent(self, e) -> None:  # noqa: N802
+        pos = e.position().toPoint()
         if self._drag_from is not None and e.buttons() & Qt.MouseButton.LeftButton:
             self.move(e.globalPosition().toPoint() - self._drag_from)
+            return
+        b = self._button_at(pos)
+        if b is not None:
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
+            QToolTip.showText(e.globalPosition().toPoint(), b[2], self)
+            return
+        QToolTip.hideText()
+        if self._latest_rect is not None and self._latest_rect.contains(pos):
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
+            return
+        self.setCursor(self._edge_cursor(self._edges(pos)))
 
     def mouseReleaseEvent(self, e) -> None:  # noqa: N802
         self._drag_from = None
 
-    def wheelEvent(self, e) -> None:  # noqa: N802
-        if e.modifiers() & Qt.KeyboardModifier.ControlModifier:
-            self.scale_font(1.08 if e.angleDelta().y() > 0 else 1 / 1.08)
+    def mouseDoubleClickEvent(self, e) -> None:  # noqa: N802
+        pos = e.position().toPoint()
+        if self._button_at(pos) is not None:
+            return
+        for rect, seg_id in self._row_rects:
+            if rect.contains(pos):
+                self.copy_row(seg_id)
+                return
 
-    # ------------------------------------------------------------------ 그리기
+    def wheelEvent(self, e) -> None:  # noqa: N802
+        dy = e.angleDelta().y() or e.angleDelta().x()
+        if not dy:
+            return
+        mods = e.modifiers()
+        if mods & Qt.KeyboardModifier.ControlModifier:
+            self.scale_font(1.08 if dy > 0 else 1 / 1.08)
+        elif mods & Qt.KeyboardModifier.ShiftModifier:
+            self.set_opacity(self.cfg.overlay_opacity + (0.05 if dy > 0 else -0.05))
+            self.toast(f"배경 {round(self.cfg.overlay_opacity * 100)}%")
+        else:
+            self.scroll_by(int(dy / 120 * 56 * self.font_scale))
+
+    def enterEvent(self, e) -> None:  # noqa: N802
+        self._hover = not self.click_through
+        self.update()
+
+    def leaveEvent(self, e) -> None:  # noqa: N802
+        self._hover = False
+        QToolTip.hideText()
+        self.unsetCursor()
+        self.update()
+
+    # ------------------------------------------------------------------ 배치 계산
     def _font(self, px: float, weight: QFont.Weight = QFont.Weight.Normal, italic: bool = False) -> QFont:
         f = QFont(self.cfg.font_family)
         f.setPixelSize(max(8, int(round(px))))
@@ -215,15 +472,161 @@ class CaptionOverlay(QWidget):
         f.setItalic(italic)
         return f
 
-    def _draw_text(self, p: QPainter, rect: QRect, flags, text: str, color: QColor, alpha: float) -> None:
-        shadow = QColor(C_SHADOW)
-        shadow.setAlphaF(shadow.alphaF() * alpha)
-        p.setPen(shadow)
-        p.drawText(rect.translated(1, 1), flags, text)
+    def _fonts(self) -> dict[str, QFont]:
+        bold = self.cfg.overlay_bold
+        w_tgt = QFont.Weight.DemiBold if bold in ("target", "both") else QFont.Weight.Normal
+        w_src = QFont.Weight.DemiBold if bold == "both" else QFont.Weight.Normal
+        s, t = self.cfg.font_size_source * self.font_scale, self.cfg.font_size_target * self.font_scale
+        return {"src": self._font(s, w_src), "src_i": self._font(s, w_src, italic=True), "tgt": self._font(t, w_tgt)}
+
+    def _colors(self) -> dict[str, QColor]:
+        base = QColor(self.cfg.overlay_text_color)
+        if not base.isValid():
+            base = QColor(255, 255, 255)
+        gray = QColor(150, 158, 170)
+        return {"tgt": base, "tgt_pending": _mix(base, gray, 0.35), "src": _mix(base, gray, 0.3),
+                "src_partial": _mix(base, gray, 0.55)}
+
+    def _header_height(self) -> int:
+        return QFontMetrics(self._font(12 * min(self.font_scale, 1.3))).height()
+
+    def _body_rect(self) -> QRect:
+        r = self.rect().adjusted(1, 1, -1, -1)
+        inner = r.adjusted(16, 8, -16, -10)
+        top = inner.top() + self._header_height() + 6
+        return QRect(inner.left(), top, inner.width() - 6, inner.bottom() - top)
+
+    def _gap_rows(self) -> int:
+        return int(10 * self.font_scale)
+
+    def _gap_lines(self) -> int:
+        return int(3 * self.font_scale)
+
+    def _blocks(self, row: Row, fonts: dict, colors: dict, last: bool = True) -> list[tuple[QFont, QColor, str]]:
+        """한 문장(줄)을 이루는 글 덩어리들: (글꼴, 색, 글).
+
+        last: 맨 아래(최신) 문장인지. 번역을 기다리는 앞 조각들("Um," "Well, if that is so abundant,")은
+        뒤 문장과 함께 번역되므로 조각마다 '…' 줄을 두지 않는다 (자리만 차지해서)."""
+        mode = self.cfg.overlay_mode
+        if row.korean:  # 한국어 원문은 번역 글꼴로 크게
+            return [(fonts["tgt"], colors["tgt"], row.source)] if row.source else []
+        src = []
+        if row.source:
+            src = [(fonts["src_i"] if row.partial else fonts["src"],
+                    colors["src_partial"] if row.partial else colors["src"], row.source)]
+        tgt = []
+        if row.target:
+            tgt = [(fonts["tgt"], colors["tgt_pending"] if row.translating else colors["tgt"], row.target)]
+        elif row.translating and last:
+            tgt = [(fonts["tgt"], colors["tgt_pending"], "…")]
+        if mode == "source":
+            blocks = src
+        elif mode == "target":
+            if tgt:
+                blocks = tgt
+            elif row.partial:
+                blocks = [(fonts["tgt"], colors["src_partial"], "…")] if row.source else []
+            elif row.translating:
+                blocks = []  # 뒤 문장과 함께 번역될 앞 조각
+            else:
+                blocks = src  # 번역하지 않는 문장(번역 멈춤 등)은 원문이라도
+        else:
+            blocks = tgt + src if self.cfg.overlay_target_first else src + tgt
+        if blocks and row.speaker == "me":  # 내 말은 앞에 '나' 를 붙이고 색을 달리한다
+            f0, _, t0 = blocks[0]
+            blocks[0] = (f0, C_ME, "나 · " + t0)
+        return blocks
+
+    def _lines(self, font: QFont, text: str, width: int) -> tuple[list[tuple[str, float]], int]:
+        """글을 너비에 맞춰 줄로 나눈다: ([(줄 글, 기준선 y)], 높이). 같은 입력은 다시 계산하지 않는다."""
+        key = (font.family(), font.pixelSize(), int(font.weight().value) if hasattr(font.weight(), "value")
+               else int(font.weight()), font.italic(), text, width)
+        hit = self._lines_cache.get(key)
+        if hit is not None:
+            return hit
+        layout = QTextLayout(text, font)
+        opt = QTextOption()
+        opt.setWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+        layout.setTextOption(opt)
+        layout.beginLayout()
+        y = 0.0
+        out: list[tuple[str, float]] = []
+        while True:
+            line = layout.createLine()
+            if not line.isValid():
+                break
+            line.setLineWidth(max(10, width))
+            line.setPosition(QPointF(0, y))
+            out.append((text[line.textStart(): line.textStart() + line.textLength()].rstrip(), y + line.ascent()))
+            y += line.height()
+        layout.endLayout()
+        if len(self._lines_cache) > 4000:
+            self._lines_cache.clear()
+        res = (out, int(round(y)))
+        self._lines_cache[key] = res
+        return res
+
+    def _row_height(self, seg_id: int) -> int:
+        row = self.rows.get(seg_id)
+        if row is None:
+            return 0
+        width = self._body_rect().width()
+        blocks = self._blocks(row, self._fonts(), self._colors(), last=seg_id == next(reversed(self.rows)))
+        if not blocks:
+            return 0
+        hs = [self._lines(f, t, width)[1] for f, _, t in blocks]
+        return sum(hs) + self._gap_lines() * (len(hs) - 1)
+
+    # ------------------------------------------------------------------ 그리기
+    def _draw_lines(self, p: QPainter, font: QFont, lines, x: int, y: int, color: QColor, alpha: float) -> None:
+        outline = int(self.cfg.overlay_outline)
         c = QColor(color)
         c.setAlphaF(c.alphaF() * alpha)
-        p.setPen(c)
-        p.drawText(rect, flags, text)
+        if outline > 0:  # 글자 테두리: 배경을 투명하게 해도 영상 위에서 읽히게
+            path = QPainterPath()
+            for text, base in lines:
+                path.addText(QPointF(x, y + base), font, text)
+            pen = QPen(QColor(0, 0, 0, int(235 * alpha)), outline * 2.2)
+            pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+            p.strokePath(path, pen)
+            p.fillPath(path, c)
+            return
+        p.setFont(font)
+        shadow = QColor(0, 0, 0, int(170 * alpha))
+        for text, base in lines:
+            p.setPen(shadow)
+            p.drawText(QPointF(x + 1, y + base + 1), text)
+            p.setPen(c)
+            p.drawText(QPointF(x, y + base), text)
+
+    def _draw_buttons(self, p: QPainter, right: int, top: int, h: int, font: QFont) -> int:
+        """머리줄 오른쪽에 조절 단추들을 그리고, 가장 왼쪽 단추의 x 를 돌려준다."""
+        fm = QFontMetrics(font)
+        items = [
+            ("menu", "⋯", "메뉴 (오른쪽 클릭과 같음)"),
+            ("lock", "클릭 통과", f"자막 뒤 창을 누를 수 있게 합니다 ({self.cfg.hotkey_click_through.upper()} 로 해제)"),
+            ("copy", "복사", "마지막 문장 복사 (문장을 더블클릭하면 그 문장)"),
+            ("mode", MODES.get(self.cfg.overlay_mode, "원문+번역"), "표시 내용: 원문+번역 → 번역만 → 원문만"),
+            ("bg", f"배경 {round(self.cfg.overlay_opacity * 100)}%", "배경 진하기 (Shift+휠)"),
+            ("bigger", "가+", "글자 크게 (Ctrl+휠)"),
+            ("smaller", "가−", "글자 작게 (Ctrl+휠)"),
+        ]
+        self._buttons = []
+        x = right
+        mouse = self.mapFromGlobal(QCursor.pos())
+        p.setFont(font)
+        for key, label, tip in items:
+            w = fm.horizontalAdvance(label) + 14
+            rect = QRect(x - w, top - 2, w, h + 4)
+            hot = rect.contains(mouse)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(70, 76, 92, 225) if hot else QColor(28, 31, 38, 190))
+            p.drawRoundedRect(rect, 5, 5)
+            p.setPen(QColor(255, 255, 255, 235))
+            p.drawText(rect, Qt.AlignmentFlag.AlignCenter, label)
+            self._buttons.append((key, rect, tip))
+            x -= w + 4
+        return x
 
     def paintEvent(self, e) -> None:  # noqa: N802
         p = QPainter(self)
@@ -231,17 +634,21 @@ class CaptionOverlay(QWidget):
         p.setRenderHint(QPainter.RenderHint.TextAntialiasing)
         r = self.rect().adjusted(1, 1, -1, -1)
 
-        # 배경
+        # 배경 (0% 여도 아주 옅게 칠한다: 완전히 투명한 곳은 마우스가 통과해 창을 잡을 수 없다)
         path = QPainterPath()
         path.addRoundedRect(r, 14, 14)
-        p.fillPath(path, QColor(14, 16, 22, int(self.opacity * 255)))
-        p.setPen(QPen(QColor(255, 255, 255, 26 if not self.click_through else 14), 1))
+        bg = QColor(self.cfg.overlay_bg_color)
+        if not bg.isValid():
+            bg = QColor(14, 16, 22)
+        bg.setAlpha(max(3, int(self.cfg.overlay_opacity * 255)))
+        p.fillPath(path, bg)
+        edge_alpha = 14 if self.click_through else (60 if self._hover else 26)
+        p.setPen(QPen(QColor(255, 255, 255, edge_alpha), 1))
         p.drawPath(path)
 
-        pad = 18
-        inner = r.adjusted(pad, 10, -pad, -12)
+        inner = r.adjusted(16, 8, -16, -10)
 
-        # 머리줄: 상태 점 + 상태 문구 / 오른쪽에 지연 시간
+        # 머리줄: 상태 점 + 상태 문구 / 오른쪽에 지연 시간 (마우스를 올리면 조절 단추)
         hfont = self._font(12 * min(self.font_scale, 1.3))
         p.setFont(hfont)
         hfm = QFontMetrics(hfont)
@@ -251,63 +658,108 @@ class CaptionOverlay(QWidget):
         p.setBrush(dot)
         p.drawEllipse(QPoint(inner.left() + 4, inner.top() + hh // 2), 4, 4)
         status = self.status_text
-        if self.click_through:
+        if time.monotonic() < self._toast_until:
+            status = self._toast
+        elif self.click_through:
             status += f"   ·   클릭 통과 중 ({self.cfg.hotkey_click_through.upper()} 로 해제)"
-        left_rect = QRect(inner.left() + 14, inner.top(), inner.width() - 14, hh)
+        left = inner.left() + 14
+        if self._hover and not self.click_through:
+            right_end = self._draw_buttons(p, inner.right(), inner.top(), hh, hfont)
+        else:
+            self._buttons = []
+            stats = self.stats_text if self.cfg.overlay_show_stats else ""
+            right_end = inner.right() - (hfm.horizontalAdvance(stats) + 8 if stats else 0)
+            if stats:
+                p.setPen(C_HEADER)
+                p.drawText(QRect(left, inner.top(), inner.right() - left, hh),
+                           Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, stats)
+        p.setFont(hfont)
+        status_rect = QRect(left, inner.top(), max(0, right_end - left - 6), hh)
+        status = hfm.elidedText(status, Qt.TextElideMode.ElideRight, max(0, right_end - left - 6))
+        p.setPen(QColor(0, 0, 0, 150))  # 배경을 투명하게 해도 읽히게 옅은 그림자
+        p.drawText(status_rect.translated(1, 1), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, status)
         p.setPen(C_HEADER)
-        stats_w = hfm.horizontalAdvance(self.stats_text) + 8 if self.stats_text else 0
-        p.drawText(left_rect.adjusted(0, 0, -stats_w, 0), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-                   hfm.elidedText(status, Qt.TextElideMode.ElideRight, left_rect.width() - stats_w))
-        if self.stats_text:
-            p.drawText(left_rect, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, self.stats_text)
+        p.drawText(status_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, status)
 
-        # 자막: 최신 문장을 맨 아래에, 위로 쌓으며 넘치면 오래된 것부터 잘린다
-        body = QRect(inner.left(), inner.top() + hh + 8, inner.width(), inner.bottom() - (inner.top() + hh + 8))
+        # 자막: 최신 문장을 맨 아래에, 위로 쌓는다. 스크롤했으면 그 문장이 맨 아래.
+        body = self._body_rect()
+        fonts, colors = self._fonts(), self._colors()
+        gap_rows, gap_lines = self._gap_rows(), self._gap_lines()
+        ids = list(self.rows)
+        self._row_rects = []
+        self._latest_rect = None
         p.save()
-        p.setClipRect(body)
-        f_src = self._font(self.cfg.font_size_source * self.font_scale)
-        f_src_i = self._font(self.cfg.font_size_source * self.font_scale, italic=True)
-        f_tgt = self._font(self.cfg.font_size_target * self.font_scale, QFont.Weight.DemiBold)
-        flags = Qt.AlignmentFlag.AlignLeft | Qt.TextFlag.TextWordWrap
-        y = body.bottom()
-        gap_rows = int(10 * self.font_scale)
-        gap_lines = int(3 * self.font_scale)
-        rows = list(self.rows.values())
-        if not rows and self.state == "live":
-            p.setFont(f_src_i)
-            self._draw_text(p, body, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignBottom,
-                            "소리를 기다리는 중…", C_SOURCE_PARTIAL, 0.8)
-        for age, row in enumerate(reversed(rows)):
-            alpha = (1.0, 0.72, 0.5, 0.38)[min(age, 3)]
-            blocks: list[tuple[QFont, QColor, str]] = []
-            if self.show_source or row.skip_translation:
-                if row.source:
-                    if row.skip_translation:  # 한국어 원문은 번역 글꼴로 크게
-                        blocks.append((f_tgt, C_TARGET, row.source))
-                    else:
-                        blocks.append((f_src_i if row.partial else f_src,
-                                       C_SOURCE_PARTIAL if row.partial else C_SOURCE, row.source))
-            if not row.skip_translation:
-                if row.target:
-                    blocks.append((f_tgt, C_TARGET_PENDING if row.translating else C_TARGET, row.target))
-                elif row.translating:
-                    blocks.append((f_tgt, C_TARGET_PENDING, "…"))
-            if not blocks:
-                continue
-            if row.speaker == "me":  # 내 말은 앞에 '나' 를 붙이고 색을 달리한다
-                f0, _, t0 = blocks[0]
-                blocks[0] = (f0, C_ME, "나 · " + t0)
-            heights = [QFontMetrics(f).boundingRect(QRect(0, 0, body.width(), 100000), flags, t).height()
-                       for f, _, t in blocks]
-            total = sum(heights) + gap_lines * (len(blocks) - 1)
-            y -= total
-            yy = y
-            for (font, color, text), h in zip(blocks, heights):
-                p.setFont(font)
-                self._draw_text(p, QRect(body.left(), yy, body.width(), h), flags, text, color, alpha)
-                yy += h + gap_lines
-            y -= gap_rows
-            if y < body.top():
-                break
+        p.setClipRect(body.adjusted(-4, -2, 4, 2))
+        if not ids and self.state == "live":
+            lines, h = self._lines(fonts["src_i"], "소리를 기다리는 중…", body.width())
+            self._draw_lines(p, fonts["src_i"], lines, body.left(), body.bottom() - h, colors["src_partial"], 0.8)
+        following = self._anchor is None
+        if ids:
+            bi = len(ids) - 1 if following else max(0, bisect_right(ids, self._anchor) - 1)
+            y = body.bottom() + (0 if following else self._offset)
+            limit = self.cfg.overlay_lines if following else 0
+            shown = 0
+            first_idx = bi
+            for idx in range(bi, -1, -1):
+                row = self.rows[ids[idx]]
+                blocks = self._blocks(row, fonts, colors, last=idx == len(ids) - 1)
+                if not blocks:
+                    continue
+                laid = [(f, c, self._lines(f, t, body.width())) for f, c, t in blocks]
+                total = sum(h for _, _, (_, h) in laid) + gap_lines * (len(laid) - 1)
+                y -= total
+                age = shown  # 화면에 그린 순서 (건너뛴 조각은 세지 않는다)
+                if not self.cfg.overlay_fade:
+                    alpha = 1.0
+                elif following:
+                    alpha = (1.0, 0.78, 0.6, 0.48)[min(age, 3)]
+                else:
+                    alpha = 0.92
+                yy = y
+                for font, color, (lines, h) in laid:
+                    self._draw_lines(p, font, lines, body.left(), yy, color, alpha)
+                    yy += h + gap_lines
+                self._row_rects.append((QRect(body.left(), y, body.width(), total), ids[idx]))
+                first_idx = idx
+                shown += 1
+                y -= gap_rows
+                if y < body.top() or (limit and shown >= limit):
+                    break
         p.restore()
+        if ids:
+            # 오른쪽 스크롤 표시: 지난 문장이 더 있거나 올려 보는 중일 때
+            if first_idx > 0 or not following:
+                n = len(ids)
+                track = QRect(r.right() - 9, body.top(), 3, body.height())
+                top_f, bot_f = first_idx / n, (bi + 1) / n
+                thumb_h = max(14, int(track.height() * (bot_f - top_f)))
+                thumb_y = min(track.bottom() - thumb_h, track.top() + int(track.height() * top_f))
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QColor(255, 255, 255, 22))
+                p.drawRoundedRect(track, 1.5, 1.5)
+                p.setBrush(QColor(255, 255, 255, 110 if self._hover or not following else 60))
+                p.drawRoundedRect(QRect(track.left(), thumb_y, 3, thumb_h), 1.5, 1.5)
+
+        # 올려 보는 중이면: 아래에 '최신 문장으로' 단추
+        if not following:
+            n_new = self.newer_count()
+            label = f"↓ 최신 문장으로  (새 문장 {n_new})" if n_new else "↓ 최신 문장으로"
+            f = self._font(12)
+            fm = QFontMetrics(f)
+            w, h = fm.horizontalAdvance(label) + 22, fm.height() + 8
+            rect = QRect(r.center().x() - w // 2, r.bottom() - h - 6, w, h)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(60, 130, 230, 230))
+            p.drawRoundedRect(rect, h // 2, h // 2)
+            p.setFont(f)
+            p.setPen(QColor(255, 255, 255))
+            p.drawText(rect, Qt.AlignmentFlag.AlignCenter, label)
+            self._latest_rect = rect
+
+        # 오른쪽 아래 크기 조절 표시
+        if not self.click_through:
+            p.setPen(QPen(QColor(255, 255, 255, 70 if self._hover else 40), 1.2))
+            br = r.bottomRight()
+            for k in (4, 8, 12):
+                p.drawLine(br.x() - k, br.y() - 3, br.x() - 3, br.y() - k)
         p.end()

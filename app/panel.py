@@ -172,10 +172,19 @@ class NotePanel(QWidget):
         sl.addWidget(self.summary_view)
         self.tabs.addTab(sum_box, "요약")
 
+        tr_box = QWidget()
+        tl = QVBoxLayout(tr_box)
+        tl.setContentsMargins(0, 6, 0, 0)
+        self.find = QLineEdit()
+        self.find.setPlaceholderText("기록에서 찾기 (원문·번역)")
+        self.find.setClearButtonEnabled(True)
+        self.find.textChanged.connect(lambda _: self._render_transcript())
+        tl.addWidget(self.find)
         self.transcript = QTextBrowser()
         self.transcript.setOpenLinks(False)
         self.transcript.anchorClicked.connect(self._anchor)
-        self.tabs.addTab(self.transcript, "전체 기록")
+        tl.addWidget(self.transcript)
+        self.tabs.addTab(tr_box, "전체 기록")
         split.addWidget(self.tabs)
 
         memo_box = QWidget()
@@ -305,21 +314,39 @@ class NotePanel(QWidget):
         sb = self.transcript.verticalScrollBar()
         at_bottom = sb.value() >= sb.maximum() - 30
         old = sb.value()
+        query = self.find.text().strip()
+        pat = re.compile(re.escape(query), re.I) if query else None
+
+        def mark(text: str) -> str:
+            t = html.escape(text)
+            if pat is None:
+                return t
+            q = re.compile(re.escape(html.escape(query)), re.I)
+            return q.sub(lambda m: f"<span style='background:#6b5a14;color:#ffffff'>{m.group(0)}</span>", t)
+
         parts = []
+        hits = 0
         for e in self.session.ordered_entries():
+            if pat is not None and not (pat.search(e.text) or pat.search(e.ko or "")):
+                continue
+            hits += 1
             who = SPEAKER_LABEL.get(e.speaker, e.speaker)
             who_color = "#78c8be" if e.speaker == "me" else "#8a93a3"
             parts.append(
                 f"<p style='margin:0 0 9px 0'>"
                 f"<a href='t:{e.t0}' style='color:#7aa2f7;text-decoration:none'>{fmt_ts(e.t0)}</a>"
                 f"&nbsp;<span style='color:{who_color};font-size:12px'>{who}</span><br>"
-                f"<span style='color:#c5ccd6'>{html.escape(e.text)}</span>"
-                + (f"<br><span style='color:#ffffff;font-size:14px'>{html.escape(e.ko)}</span>" if e.ko else "")
+                f"<span style='color:#c5ccd6'>{mark(e.text)}</span>"
+                + (f"<br><span style='color:#ffffff;font-size:14px'>{mark(e.ko)}</span>" if e.ko else "")
                 + "</p>"
             )
-        if self._partial is not None:
+        if self._partial is not None and pat is None:
             _, sp, text = self._partial
             parts.append(f"<p style='margin:0'><span style='color:#6b7385'><i>{html.escape(text)} …</i></span></p>")
+        if pat is not None:
+            parts.insert(0, f"<p style='color:#8a93a3;font-size:12px'>‘{html.escape(query)}’ — {hits}개 문장</p>")
+            at_bottom = False
+            old = 0
         if not parts:
             parts.append("<p style='color:#6b7385'>아직 인식된 내용이 없습니다.</p>")
         self.transcript.setHtml("".join(parts))

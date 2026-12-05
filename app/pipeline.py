@@ -23,16 +23,27 @@ _HANGUL = re.compile(r"[가-힣]")
 # 문장 반쪽이 나온다. 이걸 따로 번역하면 모델이 없는 뒷말을 지어낸다. 그래서 문장이 끝난 데(. ? !)까지만
 # 번역하고, 끝나지 않은 꼬리는 다음 말과 합친다.
 _SENT_END = re.compile(r"[.?!…。？！]+[\"'”’)\]]*(?=\s|$)")
+_CJK = re.compile("[぀-ヿ一-鿿가-힣]")  # 가나, 한자, 한글
 _ABBREV = {"mr", "mrs", "ms", "dr", "prof", "st", "jr", "sr", "vs", "etc", "e.g", "i.e", "u.s", "u.k", "no", "approx"}
 _FILLERS = {"um", "umm", "uh", "uhh", "er", "erm", "ah", "hmm", "mm", "mhm", "oh", "so", "well", "like", "and",
             "but", "or", "i", "mean", "you", "know", "okay", "ok", "right"}
-_HOLD_WAIT_S = 1.8  # 끝나지 않은 문장 뒤로 이 시간 동안 말이 이어지지 않으면 거기까지 번역
-_HOLD_MAX_S = 8.0  # 아무리 길어도 이 시간 넘게 붙잡지 않는다
-# 뒷말이 길게 이어져(구간의 20% 는 8초 이상) 끝나지 않은 말을 이만큼 붙잡고 있으면, 번역이 놀 때
-# 임시 번역을 먼저 띄운다. 문장이 완성되면 전체를 다시 번역해 바꾼다 (자막이 오래 비어 있지 않게).
+# 끝나지 않은 말 뒤로 이 시간 동안 말이 이어지지 않으면 (말을 멈췄으면) 끊긴 그대로 번역한다
+_HOLD_WAIT_S = 1.8
+# 끝난 문장이라도 짧으면 홀로 번역할 때 주어·시제를 잘못 짚기 쉽다 ("That would drive me crazy." →
+# "그렇게 하면 짜증나실 것 같아요", "Read continuously from morning till night." → "계속 읽으세요").
+# 말이 바로 이어지면 다음 문장과 묶어 번역하고, 이만큼 조용하면 그대로 번역한다.
+_SHORT_WAIT_S = 0.6
+_MIN_UNIT_WORDS = 10
+# 아무리 길어도 이 시간(첫 조각부터) 넘게 붙잡지 않는다. 쉼 없이 25초 넘게 이어지는 문장은 드물다.
+# 예전에는 8초였는데, 말을 이어 가는 동안 앞의 반쪽 문장("Just the sort of the basic")만 따로 번역해
+# 뜻이 끊겼다. 기다리는 동안에는 임시 번역을 띄운다.
+_HOLD_MAX_S = 20.0
+# 끝나지 않은 말을 이만큼 붙잡고 있으면, 번역이 놀 때 임시 번역을 먼저 띄운다 (다음 조각이 붙으면 다시).
+# 문장이 완성되면 전체를 다시 번역해 바꾼다 (자막이 오래 비어 있지 않게).
 _DRAFT_AFTER_S = 2.5
-_HOLD_MAX_CHARS = 300
-_MIN_HEAD_WORDS = 3  # 문장 끝에서 자를 때 앞부분이 이보다 짧으면 자르지 않고 같이 기다린다
+_HOLD_MAX_CHARS = 360
+# 앞 구간이 끝나고 이 시간 안에 같은 사람이 말을 이으면, 앞 구간 글을 Whisper 프롬프트로 넘겨 이어 받아 적게 한다
+_CONTEXT_GAP_S = 1.5
 _ECHO_WINDOW_S = 4.0  # 마이크 문장이 이 시간 안의 PC 소리 문장과 거의 같으면 스피커 소리가 마이크로 들어간 것
 _ECHO_SIMILARITY = 0.6
 _MT_MERGE_MAX_CHARS = 420  # 번역이 밀렸을 때 대기 중인 문장들을 이 길이까지 합쳐 한 번에 번역
@@ -47,8 +58,11 @@ def looks_korean(text: str, lang: str) -> bool:
 
 
 def _real_end(text: str, m: re.Match) -> bool:
-    """문장부호가 진짜 문장 끝인가 ("Mr." "U.S." 같은 줄임말의 점은 아니다)."""
-    if not m.group(0).startswith("."):
+    """문장부호가 진짜 문장 끝인가 ("Mr." "U.S." 같은 줄임말의 점, "and..." 처럼 말끝을 흐린 것은 아니다)."""
+    mark = m.group(0)
+    if "…" in mark or ".." in mark:
+        return False  # Whisper 는 말을 잇다 쉰 곳에 "..." 을 찍는다
+    if not mark.startswith("."):
         return True
     words = text[:m.start()].split()
     prev = words[-1].lower() if words else ""
@@ -66,6 +80,19 @@ def split_complete(text: str) -> tuple[str, str]:
 
 def sentence_complete(text: str) -> bool:
     return bool(text.strip()) and not split_complete(text)[1]
+
+
+def unit_size(text: str) -> int:
+    """번역 단위 크기: 띄어 쓰는 언어는 단어 수, 한중일 글자는 두 글자를 한 단어로."""
+    return max(len(text.split()), len(_CJK.findall(text)) // 2)
+
+
+def mark_cut(text: str) -> str:
+    """말하다 끊긴 조각임을 번역기에 알린다: 끝의 쉼표 등을 떼고 '…' 를 붙인다."""
+    t = text.rstrip()
+    if not t or sentence_complete(t) or t.endswith(("…", "...")):
+        return t
+    return t.rstrip(" ,;:-–—") + "…"
 
 
 def filler_only(text: str) -> bool:
@@ -137,6 +164,8 @@ class Pipeline:
         self._carry_from: int | None = None  # 꼬리가 원래 들어 있던 문장 id
         self._done_tr: dict[int, str] = {}  # 최근 완료된 번역 (꼬리 번역을 이어 붙일 때)
         self._drafted: tuple[int, ...] = ()  # 임시 번역을 이미 띄운 대기 문장들
+        self._stt_ctx: dict[str, tuple[str, float]] = {}  # 화자별 마지막 인식 문장과 끝 시각 (Whisper 프롬프트용)
+        self.mt_paused = False  # 번역만 잠시 멈춤 (받아 적기는 계속)
         self._recent_other: list[tuple[float, float, str]] = []  # 에코 판정용 PC 소리 문장
         self._last_stt = 0.0
         self._last_mt = 0.0
@@ -242,6 +271,7 @@ class Pipeline:
         self._carry_from = None
         self._done_tr = {}
         self._drafted = ()
+        self._stt_ctx = {}
         self._context = []
         self._recent_other = []
         self.segmenters = {}
@@ -259,6 +289,11 @@ class Pipeline:
             src.paused = paused
             if paused:
                 self._audio_q.put((sp, np.zeros(0, np.float32), -1.0))
+
+    def set_mt_paused(self, paused: bool) -> None:
+        """번역만 멈춘다 (NPU 를 쉬게). 받아 적기·기록은 계속한다. 기다리던 말은 마저 번역한다."""
+        self.mt_paused = paused
+        self._stt_wake.set()  # 기다리던 말은 인식 스레드가 _check_pending 에서 넘긴다
 
     def set_language(self, code: str) -> None:
         if self.stt is not None:
@@ -359,8 +394,15 @@ class Pipeline:
                     return self._partials.pop(sp)
         return None
 
+    def _stt_context(self, seg: Segment) -> str:
+        """같은 사람이 바로 앞(1.5초 안)에서 한 말: Whisper 가 끊긴 말을 이어 받아 적게 프롬프트로 넘긴다."""
+        prev = self._stt_ctx.get(seg.speaker)
+        if prev and -0.5 <= seg.t_start - prev[1] <= _CONTEXT_GAP_S:
+            return prev[0]
+        return ""
+
     def _transcribe(self, seg: Segment) -> None:
-        r = self.stt.transcribe(seg.audio)
+        r = self.stt.transcribe(seg.audio, self._stt_context(seg))
         if seg.final:
             self._last_stt = r.seconds
         self.ev.stats(self._stt_q.qsize(), self._mt_q.qsize(), self._last_stt, self._last_mt)
@@ -374,8 +416,10 @@ class Pipeline:
         if text and seg.speaker == "other":
             self._recent_other.append((seg.t_start, seg.t_end, text))
             self._recent_other = [x for x in self._recent_other if x[1] > seg.t_end - 30]
+        if text:
+            self._stt_ctx[seg.speaker] = (text, seg.t_end)
         will_translate = bool(
-            text and self.translator is not None and not looks_korean(text, r.language)
+            text and self.translator is not None and not self.mt_paused and not looks_korean(text, r.language)
             and (seg.speaker != "me" or self.cfg.mic_translate)
         )
         self.ev.final(seg.seg_id, text, r.language, seg.t_start, seg.t_end, seg.speaker, will_translate)
@@ -394,14 +438,23 @@ class Pipeline:
         else:
             self._submit_pending()  # 한국어 문장이 끼면 미뤄 둔 말은 바로 번역
 
+    def _pending_text(self) -> str:
+        return " ".join(t for _, t in self._pending)
+
     def _advance_pending(self) -> None:
-        """끝난 문장까지는 번역에 넘기고, 끝나지 않은 꼬리는 다음 말을 기다린다."""
-        combined = " ".join(t for _, t in self._pending)
-        if sentence_complete(combined) or len(combined) >= _HOLD_MAX_CHARS:
+        """끝난 문장까지는 번역에 넘기고, 끝나지 않은 꼬리는 다음 말을 기다린다.
+
+        끝난 문장이라도 짧으면(_MIN_UNIT_WORDS 단어 미만) 다음 말과 묶으려고 기다린다 (_check_pending 이 마무리)."""
+        combined = self._pending_text()
+        if len(combined) >= _HOLD_MAX_CHARS:
             self._submit_pending()
             return
+        if sentence_complete(combined):
+            if unit_size(combined) >= _MIN_UNIT_WORDS:
+                self._submit_pending()
+            return
         head, tail = split_complete(combined)
-        if not head or len(head.split()) < _MIN_HEAD_WORDS:
+        if not head or unit_size(head) < _MIN_UNIT_WORDS:
             return
         ids = [i for i, _ in self._pending if i is not None]
         speaker = self._pending_speaker
@@ -418,10 +471,12 @@ class Pipeline:
         return False
 
     def _submit_pending(self) -> None:
+        """기다리던 말을 모두 번역에 넘긴다. 문장이 끝나지 않았으면 끊긴 조각임을 '…' 로 알린다
+        (그냥 넘기면 "And it doesn't," → "그리고 그것은 아닙니다." 처럼 끝맺어 버린다)."""
         if not self._pending:
             return
         ids = [i for i, _ in self._pending if i is not None]
-        text = " ".join(t for _, t in self._pending)
+        text = mark_cut(self._pending_text())
         carry = self._carry_from if not ids else None
         self._pending = []
         self._carry_from = None
@@ -457,19 +512,25 @@ class Pipeline:
         return job
 
     def _check_pending(self) -> None:
-        """끝나지 않은 말을 너무 오래 붙잡고 있지 않도록: 말이 이어지지 않거나 오래되면 그대로 번역."""
+        """기다리던 말을 언제 번역할지: 말을 멈췄거나(끝난 문장은 0.6초, 끊긴 문장은 1.8초) 너무 오래 기다렸으면.
+        기다리는 동안 번역이 놀고 있으면 임시 번역을 띄운다."""
         if not self._pending:
             return
-        now = time.monotonic()
-        speaking = any(s.triggered for s in self.segmenters.values()) or not self._stt_q.empty()
-        if (now - self._pending_last > _HOLD_WAIT_S and not speaking) or now - self._pending_since > _HOLD_MAX_S:
+        if self.mt_paused:
             self._submit_pending()
-        elif now - self._pending_last > _DRAFT_AFTER_S and not self.translation_busy():
+            return
+        now = time.monotonic()
+        seg = self.segmenters.get(self._pending_speaker)
+        speaking = (seg is not None and seg.triggered) or not self._stt_q.empty()
+        text = self._pending_text()
+        wait = _SHORT_WAIT_S if sentence_complete(text) else _HOLD_WAIT_S
+        if (now - self._pending_last > wait and not speaking) or now - self._pending_since > _HOLD_MAX_S:
+            self._submit_pending()
+        elif now - self._pending_since > _DRAFT_AFTER_S and not self.translation_busy():
             ids = self._pending_ids()
             if ids and ids != self._drafted:
                 self._drafted = ids
-                self._mt_q.put(_MTJob(list(ids), " ".join(t for _, t in self._pending), self._pending_speaker,
-                                      draft=True))
+                self._mt_q.put(_MTJob(list(ids), mark_cut(text), self._pending_speaker, draft=True))
 
     def _pending_ids(self) -> tuple[int, ...]:
         return tuple(i for i, _ in self._pending if i is not None)

@@ -18,19 +18,23 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from app.config import Config  # noqa: E402
 from app.pipeline import (  # noqa: E402
-    Events, Pipeline, filler_only, looks_korean, sentence_complete, split_complete,
+    Events, Pipeline, filler_only, looks_korean, mark_cut, sentence_complete, split_complete, unit_size,
 )
 from app.session import MemoLine, Recorder, Session  # noqa: E402
-from app.stt import STTResult, script_language  # noqa: E402
+from app.stt import (  # noqa: E402
+    STTResult, clean_context, context_loop, mostly_prompt_terms, script_language, strip_context_echo,
+)
 from app.vad import Segment  # noqa: E402
 
 
 class FakeSTT:
     def __init__(self, script: dict[int, tuple[str, str]]):
         self.script = script  # seg_id -> (text, lang)
+        self.contexts: dict[int, str] = {}  # seg_id -> 받은 앞말 (Whisper 프롬프트)
 
-    def transcribe(self, audio):
+    def transcribe(self, audio, context=""):
         seg_id = int(audio[0])  # 테스트에서는 오디오 첫 샘플 값에 seg_id 를 실어 보낸다
+        self.contexts[seg_id] = context
         text, lang = self.script[seg_id]
         return STTResult(text, lang, 0.01)
 
@@ -105,7 +109,7 @@ class PipelineFlowTest(unittest.TestCase):
 
     def test_backlog_is_merged_when_translation_falls_behind(self):
         p = self.make({
-            1: ("We've read a lot of interviews about your childhood.", "en"),
+            1: ("We've read a lot of interviews about your childhood in South Africa.", "en"),
             2: ("I was just trying to understand the nature of reality.", "en"),
             3: ("What is the origin of the universe, and what is its end?", "en"),
             4: ("Could you say that again, please?", "en"),
@@ -123,7 +127,7 @@ class PipelineFlowTest(unittest.TestCase):
         p.stop()
         texts = [t for t, _ in p.translator.jobs]
         self.assertEqual(texts, [
-            "We've read a lot of interviews about your childhood.",
+            "We've read a lot of interviews about your childhood in South Africa.",
             "I was just trying to understand the nature of reality. What is the origin of the universe, and what is its end?",
             "Could you say that again, please?",  # 다른 사람(마이크) 말과는 합치지 않는다
         ])
@@ -162,11 +166,11 @@ class PipelineFlowTest(unittest.TestCase):
         p._on_segment(seg(1))
         time.sleep(1.0)
         self.assertEqual(p.translator.jobs, [])  # 끝나지 않은 말은 이어지는 말을 기다린다
-        time.sleep(1.4)  # 말이 이어지지 않으면 1.8초 뒤 그대로 번역
+        time.sleep(1.4)  # 말이 이어지지 않으면 1.8초 뒤, 끊긴 말임을 '…' 로 알리고 번역
         p.wait_idle(5)
         p.stop()
-        self.assertEqual([t for t, _ in p.translator.jobs], ["However,"])
-        self.assertEqual(self.translations[1], "KO(However,)")
+        self.assertEqual([t for t, _ in p.translator.jobs], ["However…"])
+        self.assertEqual(self.translations[1], "KO(However…)")
 
     def test_long_unfinished_sentence_waits_for_the_rest(self):
         # 길어도 문장이 끝나지 않았으면 따로 번역하지 않는다 (예전에는 48자 넘으면 바로 번역해서 뒷말을 지어냈다)
@@ -187,12 +191,14 @@ class PipelineFlowTest(unittest.TestCase):
 
     def test_unfinished_tail_moves_to_next_sentence(self):
         p = self.make({
-            1: ("Let's see where we stand in 2036. Now, of course, there are things that could", "en"),
+            1: ("Let's see where we stand in 2036 and what the world looks like. Now, of course, there are things "
+                "that could", "en"),
             2: ("derail this like a massive global war.", "en"),
         })
         p._on_segment(seg(1))
         time.sleep(0.5)
-        self.assertEqual([t for t, _ in p.translator.jobs], ["Let's see where we stand in 2036."])  # 끝난 데까지 먼저
+        self.assertEqual([t for t, _ in p.translator.jobs],
+                         ["Let's see where we stand in 2036 and what the world looks like."])  # 끝난 데까지 먼저
         p._on_segment(seg(2))
         time.sleep(0.3)
         p.wait_idle(5)
@@ -200,7 +206,7 @@ class PipelineFlowTest(unittest.TestCase):
         self.assertEqual(p.translator.jobs[1][0],
                          "Now, of course, there are things that could derail this like a massive global war.")
         self.assertEqual(self.merged, [])  # 1번 번역은 그대로 두고, 꼬리 번역은 2번에
-        self.assertEqual(self.translations[1], "KO(Let's see where we stand in 2036.)")
+        self.assertEqual(self.translations[1], "KO(Let's see where we stand in 2036 and what the world looks like.)")
         self.assertIn(2, self.translations)
 
     def test_draft_shown_while_waiting_for_long_continuation(self):
@@ -214,9 +220,9 @@ class PipelineFlowTest(unittest.TestCase):
         p._on_segment(seg(1))
         time.sleep(2.0)
         self.assertEqual(p.translator.jobs, [])  # 아직은 뒷말을 기다린다
-        time.sleep(1.0)  # 2.5초가 지나도 말이 이어지는 중이면 임시 번역을 먼저 띄운다
-        self.assertEqual([t for t, _ in p.translator.jobs], ["When I first read Animal Farm, I thought it was a"])
-        self.assertIn((1, "KO(When I first read Animal Farm, I thought it was a)"), self.shown)
+        time.sleep(1.0)  # 2.5초가 지나도 말이 이어지는 중이면 임시 번역을 먼저 띄운다 (끊긴 말이라 '…')
+        self.assertEqual([t for t, _ in p.translator.jobs], ["When I first read Animal Farm, I thought it was a…"])
+        self.assertIn((1, "KO(When I first read Animal Farm, I thought it was a…)"), self.shown)
         self.assertNotIn(1, self.translations)  # 확정 번역은 아니다
         time.sleep(0.5)
         self.assertEqual(len(p.translator.jobs), 1)  # 같은 대기 문장에 임시 번역은 한 번만
@@ -232,13 +238,86 @@ class PipelineFlowTest(unittest.TestCase):
         self.assertEqual(p._context, [(p.translator.jobs[1][0], self.translations[2])])  # 임시 번역은 맥락에 안 넣는다
 
     def test_lonely_tail_is_appended_to_its_sentence(self):
-        p = self.make({1: ("We tested it last week. And the reason was", "en")})
+        p = self.make({1: ("We tested the new planner on the highway last week. And the reason was", "en")})
         p._on_segment(seg(1))
         time.sleep(2.4)  # 꼬리 뒤로 말이 이어지지 않으면 꼬리만 번역해서 같은 줄 번역 뒤에 붙인다
         p.wait_idle(5)
         p.stop()
-        self.assertEqual([t for t, _ in p.translator.jobs], ["We tested it last week.", "And the reason was"])
-        self.assertEqual(self.translations[1], "KO(We tested it last week.) KO(And the reason was)")
+        self.assertEqual([t for t, _ in p.translator.jobs],
+                         ["We tested the new planner on the highway last week.", "And the reason was…"])
+        self.assertEqual(self.translations[1],
+                         "KO(We tested the new planner on the highway last week.) KO(And the reason was…)")
+
+    def test_short_head_stays_with_its_tail(self):
+        # 끝난 문장이 짧으면 꼬리와 떼어 따로 번역하지 않는다 (짧은 문장 홀로는 주어·시제를 잘못 짚는다)
+        p = self.make({1: ("We tested it last week. And the reason was", "en")})
+        p._on_segment(seg(1))
+        time.sleep(0.5)
+        self.assertEqual(p.translator.jobs, [])
+        time.sleep(1.9)
+        p.wait_idle(5)
+        p.stop()
+        self.assertEqual([t for t, _ in p.translator.jobs], ["We tested it last week. And the reason was…"])
+
+    def test_short_sentence_waits_for_the_next_while_speaking(self):
+        import types
+
+        p = self.make({
+            1: ("That would drive me crazy.", "en"),
+            2: ("So I just read continuously from morning till night.", "en"),
+        })
+        p.segmenters["other"] = types.SimpleNamespace(triggered=True)  # 바로 다음 말을 하는 중
+        p._on_segment(seg(1))
+        time.sleep(1.2)
+        self.assertEqual(p.translator.jobs, [])  # 짧은 문장은 다음 문장과 묶으려고 기다린다
+        p.segmenters["other"].triggered = False
+        p._on_segment(seg(2))
+        time.sleep(0.3)
+        p.wait_idle(5)
+        p.stop()
+        self.assertEqual([t for t, _ in p.translator.jobs],
+                         ["That would drive me crazy. So I just read continuously from morning till night."])
+        self.assertEqual(self.merged, [([1], 2)])
+
+    def test_short_sentence_translated_when_speaker_pauses(self):
+        p = self.make({1: ("That would drive me crazy.", "en")})
+        p._on_segment(seg(1))
+        time.sleep(0.3)
+        self.assertEqual(p.translator.jobs, [])
+        time.sleep(0.8)  # 말이 이어지지 않으면 0.6초 뒤 그대로 (끝난 문장이라 '…' 없음)
+        p.wait_idle(5)
+        p.stop()
+        self.assertEqual([t for t, _ in p.translator.jobs], ["That would drive me crazy."])
+
+    def test_whisper_gets_previous_words_when_speech_continues(self):
+        p = self.make({
+            1: ("I didn't actually get a lot of", "en"),
+            2: ("tutoring from my parents or anything.", "en"),
+            3: ("Next question, please.", "en"),
+        })
+        p._on_segment(seg(1, t=0.0))
+        p._on_segment(seg(2, t=1.4))  # 0.4초 쉬고 이어 말함
+        p._on_segment(seg(3, t=9.0))  # 한참 뒤
+        time.sleep(0.3)
+        p.wait_idle(5)
+        p.stop()
+        self.assertEqual(p.stt.contexts[1], "")
+        self.assertEqual(p.stt.contexts[2], "I didn't actually get a lot of")
+        self.assertEqual(p.stt.contexts[3], "")
+
+    def test_translation_pause_keeps_transcribing(self):
+        p = self.make({1: ("This sentence is long enough to be translated right away by itself.", "en"),
+                       2: ("And this one comes after the translation was paused by the user.", "en")})
+        p._on_segment(seg(1))
+        time.sleep(0.3)
+        p.wait_idle(5)
+        p.set_mt_paused(True)
+        p._on_segment(seg(2))
+        time.sleep(0.3)
+        p.wait_idle(5)
+        p.stop()
+        self.assertEqual(len(p.translator.jobs), 1)
+        self.assertEqual([f[4] for f in self.finals], [True, False])  # 받아 적기는 계속, 번역 예정만 꺼짐
 
     def test_filler_only_is_not_translated(self):
         p = self.make({1: ("Um,", "en"), 2: ("오늘 회의를 시작하겠습니다.", "ko")})
@@ -330,6 +409,41 @@ class PipelineFlowTest(unittest.TestCase):
         self.assertEqual(script_language("Good morning"), "latin")
         self.assertEqual(script_language("おはようございます"), "ja")
 
+    def test_trailing_off_is_not_a_sentence_end(self):
+        # Whisper 는 말을 잇다 쉰 곳에 "..." 을 찍는다 ("So I was like five years old and...")
+        self.assertFalse(sentence_complete("So I was like five years old and..."))
+        self.assertEqual(split_complete("Why are we here? Just the sort of the basic…"),
+                         ("Why are we here?", "Just the sort of the basic…"))
+        self.assertEqual(mark_cut("And it doesn't,"), "And it doesn't…")
+        self.assertEqual(mark_cut("This is done."), "This is done.")
+        self.assertEqual(mark_cut("I was like five and..."), "I was like five and...")
+        self.assertEqual(unit_size("That would drive me crazy."), 5)
+        self.assertEqual(unit_size("今日は会議を始めます"), 5)
+
+    def test_whisper_context_helpers(self):
+        self.assertEqual(clean_context("David Pérez, M.D.: Interviews in which you talk about"),
+                         "Interviews in which you talk about")
+        self.assertEqual(clean_context(" ".join(f"w{i}" for i in range(40))).split()[0], "w15")  # 끝 25단어만
+        self.assertEqual(strip_context_echo("the sort of the basic existential questions.",
+                                            "You know, just the sort of the basic"), "existential questions.")
+        self.assertEqual(strip_context_echo("you know, just the sort of", "You know, just the sort of the basic"), "")
+        self.assertEqual(strip_context_echo("existential questions.", "just the sort of the basic"),
+                         "existential questions.")
+        looped = ("being 11 or 12. David Pérez, M.D.: Yeah. David Pérez, M.D.: You're having a crisis. "
+                  "David Pérez, M.D.: Yeah.")
+        self.assertTrue(context_loop(looped, "David Pérez, M.D.: Interviews in which you talk about", 8.7))
+        self.assertTrue(context_loop("one two three four five six seven eight nine ten eleven twelve thirteen", "x", 2.0))
+        self.assertFalse(context_loop("I couldn't spell a word, and I thought, I must be just a complete idiot",
+                                      "I couldn't actually spell a word. And I remember the first day of class.", 7.9))
+
+    def test_glossary_echo_detected(self):
+        hint = "Glossary: SimLingo, LinkVLA, VLA."
+        self.assertTrue(mostly_prompt_terms("Glossary, SimLingo, LinkVLA,", hint))
+        self.assertTrue(mostly_prompt_terms("Glossary.", hint))
+        self.assertFalse(mostly_prompt_terms("SimLingo", hint))  # 용어 하나만 말한 것은 정상
+        self.assertFalse(mostly_prompt_terms("SimLingo and LinkVLA", hint))
+        self.assertFalse(mostly_prompt_terms("We compared SimLingo with LinkVLA on the benchmark.", hint))
+
 
 class SessionTest(unittest.TestCase):
     def test_save_load_export(self):
@@ -361,6 +475,30 @@ class SessionTest(unittest.TestCase):
             self.assertEqual(lines[1], "[00:02] 상대: 안녕하세요, 참석해 주셔서 감사합니다. (원문: thanks for joining.)")
             self.assertEqual(lines[2], "[01:10] 나: 제가 맡겠습니다.")
 
+    def test_csv_and_srt_export_join_merged_fragments(self):
+        import csv
+
+        with tempfile.TemporaryDirectory() as d:
+            s = Session.new(root=Path(d))
+            s.add_final(1, "Good morning,", "en", 1.0, 2.0)
+            s.add_final(2, "thanks for joining.", "en", 2.5, 4.0)
+            s.merge([1], 2)
+            s.add_translation(2, "안녕하세요, 참석해 주셔서 감사합니다.")
+            s.add_final(3, "Let's begin.", "en", 3725.0, 3726.5)
+            rows = s.lines_for_export()
+            self.assertEqual([r["text"] for r in rows], ["Good morning, thanks for joining.", "Let's begin."])
+            self.assertEqual(rows[0]["t0"], 1.0)
+            with s.export_csv().open(encoding="utf-8-sig", newline="") as f:
+                table = list(csv.reader(f))
+            self.assertEqual(table[0], ["시작", "끝", "화자", "원문", "번역"])
+            self.assertEqual(table[1][3:], ["Good morning, thanks for joining.", "안녕하세요, 참석해 주셔서 감사합니다."])
+            srt = s.export_srt().read_text(encoding="utf-8")
+            self.assertIn("1\n00:00:01,000 --> 00:00:04,000\n안녕하세요, 참석해 주셔서 감사합니다.\n"
+                          "Good morning, thanks for joining.\n", srt)
+            self.assertIn("2\n01:02:05,000 --> 01:02:06,500\nLet's begin.\n", srt)  # 번역 없으면 원문
+            ko = s.export_srt(Path(d) / "ko.srt", with_source=False).read_text(encoding="utf-8")
+            self.assertNotIn("Good morning", ko)
+
 
 class ConfigMigrationTest(unittest.TestCase):
     def test_old_default_mt_model_and_discrete_gpu_are_replaced(self):
@@ -380,6 +518,11 @@ class ConfigMigrationTest(unittest.TestCase):
                 self.assertEqual(cfg.mt_device, "NPU")
                 path.write_text(json.dumps({"mt_model": C.OLD_MT_MODEL, "config_version": 2}), encoding="utf-8")
                 self.assertEqual(C.Config.load().mt_model, C.OLD_MT_MODEL)  # 새 설정에서 직접 고른 것은 그대로
+                # 예전 기본값 '3문장' 은 '창 높이만큼(0)' 으로, 새 설정에서 고른 값은 그대로
+                path.write_text(json.dumps({"overlay_lines": 3, "config_version": 2}), encoding="utf-8")
+                self.assertEqual(C.Config.load().overlay_lines, 0)
+                path.write_text(json.dumps({"overlay_lines": 3, "config_version": C.CONFIG_VERSION}), encoding="utf-8")
+                self.assertEqual(C.Config.load().overlay_lines, 3)
             finally:
                 C.CONFIG_PATH, C.PROJECT_CONFIG = old
 
@@ -401,6 +544,13 @@ class TranslatorRetryTest(unittest.TestCase):
         t = Translator.__new__(Translator)
         t.cfg, t.glossary, t.llm, t.system = Config(), None, FakeLLM(), "sys"
         return t
+
+    def test_extra_instruction_is_added_to_system_prompt(self):
+        t = self.make(["좋습니다."])
+        t.cfg.mt_extra_prompt = "존댓말로 번역하세요."
+        self.assertEqual(t._system(), "sys 존댓말로 번역하세요.")
+        t.cfg.mt_extra_prompt = ""
+        self.assertEqual(t._system(), "sys")
 
     def test_question_answered_instead_of_translated_is_retried(self):
         t = self.make(["바로 그만이죠.", "얼마나 걸릴까요?"])

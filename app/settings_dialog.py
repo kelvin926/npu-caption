@@ -4,11 +4,12 @@ from __future__ import annotations
 import copy
 
 from PySide6.QtWidgets import (
-    QAbstractSpinBox, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFormLayout, QHBoxLayout, QLabel,
+    QAbstractSpinBox, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout, QLabel,
     QPlainTextEdit, QPushButton, QRadioButton, QSpinBox, QTabWidget, QVBoxLayout, QWidget,
 )
 
 from .config import LANGUAGES, Config
+from .overlay import BG_COLORS, BOLD, MODES, OUTLINES, TEXT_COLORS
 from .glossary import Glossary
 from .panel import STYLE
 
@@ -21,7 +22,7 @@ class SettingsDialog(QDialog):
         self.setWindowTitle("설정 — NPU 실시간 자막")
         self.setStyleSheet(STYLE + "QDialog { background: #12151b; } QComboBox, QSpinBox, QDoubleSpinBox "
                            "{ background: #1f2430; border: 1px solid #2c3342; border-radius: 4px; padding: 3px 6px; }")
-        self.resize(560, 520)
+        self.resize(580, 640)
         self.cfg = copy.deepcopy(cfg)
         self.glossary = glossary
         tabs = QTabWidget()
@@ -37,6 +38,11 @@ class SettingsDialog(QDialog):
         self.mt = QCheckBox("한국어로 번역")
         self.mt.setChecked(cfg.mt_enabled)
         f.addRow("", self.mt)
+        self.mt_extra = QPlainTextEdit(cfg.mt_extra_prompt)
+        self.mt_extra.setPlaceholderText("번역할 때 함께 지킬 지시 (비워 두어도 됩니다)\n"
+                                         "예: 반말 대신 존댓말로. / 'agent' 는 '에이전트' 로 적기.")
+        self.mt_extra.setFixedHeight(64)
+        f.addRow("번역 지시 추가", self.mt_extra)
         self.sum_on = QCheckBox("실시간 요약")
         self.sum_on.setChecked(cfg.summary_enabled)
         f.addRow("", self.sum_on)
@@ -103,8 +109,15 @@ class SettingsDialog(QDialog):
         # ---- 자막
         w = QWidget()
         f = QFormLayout(w)
+        self.mode = self._combo(MODES, cfg.overlay_mode)
+        f.addRow("보여 줄 내용", self.mode)
+        self.target_first = QCheckBox("번역을 원문 위에")
+        self.target_first.setChecked(cfg.overlay_target_first)
+        f.addRow("", self.target_first)
         self.lines = QSpinBox()
-        self.lines.setRange(1, 8)
+        self.lines.setRange(0, 30)
+        self.lines.setSpecialValueText("창 높이만큼")
+        self.lines.setSuffix(" 문장")
         self.lines.setValue(cfg.overlay_lines)
         f.addRow("표시할 문장 수", self.lines)
         self.fs_src = QSpinBox()
@@ -115,17 +128,39 @@ class SettingsDialog(QDialog):
         self.fs_tgt.setRange(10, 60)
         self.fs_tgt.setValue(cfg.font_size_target)
         f.addRow("번역 글자 크기", self.fs_tgt)
-        self.opacity = QDoubleSpinBox()
-        self.opacity.setRange(0.05, 1.0)
-        self.opacity.setSingleStep(0.05)
-        self.opacity.setValue(cfg.overlay_opacity)
+        self.text_color = self._combo(TEXT_COLORS, cfg.overlay_text_color)
+        f.addRow("글자 색", self.text_color)
+        self.bg_color = self._combo(BG_COLORS, cfg.overlay_bg_color)
+        f.addRow("배경색", self.bg_color)
+        self.opacity = QSpinBox()
+        self.opacity.setRange(0, 100)
+        self.opacity.setSingleStep(5)
+        self.opacity.setSuffix(" %")
+        self.opacity.setValue(round(cfg.overlay_opacity * 100))
         f.addRow("배경 불투명도", self.opacity)
+        self.outline = self._combo(OUTLINES, cfg.overlay_outline)
+        f.addRow("글자 테두리", self.outline)
+        self.bold = self._combo(BOLD, cfg.overlay_bold)
+        f.addRow("굵게", self.bold)
+        self.fade = QCheckBox("지난 문장은 흐리게")
+        self.fade.setChecked(cfg.overlay_fade)
+        self.stats = QCheckBox("머리줄에 인식·번역 시간 표시")
+        self.stats.setChecked(cfg.overlay_show_stats)
+        self.on_top = QCheckBox("자막 창 항상 위")
+        self.on_top.setChecked(cfg.overlay_on_top)
+        for c in (self.fade, self.stats, self.on_top):
+            f.addRow("", c)
         self.silence = QSpinBox()
         self.silence.setRange(200, 2000)
         self.silence.setSingleStep(50)
         self.silence.setSuffix(" ms")
         self.silence.setValue(cfg.min_silence_ms)
         f.addRow("문장 끝 판단 (무음 길이)", self.silence)
+        tip = QLabel("자막 창 위에서: 휠 = 지난 문장 보기, Ctrl+휠 = 글자 크기, Shift+휠 = 배경, "
+                     "더블클릭 = 문장 복사, 가장자리 끌기 = 크기 조절, 오른쪽 클릭 = 메뉴.")
+        tip.setObjectName("Muted")
+        tip.setWordWrap(True)
+        f.addRow(tip)
         tabs.addTab(w, "자막")
 
         # ---- 장치
@@ -170,6 +205,16 @@ class SettingsDialog(QDialog):
         bb.rejected.connect(self.reject)
         lay.addWidget(bb)
 
+    @staticmethod
+    def _combo(options: dict, value) -> QComboBox:
+        c = QComboBox()
+        for key, name in options.items():
+            c.addItem(name, key)
+        if c.findData(value) < 0:
+            c.addItem(str(value), value)
+        c.setCurrentIndex(c.findData(value))
+        return c
+
     def _dev_combo(self, value: str) -> QComboBox:
         c = QComboBox()
         c.setEditable(True)
@@ -200,6 +245,7 @@ class SettingsDialog(QDialog):
         c = self.cfg
         c.source_language = self.lang.currentData()
         c.mt_enabled = self.mt.isChecked()
+        c.mt_extra_prompt = self.mt_extra.toPlainText().strip()
         c.summary_enabled = self.sum_on.isChecked()
         c.summary_interval_s = self.sum_interval.value()
         c.record_audio = self.record.isChecked()
@@ -215,10 +261,19 @@ class SettingsDialog(QDialog):
         c.mic_enabled = self.mic.isChecked()
         c.mic_translate = self.mic_tr.isChecked()
         c.show_mic_in_overlay = self.mic_ov.isChecked()
+        c.overlay_mode = self.mode.currentData()
+        c.overlay_target_first = self.target_first.isChecked()
         c.overlay_lines = self.lines.value()
         c.font_size_source = self.fs_src.value()
         c.font_size_target = self.fs_tgt.value()
-        c.overlay_opacity = self.opacity.value()
+        c.overlay_text_color = self.text_color.currentData()
+        c.overlay_bg_color = self.bg_color.currentData()
+        c.overlay_opacity = self.opacity.value() / 100
+        c.overlay_outline = self.outline.currentData()
+        c.overlay_bold = self.bold.currentData()
+        c.overlay_fade = self.fade.isChecked()
+        c.overlay_show_stats = self.stats.isChecked()
+        c.overlay_on_top = self.on_top.isChecked()
         c.min_silence_ms = self.silence.value()
         c.stt_device = self.dev_stt.currentText().strip()
         c.mt_device = self.dev_mt.currentText().strip()

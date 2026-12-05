@@ -243,6 +243,56 @@ class Session:
             self.notes_path.write_text("\n".join(out), encoding="utf-8")
             return self.notes_path
 
+    def lines_for_export(self) -> list[dict]:
+        """내보내기용 줄: 합쳐 번역한 조각들은 한 줄로 (시작은 첫 조각, 원문은 이어 붙임)."""
+        rows: list[dict] = []
+        pending: dict[int, list[Entry]] = {}
+        for e in self.ordered_entries():
+            if e.merged_into is not None and e.merged_into in self.entries:
+                pending.setdefault(e.merged_into, []).append(e)
+                continue
+            parts = pending.pop(e.id, []) + [e]
+            row = {"t0": parts[0].t0, "t1": e.t1, "speaker": SPEAKER_LABEL.get(e.speaker, e.speaker),
+                   "text": " ".join(p.text for p in parts).strip(), "ko": e.ko}
+            rows.append(row)
+        for into, parts in pending.items():  # 합칠 대상이 아직 없는 조각 (기록 중) 은 그대로
+            for p in parts:
+                rows.append({"t0": p.t0, "t1": p.t1, "speaker": SPEAKER_LABEL.get(p.speaker, p.speaker),
+                             "text": p.text, "ko": p.ko})
+        rows.sort(key=lambda r: r["t0"])
+        return rows
+
+    def export_csv(self, path: Path | None = None) -> Path:
+        """엑셀에서 바로 열리는 표 (UTF-8 BOM): 시작, 끝, 화자, 원문, 번역."""
+        import csv
+
+        path = path or self.folder / "transcript.csv"
+        with path.open("w", encoding="utf-8-sig", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["시작", "끝", "화자", "원문", "번역"])
+            for r in self.lines_for_export():
+                w.writerow([fmt_ts(r["t0"]), fmt_ts(r["t1"]), r["speaker"], r["text"], r["ko"]])
+        return path
+
+    def export_srt(self, path: Path | None = None, with_source: bool = True) -> Path:
+        """녹음(audio.wav)이나 원본 영상에 맞춰 볼 수 있는 자막 파일. 번역 아래 줄에 원문."""
+        def ts(sec: float) -> str:
+            ms = int(round(max(0.0, sec) * 1000))
+            h, ms = divmod(ms, 3_600_000)
+            m, ms = divmod(ms, 60_000)
+            s, ms = divmod(ms, 1000)
+            return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
+
+        path = path or self.folder / "subtitles.srt"
+        out = []
+        for n, r in enumerate(self.lines_for_export(), 1):
+            lines = [r["ko"]] if r["ko"] else []
+            if with_source or not lines:
+                lines.append(r["text"])
+            out += [str(n), f"{ts(r['t0'])} --> {ts(max(r['t1'], r['t0'] + 0.8))}", *lines, ""]
+        path.write_text("\n".join(out), encoding="utf-8")
+        return path
+
 
 # ====================================================================== 녹음
 class _Track:

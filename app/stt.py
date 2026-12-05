@@ -46,6 +46,64 @@ def script_language(text: str) -> str:
     return lang if n else ""
 
 
+def _words(text: str) -> list[str]:
+    return re.findall(r"[\w']+", text.lower())
+
+
+def strip_context_echo(text: str, context: str) -> str:
+    """앞에서 한 말(프롬프트)을 Whisper 가 다시 받아 적은 앞부분을 뗀다.
+
+    프롬프트 끝의 몇 단어("the sort of the basic")를 되풀이하고 시작하면 그만큼 지운다.
+    프롬프트와 거의 같은 말만 나왔으면 (조용한 구간에서 프롬프트를 베낀 것) 빈 문자열.
+    """
+    ctx, out = _words(context), _words(text)
+    if not ctx or not out:
+        return text
+    if len(out) >= 4 and " ".join(out) in " ".join(ctx):
+        return ""
+    for k in range(min(len(ctx), len(out), 12), 2, -1):
+        if ctx[-k:] == out[:k]:
+            m = re.match(r"\W*" + r"\W+".join(re.escape(w) for w in out[:k]) + r"\W*", text, re.I)
+            if m:
+                return text[m.end():].strip()
+    return text
+
+
+def mostly_prompt_terms(text: str, prompt: str) -> bool:
+    """받아 적은 글이 거의 다 힌트의 용어("Glossary: A, B, C.")로만 되어 있는가."""
+    words = _words(text)
+    if not prompt or not (len(words) >= 3 or "glossary" in words):
+        return False
+    terms = set(_words(prompt))
+    return sum(w in terms for w in words) / len(words) >= 0.75
+
+
+_LABEL = re.compile(r"(?:^|(?<=[.?!]\s))[A-Z][\w.'’-]*(?:[ ,]+[A-Z][\w.'’-]*){0,4}:\s+")
+
+
+def clean_context(text: str, max_words: int = 25) -> str:
+    """프롬프트로 넘길 앞말: 끝의 몇 단어만, "David Pérez, M.D.:" 같은 화자 이름표는 빼고."""
+    text = _LABEL.sub("", text)
+    return " ".join(text.split()[-max_words:])
+
+
+def context_loop(text: str, context: str, seconds: float) -> bool:
+    """앞말을 프롬프트로 줬더니 그 일부를 되풀이하거나, 소리 길이에 비해 말이 지나치게 많이 나왔다."""
+    out = _words(text)
+    if seconds > 0 and len(out) / seconds > 5.5 and len(out) > 12:
+        return True
+    ctx = _words(context)
+    grams = {tuple(ctx[i:i + 3]) for i in range(len(ctx) - 2)}
+    seen: dict[tuple, int] = {}
+    for i in range(len(out) - 2):
+        g = tuple(out[i:i + 3])
+        if g in grams:
+            seen[g] = seen.get(g, 0) + 1
+            if seen[g] >= 2:
+                return True
+    return False
+
+
 @dataclass
 class STTResult:
     text: str
@@ -73,43 +131,62 @@ class SpeechRecognizer:
         self.language = code or "auto"
         self._recent_scripts.clear()
 
-    def _config(self, language: str | None, use_prompt: bool):
+    def _prompt(self, context: str, hint: bool = True) -> str:
+        """initial_prompt: 용어 힌트 + 바로 앞에서 한 말.
+
+        말하다 잠깐 쉬면 구간이 끊기는데, 끊긴 뒤 구간만 따로 받아 적으면 Whisper 가 새 문장처럼
+        대문자로 시작하고("Tutoring from tutors of my parents"), 앞 구간 끝에도 마침표를 찍는다.
+        앞에서 한 말을 프롬프트 끝에 두면 그 말에 이어서 받아 적는다 (Whisper 의 긴 녹음 받아쓰기와 같은 방식)."""
+        terms = self.glossary.whisper_prompt() if self.glossary and hint else ""
+        return " ".join(p for p in (terms, context.strip()) if p)
+
+    def _config(self, language: str | None, prompt: str):
         gen = self.pipe.get_generation_config()
         gen.task = "transcribe"
         gen.return_timestamps = False
         gen.max_new_tokens = 160
         if language and language not in ("auto", "latin"):
             gen.language = f"<|{language}|>"
-        if use_prompt and self.glossary:
-            prompt = self.glossary.whisper_prompt()
-            if prompt:
-                gen.initial_prompt = prompt
+        if prompt:
+            gen.initial_prompt = prompt
         return gen
 
-    def _run(self, audio: np.ndarray, language: str | None) -> str:
-        use_prompt = self._prompt_ok and bool(self.glossary)
+    def _run(self, audio: np.ndarray, language: str | None, context: str = "", hint: bool = True) -> str:
+        prompt = self._prompt(context, hint) if self._prompt_ok else ""
         try:
-            res = self.pipe.generate(audio, self._config(language, use_prompt))
+            res = self.pipe.generate(audio, self._config(language, prompt))
         except RuntimeError:
-            if not use_prompt:
+            if not prompt:
                 raise
             self._prompt_ok = False  # 이 장치에서 initial_prompt 가 안 되면 끄고 다시
-            res = self.pipe.generate(audio, self._config(language, False))
-            use_prompt = False
+            res = self.pipe.generate(audio, self._config(language, ""))
+            prompt = ""
         text = (res.texts[0] if res.texts else "").strip()
-        if use_prompt:  # 힌트의 용어 나열을 그대로 받아 적었으면 그 부분은 뗀다
-            text = strip_prompt_echo(text, self.glossary.whisper_prompt())
+        if prompt and hint and self.glossary:
+            terms = self.glossary.whisper_prompt()
+            if mostly_prompt_terms(text, terms):
+                # 말 대신 힌트의 용어 나열만 받아 적었다 ("Glossary, SimLingo, LinkVLA,"): 12초 말이 통째로
+                # 사라진 적이 있다. 힌트 없이 다시 받아 적는다.
+                return self._run(audio, language, context, hint=False)
+            text = strip_prompt_echo(text, terms)  # 앞부분에만 용어를 늘어놓았으면 그 부분만 뗀다
+        if prompt and context:
+            if context_loop(text, context, audio.size / 16000):
+                # 앞에서 한 말에 끌려 그 말투("David Pérez, M.D.: Yeah.")를 되풀이했다: 앞말 없이 다시
+                return self._run(audio, language, "", hint)
+            text = strip_context_echo(text, context)
         return text
 
-    def transcribe(self, audio: np.ndarray) -> STTResult:
+    def transcribe(self, audio: np.ndarray, context: str = "") -> STTResult:
+        """context: 같은 사람이 바로 앞에서 한 말 (이어지는 말이면). 없으면 ""."""
         t0 = time.perf_counter()
         if audio.size < int(0.3 * 16000):
             return STTResult("", "", 0.0)
         # Whisper 는 30초 창을 쓰므로 넘치면 뒤 30초만 사용 (분할기가 12초로 자르므로 보통 해당 없음)
         audio = np.ascontiguousarray(audio[-30 * 16000:], dtype=np.float32)
         lang = self.language
+        context = clean_context(context) if context else ""
         with self._lock:
-            text = self._run(audio, lang)
+            text = self._run(audio, lang, context)
             script = script_language(text)
             if lang == "auto" and text:
                 # 자동 감지는 짧은 영어 문장을 한국어로 '소리 나는 대로' 적는 일이 잦다.
@@ -118,7 +195,7 @@ class SpeechRecognizer:
                     if len(self._recent_scripts) >= 2 else ""
                 if script == "ko" and majority and majority != "ko" and audio.size < 16000 * 5:
                     retry_lang = "en" if majority == "latin" else majority
-                    text = self._run(audio, retry_lang)
+                    text = self._run(audio, retry_lang, context)
                     script = script_language(text)
             if script:
                 self._recent_scripts.append(script)
