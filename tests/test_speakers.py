@@ -317,6 +317,10 @@ class SessionPersonTest(unittest.TestCase):
             self.assertEqual([t.who(e) for e in t.ordered_entries()], ["화자 1", "김 교수", "나"])
             lines, _ = t.new_lines(0)
             self.assertTrue(lines[1].startswith("[00:03] 김 교수: Thanks"))
+            # 요약 모델에는 '화자 1' 같은 번호를 넘기지 않는다 (요약이 번호를 늘어놓았다): 이름 없는 사람은 '상대'
+            self.assertTrue(lines[0].startswith("[00:01] 상대: Hello"))
+            t.add_final(7, "네 좋습니다.", "ko", 8.0, 9.0, "room", 4)
+            self.assertEqual(t.new_lines(3)[0], ["[00:08] 네 좋습니다."])  # 대면 모드는 이름이 없으면 비운다
             srt = t.export_srt().read_text(encoding="utf-8")
             self.assertIn("[화자 1] Hello everyone.", srt)
             self.assertIn("[김 교수] Thanks for having me.", srt)

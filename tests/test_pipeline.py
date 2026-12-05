@@ -774,6 +774,7 @@ class SummaryCleanTest(unittest.TestCase):
         self.assertIn("- [1:05:12] 한 시간 넘음", out)
         self.assertIn("92%에서 71%, 2,000장", clean_summary("92%에서 71%, 2,000장").replace("9,2%", "92%"))
         self.assertEqual(clean_summary("- 회복율 9,2%에서 71%로"), "- 회복율 92%에서 71%로")
+        self.assertEqual(clean_summary("- 장비 이야기. [00:01, 00:05, 01:44]"), "- 장비 이야기. [00:01]")
 
     def test_missing_sections_and_memo_bullets(self):
         from app.summarizer import ensure_sections
@@ -782,16 +783,23 @@ class SummaryCleanTest(unittest.TestCase):
                "- [00:33] 우리 차량도 같은지 확인 (메모)\n- [00:40] 민수가 월요일에 보고 (메모)")
         out = ensure_sections(raw).replace("\n\n", "\n")
         heads = [ln for ln in out.splitlines() if ln.startswith("### ")]
-        self.assertEqual(heads, ["### 한 줄 요약", "### 주요 내용", "### 결정 사항", "### 할 일", "### 질문·확인할 것"])
-        main = out.split("### 결정 사항")[0]
+        self.assertEqual(heads, ["### 핵심 요약", "### 주요 내용", "### 할 일", "### 질문·확인할 것"])
+        main = out.split("### 할 일")[0]
         self.assertNotIn("(메모)", main)
-        self.assertIn("### 할 일\n- 민수가 월요일에 보고 (메모)", out)
-        self.assertIn("### 질문·확인할 것\n- 우리 차량도 같은지 확인 (메모)", out)
-        self.assertIn("### 결정 사항\n- 아직 없음", out)
-        # 이미 제자리에 있으면 그대로, 내용 있는 칸의 '아직 없음' 은 지운다
-        ok = ("### 한 줄 요약\n요약.\n### 주요 내용\n- [00:08] 내용\n### 결정 사항\n- 아직 없음\n"
-              "### 할 일\n- 보고하기\n- 아직 없음\n### 질문·확인할 것\n- 아직 없음")
-        self.assertEqual(ensure_sections(ok).replace("\n\n", "\n"), ok.replace("- 보고하기\n- 아직 없음", "- 보고하기"))
+        self.assertIn("### 할 일\n- 민수가 월요일에 보고 (메모) [00:40]", out)
+        self.assertIn("### 질문·확인할 것\n- 우리 차량도 같은지 확인 (메모) [00:33]", out)
+        self.assertNotIn("결정 사항", out)  # 내용 없는 칸은 제목째 뺀다
+        # '아직 없음'·'없음'·'확정된 것은 없다' 같은 줄만 있는 칸도 뺀다
+        ok = ("### 핵심 요약\n요약.\n### 주요 내용\n- **내용**: 설명. [00:08]\n### 결정 사항\n- 아직 없음\n"
+              "### 할 일\n- 보고하기\n- 없음\n### 질문·확인할 것\n- 현재 확정된 것은 없다.")
+        self.assertEqual(ensure_sections(ok).replace("\n\n", "\n"),
+                         "### 핵심 요약\n요약.\n### 주요 내용\n- **내용**: 설명. [00:08]\n### 할 일\n- 보고하기")
+        from app.summarizer import _is_none_bullet
+
+        for none in ("- 아직 없음", "- 없음.", "(해당 없음)", "- 확정된 것은 없다.", "- 없음 (메모)"):
+            self.assertTrue(_is_none_bullet(none), none)
+        for real in ("- 없어진 데이터를 다시 모으기로 했다", "- 없음표 처리 방식 확인", "- 아직 없는 기능 목록 정리"):
+            self.assertFalse(_is_none_bullet(real), real)
 
     def test_copied_lines_decisions_and_duplicates(self):
         from app.summarizer import ensure_sections
@@ -805,13 +813,13 @@ class SummaryCleanTest(unittest.TestCase):
                "### 할 일\n- [02:18] 법무팀 결과 공유받기 (메모)\n"
                "### 질문·확인할 것\n- [02:18] 법무팀 결과 공유받기 (메모)")
         out = ensure_sections(raw)
-        self.assertIn("- [02:38] 법무팀에 확인하겠습니다.", out)
-        self.assertIn("- [02:40] 데이터 2,000장 추가 수집\n", out)
+        self.assertIn("- 법무팀에 확인하겠습니다. [02:38]", out)
+        self.assertIn("- 데이터 2,000장 추가 수집 [02:40]\n", out)
         self.assertNotIn("Code Point", out)
         self.assertNotIn("I will", out)
-        self.assertIn("### 결정 사항\n- [01:04] 요소 그래프 업데이트를 최우선 과제로 결정했습니다.", out)
+        self.assertIn("### 결정 사항\n- 요소 그래프 업데이트를 최우선 과제로 결정했습니다. [01:04]", out)
         self.assertEqual(out.count("법무팀 결과 공유받기"), 1)
-        self.assertIn("### 질문·확인할 것\n- 아직 없음", out)
+        self.assertNotIn("질문·확인할 것", out)
 
     def test_memo_tags_carry_over_and_spoken_decisions(self):
         from app.summarizer import ensure_sections
@@ -825,12 +833,12 @@ class SummaryCleanTest(unittest.TestCase):
         out = ensure_sections(new, memos=memos, previous=prev)
         self.assertIn("- 밤 데이터 2,000개 수집 요청\n", out + "\n")           # 메모와 상관없어 (메모) 를 뗌
         self.assertIn("- 민소 담당, 월요일까지 진행 보고 (메모)", out)           # 비슷한 메모는 그대로
-        self.assertIn("### 결정 사항\n- [01:04] 요소 그래프 업데이트를 최우선으로", out)  # 빠진 결정 되살림
+        self.assertIn("### 결정 사항\n- 요소 그래프 업데이트를 최우선으로 [01:04]", out)  # 빠진 결정 되살림
         self.assertEqual(out.count("진행 보고"), 1)                              # 비슷한 할 일은 되살리지 않음
         lines = ["[01:19] 상대: 그럼 요소 그래프 업데이트로 결정합시다. (원문: Then let's decide ...)",
                  "[01:20] 상대: 좋습니다. (원문: Sounds good.)"]
         out = ensure_sections(new, memos=[], new_lines=lines)
-        self.assertIn("### 결정 사항\n- [01:19] 그럼 요소 그래프 업데이트로 결정합시다.", out)
+        self.assertIn("### 결정 사항\n- 그럼 요소 그래프 업데이트로 결정합시다. [01:19]", out)
         self.assertNotIn("(메모)", out)
 
     def test_wrong_minutes_and_similar_duplicates(self):
@@ -841,8 +849,8 @@ class SummaryCleanTest(unittest.TestCase):
                "### 결정 사항\n- 아직 없음\n### 할 일\n- [02:18] 밤 데이터 수집을 데이터 팀에 요청\n"
                "### 질문·확인할 것\n- [02:18] 밤 데이터 수집, 데이터 팀에 요청\n- [00:33] 우리 차량도 같은지 (메모)")
         out = ensure_sections(raw, memos=["[00:33] 우리 차량도 같은지"], known_times=known)
-        self.assertIn("- [01:11] 다\n- [01:13] 라\n- [01:43] 마", out)
-        self.assertIn("- [00:33] 우리 차량도 같은지 (메모)", out)  # 메모 시각은 그대로
+        self.assertIn("- 다 [01:11]\n- 라 [01:13]\n- 마 [01:43]", out)
+        self.assertIn("- 우리 차량도 같은지 (메모) [00:33]", out)  # 메모 시각은 그대로
         self.assertEqual(out.count("데이터 팀에 요청"), 1)
 
     def test_repeated_and_empty_bullets(self):
@@ -867,9 +875,9 @@ class SummaryCleanTest(unittest.TestCase):
     def test_compact_keeps_other_sections(self):
         from app.summarizer import Summarizer, count_main_items
 
-        long = ("### 한 줄 요약\n긴 요약.\n### 주요 내용\n"
-                + "\n".join(f"- [00:{i:02d}] 문장 {i} (메모: 적은 것)" for i in range(10, 26))
-                + "\n### 결정 사항\n- [00:20] 결정 하나\n### 할 일\n- 할 일 하나 (메모)\n### 질문·확인할 것\n- 질문 하나")
+        long = ("### 핵심 요약\n긴 요약.\n### 주요 내용\n"
+                + "\n".join(f"- 문장 {i} (메모: 적은 것) [00:{i:02d}]" for i in range(10, 26))
+                + "\n### 결정 사항\n- 결정 하나 [00:20]\n### 할 일\n- 할 일 하나 (메모)\n### 질문·확인할 것\n- 질문 하나")
 
         class FakeLLM:
             def __init__(self, reply):
@@ -881,18 +889,134 @@ class SummaryCleanTest(unittest.TestCase):
                 return self.reply
 
         summ = Summarizer.__new__(Summarizer)
-        summ.llm = FakeLLM("### 한 줄 요약\n짧은 요약.\n### 주요 내용\n- [00:10] 주제 A\n- [00:18] 주제 B")
+        summ.llm = FakeLLM("### 핵심 요약\n짧은 요약.\n### 주요 내용\n- **주제 A**: 설명. [00:10]\n- [00:18] 주제 B")
         seen = []
         out, _ = summ.compact(long, ["[00:30] 할 일 하나"], 10, on_partial=seen.append)
         self.assertEqual(count_main_items(out), 2)
         self.assertIn("짧은 요약.", out)
-        for kept in ("- [00:20] 결정 하나", "- 할 일 하나 (메모)", "- 질문 하나"):
+        for kept in ("- 결정 하나 [00:20]", "- 할 일 하나 (메모)", "- 질문 하나"):
             self.assertIn(kept, out)
             self.assertIn(kept, seen[-1])  # 정리 중에도 다른 칸은 계속 보인다
+        self.assertIn("- 주제 B [00:18]", out)  # 모델이 줄머리에 둔 시각도 끝으로
         # 결과가 줄지 않으면 원래 요약 그대로
         summ.llm = FakeLLM("### 주요 내용\n" + "\n".join(f"- [00:{i:02d}] x" for i in range(10, 30)))
         self.assertEqual(summ.compact(long, [], 10)[0], long)
         self.assertEqual(count_main_items(long), 16)
+
+    def test_bullets_read_as_topics_not_quotes(self):
+        from app.summarizer import ensure_sections
+
+        # 시각은 불릿 끝에 하나만 (줄머리 시각은 발언을 하나씩 옮겨 적게 만든다)
+        raw = ("### 핵심 요약\n로봇과 AI 이야기.\n### 주요 내용\n"
+               "- [02:54] **AI와 로봇**: 디지털 지능에 로봇이 더해지면 빨라진다고 봤다. [03:14]\n"
+               "- **경제**: 경제를 재화와 서비스로 정의했다. ([03:43])\n"
+               # 카페 요약처럼 발언을 따옴표로 옮긴 불릿
+               '- [01:23] 화자 3: "근데 이거는 확신이 안 들어가지고 그게 문제긴 하지" – 장치에 대한 불확실성을 이야기했다.\n'
+               '- [01:02] 화자 3: "Glossary, Man, He\'s a good one." – 혼란스러운 대화.\n'
+               "- [00:01] 참석자: 그를 한다고 하라. (의미 불명확)\n"
+               '- "엔드투엔드" 방식을 쓰기로 한 이유를 설명했다 [04:10]\n')
+        out = ensure_sections(raw)
+        self.assertIn("- **AI와 로봇**: 디지털 지능에 로봇이 더해지면 빨라진다고 봤다. [02:54]\n", out)
+        self.assertIn("- **경제**: 경제를 재화와 서비스로 정의했다. [03:43]", out)
+        self.assertIn("- 장치에 대한 불확실성을 이야기했다. [01:23]", out)
+        for gone in ("Glossary", "혼란스러운", "의미 불명확", "그를 한다고", "화자 3"):
+            self.assertNotIn(gone, out)
+        self.assertIn('"엔드투엔드" 방식', out)  # 용어를 감싼 따옴표는 둔다
+
+    def test_earlier_topics_are_kept_in_time_order(self):
+        from app.summarizer import ensure_sections
+
+        prev = ("### 핵심 요약\n.\n### 주요 내용\n- **AI와 영혼**: 기계가 감정을 가질 수 있는지 물었다. [02:24]\n"
+                "- **과학과 종교**: 둘은 같은 진리를 좇는 두 얼굴이라고 봤다. [02:05]\n"
+                "- **어린 시절 독서**: 볼거리가 없어 책을 많이 읽었다. [04:40]")
+        new = ("### 핵심 요약\n..\n### 주요 내용\n- **동물농장**: 공산주의를 풍자한 책이라고 소개했다. [05:04]\n"
+               "- **독서 경험**: 어릴 때 볼거리가 없어 책을 많이 읽었다고 했다. [04:40]")
+        out = ensure_sections(new, previous=prev)
+        main = out.split("### 주요 내용\n")[1].splitlines()
+        self.assertEqual([ln.split("**")[1] for ln in main], ["과학과 종교", "AI와 영혼", "독서 경험", "동물농장"])
+
+    def test_echoed_request_is_not_saved_and_lines_are_retried(self):
+        from app.summarizer import Summarizer, SummaryWorker
+
+        class FakeLLM:
+            def __init__(self):
+                self.replies = ["[경과 시간] 02:00\n[이전 요약]\n(아직 없음 — 처음 작성)\n[새로 들은 내용]\n[00:29] 나: 안녕",
+                                "### 핵심 요약\n인사를 나눴다.\n### 주요 내용\n- **시작**: 회의를 시작했다. [00:01]"]
+                self.users = []
+
+            def chat(self, system, user, max_new_tokens=0, on_partial=None, should_stop=None, history=()):
+                self.users.append(user)
+                reply = self.replies.pop(0)
+                if on_partial:
+                    on_partial(reply)
+                return reply
+
+        summ = Summarizer.__new__(Summarizer)
+        summ.llm, summ.glossary = FakeLLM(), None
+        with tempfile.TemporaryDirectory() as d:
+            s = Session.new(root=Path(d))
+            s.add_final(1, "회의를 시작하겠습니다. 오늘은 일정 이야기를 하겠습니다.", "ko", 1.0, 3.0)
+            shown = []
+            w = SummaryWorker(Config(), summ, clock=lambda: 120.0, on_partial=shown.append)
+            w.attach(s)
+            w.run_once(forced=True)
+            self.assertEqual(s.summary, "")  # 되풀이는 요약으로 저장하지 않는다
+            self.assertEqual(w.cursor, 0)  # 이 문장은 다음에 다시
+            self.assertFalse(any("[경과 시간]" in t for t in shown))  # 생성 중에도 보이지 않는다
+            w.run_once(forced=True)
+            self.assertIn("인사를 나눴다.", s.summary)
+            self.assertIn("회의를 시작하겠습니다", summ.llm.users[1])
+            self.assertEqual(w.cursor, 1)
+
+    def test_compact_that_drops_early_topics_is_rejected(self):
+        from app.summarizer import Summarizer
+
+        long = "### 핵심 요약\n.\n### 주요 내용\n" + "\n".join(f"- **주제 {i}**: 내용 {i}. [0{i}:00]" for i in range(9))
+
+        class FakeLLM:
+            def chat(self, system, user, max_new_tokens=0, on_partial=None, should_stop=None, history=()):
+                return "### 핵심 요약\n뒤쪽만.\n### 주요 내용\n- **뒤**: 뒤쪽 내용. [07:00]\n- **끝**: 끝 내용. [08:00]"
+
+        summ = Summarizer.__new__(Summarizer)
+        summ.llm = FakeLLM()
+        self.assertEqual(summ.compact(long, [], 5)[0], long)
+
+    def test_copied_transcript_and_made_up_items(self):
+        from app.summarizer import ensure_sections
+
+        # 카페 기록처럼 알아듣기 어려운 입력에서 8B 모델이 낸 것들
+        raw = ("### 핵심 요약\n노트북 이야기를 했다.\n[00:05] 화자 1: 3D.\n### 주요 내용\n- **장비**\n"
+               "  노트북만 들고 다닌다고 했다.\n  [00:01] 화자 1: 다른 것도 문제고\n  [00:39] 화자 6: 감사합니다.\n"
+               "- **결정된 내용**: 실무가 없다는 말로 현재 상태를 확인했다. [01:04]\n"
+               "### 결정 사항\n- \"할까 생각해. 최고 100mm\"라는 말로 기준이 제시되었다. [01:05]\n"
+               "- 다음 회의는 목요일 오후 두 시. [02:41]\n"
+               "### 질문·확인할 것\n- 한 두 달 차 어떤지에 대한 구체적인 내용은 논의되지 않았다.\n")
+        out = ensure_sections(raw)
+        self.assertIn("### 핵심 요약\n노트북 이야기를 했다.\n\n", out)
+        self.assertIn("- **장비**: 노트북만 들고 다닌다고 했다.\n", out)
+        self.assertIn("### 결정 사항\n- 다음 회의는 목요일 오후 두 시. [02:41]", out)
+        for gone in ("화자", "감사합니다", "결정된 내용", "100mm", "논의되지", "질문·확인할 것"):
+            self.assertNotIn(gone, out)
+        # '정리할 내용이 없다' 는 핵심 요약에만 (불릿으로 남으면 주제처럼 계속 되살아난다)
+        empty = ("### 핵심 요약\n알아들을 내용이 거의 없어 정리할 것이 없다.\n### 주요 내용\n"
+                 "- **음성 인식 오류**: 대부분 오류라 정리할 내용이 부족하다.\n- **메모**: 메모가 없어 추가 내용 없음.\n"
+                 "- **결론**: 내용이 부족하여 요약할 내용이 없음.\n- **과학과 종교**: 같은 진리를 좇는다고 봤다. [02:05]\n"
+                 "- **짧은 대화**: 간단한 말들이 오갔으나, 구체적인 내용은 없어 요약 대상이 되지 않는다. [02:01]\n"
+                 "### 질문·확인할 것\n- 내용이 불충분하여 추가할 것이 없음.")
+        self.assertEqual(ensure_sections(empty).replace("\n\n", "\n"),
+                         "### 핵심 요약\n알아들을 내용이 거의 없어 정리할 것이 없다.\n### 주요 내용\n"
+                         "- **과학과 종교**: 같은 진리를 좇는다고 봤다. [02:05]")
+        # 받은 요청을 답 앞에 되풀이한 것
+        echo = ("[경과 시간] 01:00\n[이전 요약]\n(아직 없음 — 처음 작성)\n[새로 들은 내용]\n[00:01] 다른 것도 문제고\n"
+                "[사용자 메모]\n(메모 없음)\n### 핵심 요약\n알아들을 내용이 거의 없다.")
+        self.assertEqual(ensure_sections(echo), "### 핵심 요약\n알아들을 내용이 거의 없다.")
+        # 마지막 정리에서 본 것: 핵심 요약을 두 번 쓰고, 주요 내용에 요청 조각이 끼었다
+        final = ("### 핵심 요약\n우주를 이해하는 것이 삶의 의미라고 봤다.\n"
+                 "우주를 이해하는 것이 삶의 의미라고 봤다. 이 관점이 모든 일을 잇는다.\n"
+                 "### 주요 내용\n[새로 들은 내용]\n[사용자 메모]\n(메모 없음)\n- **우주**: 우주를 이해하려 한다. [08:06]")
+        self.assertEqual(ensure_sections(final).replace("\n\n", "\n"),
+                         "### 핵심 요약\n우주를 이해하는 것이 삶의 의미라고 봤다. 이 관점이 모든 일을 잇는다.\n"
+                         "### 주요 내용\n- **우주**: 우주를 이해하려 한다. [08:06]")
 
 
 class RecorderTest(unittest.TestCase):

@@ -230,9 +230,8 @@ class Session:
         with self._lock:
             items = list(self.entries.values())[cursor:]
         out, used, n = [], 0, 0
-        multi = self.multi_people()
         for e in items:
-            line = self._summary_line(e, multi)
+            line = self._summary_line(e)
             if out and used + len(line) > limit_chars:
                 break
             out.append(line)
@@ -242,13 +241,23 @@ class Session:
 
     def lines_between(self, t_from: float, t_to: float) -> list[str]:
         """요약용: [mm:ss] 화자: 번역 (원문: …)"""
-        multi = self.multi_people()
-        return [self._summary_line(e, multi) for e in self.ordered_entries() if t_from <= e.t0 < t_to]
+        return [self._summary_line(e) for e in self.ordered_entries() if t_from <= e.t0 < t_to]
 
-    def _summary_line(self, e: "Entry", multi: bool | None = None) -> str:
+    def summary_who(self, e: "Entry") -> str:
+        """요약 모델에 넘길 말한 사람: 나 / 사용자가 붙인 이름 / 상대. 대면 모드에서 이름 없는 사람은 비운다.
+
+        '화자 3' 같은 번호는 자주 틀리고, 넘기면 요약이 '화자 1과 화자 3이…' 처럼 번호를 늘어놓았다."""
+        if e.speaker == "me":
+            return SPEAKER_LABEL["me"]
+        if e.person > 0 and str(e.person) in self.speaker_names:
+            return person_label(e.person, self.speaker_names)
+        return "" if e.speaker == "room" else SPEAKER_LABEL.get(e.speaker, e.speaker)
+
+    def _summary_line(self, e: "Entry") -> str:
         # 번역을 앞에 두면 요약 모델이 한국어로 정리한다 (원문을 앞에 두면 영어 문장을 그대로 옮겨 적곤 했다).
         # 원문은 잘못 들린 말·어색한 번역을 바로잡는 참고용으로 뒤에 붙인다.
-        line = f"[{fmt_ts(e.t0)}] {self.who(e, multi)}: "
+        who = self.summary_who(e)
+        line = f"[{fmt_ts(e.t0)}] " + (f"{who}: " if who else "")
         if e.ko and e.ko.strip() != e.text.strip():
             return line + f"{e.ko} (원문: {e.text})"
         return line + e.text
