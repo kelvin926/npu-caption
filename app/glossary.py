@@ -134,3 +134,25 @@ class Glossary:
             if len(words) >= limit:
                 break
         return f"Glossary: {', '.join(words)}." if words else ""
+
+
+def strip_prompt_echo(text: str, prompt: str) -> str:
+    """Whisper 가 initial_prompt 의 용어 나열을 받아 적은 앞부분을 떼어 낸다.
+
+    조용하거나 잘 안 들리는 구간에서 "VLA, SimLingo, shaping atoms." 처럼 힌트의 용어를 쉼표로 늘어놓고
+    시작하는 일이 있다. 맨 앞에 용어가 2개 이상 쉼표로 이어져 있을 때만 뗀다 (용어 하나로 시작하는 말은 그대로).
+    """
+    if not prompt or not text:
+        return text
+    terms = {t.strip().lower() for t in prompt.removeprefix("Glossary:").rstrip(".").split(",") if t.strip()}
+    label = re.match(r"\s*glossary\s*:\s*", text, re.I)  # "Glossary:" 까지 받아 적은 경우
+    rest = text[label.end():] if label else text
+    n = 0
+    while True:
+        m = re.match(r"\s*([^,.]+?)\s*(?:,|\.(?:\s|$)|$)\s*", rest)
+        if not m or not m.group(0) or m.group(1).lower() not in terms:
+            break
+        rest, n = rest[m.end():], n + 1
+    if n >= 2 or label:
+        return rest.strip()
+    return text

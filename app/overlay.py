@@ -152,9 +152,12 @@ class CaptionOverlay(QWidget):
         """짧은 조각 문장들을 뒤 문장 한 줄로 합친다 (번역이 한 번에 나오므로)."""
         if into_id not in self.rows:
             return
-        parts = [self.rows.pop(i).source for i in old_ids if i in self.rows]
+        old = [self.rows.pop(i) for i in old_ids if i in self.rows]
         row = self.rows[into_id]
-        row.source = " ".join(parts + [row.source]).strip()
+        row.source = " ".join([r.source for r in old] + [row.source]).strip()
+        drafts = " ".join(r.target for r in old if r.target).strip()
+        if drafts and not row.target:  # 앞 조각에 띄워 둔 임시 번역은 합친 줄에서 새 번역이 나올 때까지 보여 준다
+            row.target, row.translating = drafts, True
         self.update()
 
     def clear(self) -> None:

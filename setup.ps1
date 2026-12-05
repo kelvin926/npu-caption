@@ -12,4 +12,5 @@ if (-not (Test-Path $py)) {
 & $py -m pip install --upgrade pip
 & $py -m pip install -r (Join-Path $PSScriptRoot 'requirements.txt')
 & $py (Join-Path $PSScriptRoot 'scripts\download_models.py')
-Write-Host "`n설치 완료. run.bat 을 더블클릭해 실행하세요. (처음 실행 때 NPU 컴파일로 10분 가까이 걸릴 수 있습니다)"
+Write-Host "`n설치 완료. run.bat 을 더블클릭해 실행하세요. (처음 실행 때 NPU 컴파일로 몇 분 걸릴 수 있습니다)"
+Write-Host "번역 모델 원본(약 15GB)은 변환에만 쓰였습니다. 디스크가 부족하면 %USERPROFILE%\.cache\huggingface\hub 의 models--skt--A.X-4.0-Light 폴더를 지워도 됩니다."

@@ -25,7 +25,7 @@ def strip_think(text: str) -> str:
 
 
 class LLM:
-    def __init__(self, model: str, device: str, max_prompt_len: int = 1024):
+    def __init__(self, model: str, device: str, max_prompt_len: int = 1024, extra_props: dict | None = None):
         path = model_dir(model)
         if not path.exists():
             raise FileNotFoundError(f"LLM 모델이 없습니다: {path}\n먼저 setup.ps1 을 실행하세요.")
@@ -41,9 +41,24 @@ class LLM:
             # 내장 GPU 기본값(KV 캐시 int8 압축)에서는 긴 요약을 다시 쓸 때 숫자·시각이 깨지는 일이 있었다
             # (예: "30%" → "3,000m", "[00:23]" → "[00关心]"). f16 으로 두면 속도는 같고 깨짐이 사라진다.
             props["KV_CACHE_PRECISION"] = "f16"
+        props.update(extra_props or {})
         self.pipe = ov_genai.LLMPipeline(str(path), device, **props)
         self.tok = self.pipe.get_tokenizer()
         self.lock = threading.Lock()
+        # NPU 는 프롬프트 길이 한도를 넘으면 오류가 나므로, 넘칠 때는 오래된 맥락부터 뺀다
+        self.max_prompt_len = max_prompt_len if is_npu else 0
+
+    def _prompt(self, system: str, user: str, history: Sequence[tuple[str, str]]) -> str:
+        messages = [{"role": "system", "content": system}]
+        for u, a in history:
+            messages += [{"role": "user", "content": u}, {"role": "assistant", "content": a}]
+        messages.append({"role": "user", "content": user})
+        return self.tok.apply_chat_template(
+            messages, add_generation_prompt=True, extra_context={"enable_thinking": False}
+        )
+
+    def count_tokens(self, text: str) -> int:
+        return int(self.tok.encode(text, add_special_tokens=False).input_ids.data.shape[-1])
 
     def chat(
         self,
@@ -55,13 +70,15 @@ class LLM:
         history: Sequence[tuple[str, str]] = (),
     ) -> str:
         """history: 앞선 (사용자, 도우미) 대화 쌍. 번역에서는 (앞 원문, 그 번역) 을 넣어 맥락으로 쓴다."""
-        messages = [{"role": "system", "content": system}]
-        for u, a in history:
-            messages += [{"role": "user", "content": u}, {"role": "assistant", "content": a}]
-        messages.append({"role": "user", "content": user})
-        prompt = self.tok.apply_chat_template(
-            messages, add_generation_prompt=True, extra_context={"enable_thinking": False}
-        )
+        history = list(history)
+        prompt = self._prompt(system, user, history)
+        if self.max_prompt_len:
+            while history and self.count_tokens(prompt) > self.max_prompt_len - 8:
+                history = history[1:]
+                prompt = self._prompt(system, user, history)
+            while len(user) > 40 and self.count_tokens(prompt) > self.max_prompt_len - 8:
+                user = "…" + user[len(user) // 5:]  # 그래도 넘치면 요청의 앞부분부터 덜어 낸다
+                prompt = self._prompt(system, user, history)
         gen = self.pipe.get_generation_config()
         gen.max_new_tokens = max_new_tokens
         gen.do_sample = False
@@ -85,10 +102,10 @@ class LLM:
         return strip_think(out)
 
 
-def get_llm(model: str, device: str, max_prompt_len: int = 1024) -> LLM:
+def get_llm(model: str, device: str, max_prompt_len: int = 1024, extra_props: dict | None = None) -> LLM:
     is_npu = device.upper().startswith("NPU")
-    key = (model, device.upper(), max_prompt_len if is_npu else 0)
+    key = (model, device.upper(), max_prompt_len if is_npu else 0, tuple(sorted((extra_props or {}).items())))
     with _registry_lock:
         if key not in _registry:
-            _registry[key] = LLM(model, device, max_prompt_len)
+            _registry[key] = LLM(model, device, max_prompt_len, extra_props)
         return _registry[key]

@@ -11,6 +11,7 @@ import numpy as np
 import openvino_genai as ov_genai
 
 from .config import CACHE_DIR, Config, model_dir
+from .glossary import strip_prompt_echo
 
 # 무음·잡음에서 Whisper 가 자주 지어내는 문장들 (짧은 구간에서 단독으로 나오면 버린다)
 _HALLUCINATIONS = {
@@ -94,7 +95,11 @@ class SpeechRecognizer:
                 raise
             self._prompt_ok = False  # 이 장치에서 initial_prompt 가 안 되면 끄고 다시
             res = self.pipe.generate(audio, self._config(language, False))
-        return (res.texts[0] if res.texts else "").strip()
+            use_prompt = False
+        text = (res.texts[0] if res.texts else "").strip()
+        if use_prompt:  # 힌트의 용어 나열을 그대로 받아 적었으면 그 부분은 뗀다
+            text = strip_prompt_echo(text, self.glossary.whisper_prompt())
+        return text
 
     def transcribe(self, audio: np.ndarray) -> STTResult:
         t0 = time.perf_counter()

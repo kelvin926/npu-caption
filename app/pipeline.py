@@ -19,10 +19,20 @@ from .config import VAD_PATH, Config
 from .vad import IdAllocator, Segment, Segmenter, SileroVAD
 
 _HANGUL = re.compile(r"[가-힣]")
-_TERMINAL = tuple(".?!。？！…\"'”’)")
-_FRAGMENT_MAX_CHARS = 48  # 이보다 짧고 문장부호로 끝나지 않으면 '조각'으로 보고 다음 문장과 합친다
-_FRAGMENT_WAIT_S = 1.2  # 조각 뒤에 이 시간 안에 말이 이어지지 않으면 조각만 번역
-_FRAGMENT_MAX_HOLD_S = 8.0
+# 말하다 0.5초만 쉬어도 음성 인식 단위가 끊겨서 "An overwhelming amount of artificial intelligence" 처럼
+# 문장 반쪽이 나온다. 이걸 따로 번역하면 모델이 없는 뒷말을 지어낸다. 그래서 문장이 끝난 데(. ? !)까지만
+# 번역하고, 끝나지 않은 꼬리는 다음 말과 합친다.
+_SENT_END = re.compile(r"[.?!…。？！]+[\"'”’)\]]*(?=\s|$)")
+_ABBREV = {"mr", "mrs", "ms", "dr", "prof", "st", "jr", "sr", "vs", "etc", "e.g", "i.e", "u.s", "u.k", "no", "approx"}
+_FILLERS = {"um", "umm", "uh", "uhh", "er", "erm", "ah", "hmm", "mm", "mhm", "oh", "so", "well", "like", "and",
+            "but", "or", "i", "mean", "you", "know", "okay", "ok", "right"}
+_HOLD_WAIT_S = 1.8  # 끝나지 않은 문장 뒤로 이 시간 동안 말이 이어지지 않으면 거기까지 번역
+_HOLD_MAX_S = 8.0  # 아무리 길어도 이 시간 넘게 붙잡지 않는다
+# 뒷말이 길게 이어져(구간의 20% 는 8초 이상) 끝나지 않은 말을 이만큼 붙잡고 있으면, 번역이 놀 때
+# 임시 번역을 먼저 띄운다. 문장이 완성되면 전체를 다시 번역해 바꾼다 (자막이 오래 비어 있지 않게).
+_DRAFT_AFTER_S = 2.5
+_HOLD_MAX_CHARS = 300
+_MIN_HEAD_WORDS = 3  # 문장 끝에서 자를 때 앞부분이 이보다 짧으면 자르지 않고 같이 기다린다
 _ECHO_WINDOW_S = 4.0  # 마이크 문장이 이 시간 안의 PC 소리 문장과 거의 같으면 스피커 소리가 마이크로 들어간 것
 _ECHO_SIMILARITY = 0.6
 _MT_MERGE_MAX_CHARS = 420  # 번역이 밀렸을 때 대기 중인 문장들을 이 길이까지 합쳐 한 번에 번역
@@ -36,9 +46,32 @@ def looks_korean(text: str, lang: str) -> bool:
     return bool(letters) and len(_HANGUL.findall(text)) / len(letters) > 0.5
 
 
-def is_fragment(text: str) -> bool:
-    t = text.strip()
-    return len(t) < _FRAGMENT_MAX_CHARS and not t.endswith(_TERMINAL)
+def _real_end(text: str, m: re.Match) -> bool:
+    """문장부호가 진짜 문장 끝인가 ("Mr." "U.S." 같은 줄임말의 점은 아니다)."""
+    if not m.group(0).startswith("."):
+        return True
+    words = text[:m.start()].split()
+    prev = words[-1].lower() if words else ""
+    return prev not in _ABBREV and not re.fullmatch(r"[a-z]", prev)
+
+
+def split_complete(text: str) -> tuple[str, str]:
+    """(끝난 문장들, 아직 끝나지 않은 꼬리) 로 나눈다."""
+    cut = 0
+    for m in _SENT_END.finditer(text):
+        if _real_end(text, m):
+            cut = m.end()
+    return text[:cut].strip(), text[cut:].strip()
+
+
+def sentence_complete(text: str) -> bool:
+    return bool(text.strip()) and not split_complete(text)[1]
+
+
+def filler_only(text: str) -> bool:
+    """"Um," "So," "I mean," 처럼 군말뿐이라 따로 번역할 게 없는 조각."""
+    words = re.findall(r"[a-z']+", text.lower())
+    return all(w in _FILLERS for w in words)
 
 
 def _similar(a: str, b: str) -> float:
@@ -73,6 +106,13 @@ class _MTJob:
     seg_ids: list[int]
     text: str
     speaker: str = "other"
+    # 앞 문장에서 넘어온 꼬리만 남아 혼자 번역할 때: 그 번역을 이 문장(id) 번역 뒤에 이어 붙인다
+    append_to: int | None = None
+    # 끝나지 않은 말을 기다리는 동안 먼저 보여 줄 임시 번역 (확정하지 않고, 맥락·기록에도 넣지 않는다)
+    draft: bool = False
+
+    def target(self) -> int | None:
+        return self.seg_ids[-1] if self.seg_ids else self.append_to
 
 
 class Pipeline:
@@ -89,9 +129,14 @@ class Pipeline:
         self._stop = threading.Event()
         self._threads: list[threading.Thread] = []
         self._context: list[tuple[str, str]] = []  # 번역이 끝난 (원문, 번역) — 번역 맥락
-        self._pending: list[tuple[int, str]] = []  # 번역을 미뤄 둔 짧은 조각들
+        # 번역을 미뤄 둔, 아직 끝나지 않은 말 (id 가 None 이면 앞 문장에서 넘어온 꼬리)
+        self._pending: list[tuple[int | None, str]] = []
         self._pending_since = 0.0
+        self._pending_last = 0.0
         self._pending_speaker = "other"
+        self._carry_from: int | None = None  # 꼬리가 원래 들어 있던 문장 id
+        self._done_tr: dict[int, str] = {}  # 최근 완료된 번역 (꼬리 번역을 이어 붙일 때)
+        self._drafted: tuple[int, ...] = ()  # 임시 번역을 이미 띄운 대기 문장들
         self._recent_other: list[tuple[float, float, str]] = []  # 에코 판정용 PC 소리 문장
         self._last_stt = 0.0
         self._last_mt = 0.0
@@ -132,7 +177,10 @@ class Pipeline:
             self.ev.status(f"번역 모델 준비 중… ({self.cfg.mt_device}, 첫 실행은 몇 분 걸릴 수 있음)")
             t0 = time.perf_counter()
             self.translator = Translator(self.cfg, self.glossary)
-            self.ev.status(f"번역 준비 완료 ({time.perf_counter() - t0:.0f}초)")
+            if self.translator.fallback:
+                self.ev.status("번역 모델이 아직 없어 요약 모델로 대신 번역합니다 (setup.ps1 을 다시 실행하세요)")
+            else:
+                self.ev.status(f"번역 준비 완료 ({time.perf_counter() - t0:.0f}초)")
 
     def _make_segmenter(self, speaker: str) -> Segmenter:
         return Segmenter(
@@ -191,6 +239,9 @@ class Pipeline:
         with self._partial_lock:
             self._partials.clear()
         self._pending = []
+        self._carry_from = None
+        self._done_tr = {}
+        self._drafted = ()
         self._context = []
         self._recent_other = []
         self.segmenters = {}
@@ -333,15 +384,32 @@ class Pipeline:
         if will_translate:
             if self._pending and self._pending_speaker != seg.speaker:
                 self._submit_pending()  # 다른 사람 말과는 합치지 않는다
+            now = time.monotonic()
+            if not self._pending:
+                self._pending_since = now
             self._pending.append((seg.seg_id, text))
             self._pending_speaker = seg.speaker
-            if len(self._pending) == 1:
-                self._pending_since = time.monotonic()
-            combined = " ".join(t for _, t in self._pending)
-            if not is_fragment(combined):
-                self._submit_pending()
+            self._pending_last = now
+            self._advance_pending()
         else:
-            self._submit_pending()  # 한국어 문장이 끼면 미뤄 둔 조각은 바로 번역
+            self._submit_pending()  # 한국어 문장이 끼면 미뤄 둔 말은 바로 번역
+
+    def _advance_pending(self) -> None:
+        """끝난 문장까지는 번역에 넘기고, 끝나지 않은 꼬리는 다음 말을 기다린다."""
+        combined = " ".join(t for _, t in self._pending)
+        if sentence_complete(combined) or len(combined) >= _HOLD_MAX_CHARS:
+            self._submit_pending()
+            return
+        head, tail = split_complete(combined)
+        if not head or len(head.split()) < _MIN_HEAD_WORDS:
+            return
+        ids = [i for i, _ in self._pending if i is not None]
+        speaker = self._pending_speaker
+        carry = self._carry_from if not ids else None
+        self._mt_q.put(_MTJob(ids, head, speaker, carry))
+        self._pending = [(None, tail)]  # 꼬리는 마지막 문장 것: 다음 말과 합쳐 번역
+        self._carry_from = ids[-1] if ids else self._carry_from
+        self._pending_since = time.monotonic()
 
     def _is_echo(self, text: str, t0: float, t1: float) -> bool:
         for a, b, other in self._recent_other:
@@ -352,10 +420,12 @@ class Pipeline:
     def _submit_pending(self) -> None:
         if not self._pending:
             return
-        ids = [i for i, _ in self._pending]
+        ids = [i for i, _ in self._pending if i is not None]
         text = " ".join(t for _, t in self._pending)
+        carry = self._carry_from if not ids else None
         self._pending = []
-        self._mt_q.put(_MTJob(ids, text, self._pending_speaker))
+        self._carry_from = None
+        self._mt_q.put(_MTJob(ids, text, self._pending_speaker, carry))
 
     def translation_busy(self) -> bool:
         """번역 중이거나 번역할 문장이 기다리는 중 (요약·중간 결과가 양보할 때 본다)."""
@@ -374,25 +444,51 @@ class Pipeline:
         번역 한 번마다 지시문·용어집·앞 문장 맥락을 다시 읽는 시간이 들어서, 하나씩 하면
         말이 빠른 영상·강의에서 번역이 점점 더 뒤처진다.
         """
-        while len(job.text) < _MT_MERGE_MAX_CHARS:
+        while len(job.text) < _MT_MERGE_MAX_CHARS and not job.draft:
             with self._mt_q.mutex:
                 if not self._mt_q.queue:
                     break
                 nxt = self._mt_q.queue[0]
-                if nxt.speaker != job.speaker or len(job.text) + len(nxt.text) + 1 > _MT_MERGE_MAX_CHARS:
+                if nxt.draft or nxt.speaker != job.speaker or len(job.text) + len(nxt.text) + 1 > _MT_MERGE_MAX_CHARS:
                     break
                 self._mt_q.queue.popleft()
-            job = _MTJob(job.seg_ids + nxt.seg_ids, job.text + " " + nxt.text, job.speaker)
+            ids = job.seg_ids + nxt.seg_ids
+            job = _MTJob(ids, job.text + " " + nxt.text, job.speaker, None if ids else job.append_to)
         return job
 
     def _check_pending(self) -> None:
-        """조각을 너무 오래 붙잡고 있지 않도록: 말이 이어지지 않거나 오래되면 그대로 번역."""
+        """끝나지 않은 말을 너무 오래 붙잡고 있지 않도록: 말이 이어지지 않거나 오래되면 그대로 번역."""
         if not self._pending:
             return
-        waited = time.monotonic() - self._pending_since
+        now = time.monotonic()
         speaking = any(s.triggered for s in self.segmenters.values()) or not self._stt_q.empty()
-        if (waited > _FRAGMENT_WAIT_S and not speaking) or waited > _FRAGMENT_MAX_HOLD_S:
+        if (now - self._pending_last > _HOLD_WAIT_S and not speaking) or now - self._pending_since > _HOLD_MAX_S:
             self._submit_pending()
+        elif now - self._pending_last > _DRAFT_AFTER_S and not self.translation_busy():
+            ids = self._pending_ids()
+            if ids and ids != self._drafted:
+                self._drafted = ids
+                self._mt_q.put(_MTJob(list(ids), " ".join(t for _, t in self._pending), self._pending_speaker,
+                                      draft=True))
+
+    def _pending_ids(self) -> tuple[int, ...]:
+        return tuple(i for i, _ in self._pending if i is not None)
+
+    def _translate_draft(self, job: _MTJob) -> None:
+        """임시 번역: 확정 번역이 기다리면 바로 그만두고, 그사이 말이 이어졌으면(낡았으면) 버린다."""
+        target = job.target()
+
+        def stale() -> bool:
+            return not self._mt_q.empty() or self._pending_ids() != tuple(job.seg_ids)
+
+        if stale() or filler_only(job.text):
+            return
+        for i in job.seg_ids[:-1]:  # 앞 조각에 먼저 띄운 임시 번역은 이번 것(앞 조각 포함)으로 바꾼다
+            self.ev.translation(i, "", False)
+        text, _ = self.translator.translate(
+            job.text, on_partial=lambda t: None if stale() else self.ev.translation(target, t, False), abort=stale)
+        if text and not stale():
+            self.ev.translation(target, text, False)
 
     # ------------------------------------------------------------------ 번역 스레드
     def _mt_loop(self) -> None:
@@ -403,21 +499,37 @@ class Pipeline:
                 continue
             self._busy_mt = True
             try:
+                if job.draft:
+                    self._translate_draft(job)
+                    continue
                 job = self._take_backlog(job)
-                target_id = job.seg_ids[-1]
+                target_id = job.target()
+                if target_id is None:
+                    continue
                 if len(job.seg_ids) > 1:
                     self.ev.merged(job.seg_ids[:-1], target_id)
+                # 앞 문장에서 넘어온 꼬리만 남은 경우: 그 문장 번역 뒤에 이어 붙인다
+                prefix = self._done_tr.get(target_id, "") if not job.seg_ids else ""
+                if filler_only(job.text):  # "Um," "So," 뿐이면 번역하지 않는다
+                    if job.seg_ids:
+                        self.ev.translation(target_id, "", True)
+                    continue
                 # 번역은 한 줄로 차례대로 하므로, 지금까지 끝난 앞 문장 번역들이 곧 맥락이다
                 n = self.cfg.mt_context_segments
                 ctx = list(self._context[-n:]) if n > 0 else []
+                join = (lambda t, p=prefix: f"{p} {t}".strip())
                 text, dt = self.translator.translate(
-                    job.text, ctx, on_partial=lambda t, i=target_id: self.ev.translation(i, t, False)
+                    job.text, ctx, on_partial=lambda t, i=target_id: self.ev.translation(i, join(t), False)
                 )
                 self._last_mt = dt
                 if text:
                     self._context.append((job.text, text))
                     self._context = self._context[-20:]
-                self.ev.translation(target_id, text, True)
+                full = join(text)
+                self._done_tr[target_id] = full
+                if len(self._done_tr) > 50:
+                    self._done_tr.pop(next(iter(self._done_tr)))
+                self.ev.translation(target_id, full, True)
                 self.ev.stats(self._stt_q.qsize(), self._mt_q.qsize(), self._last_stt, self._last_mt)
             except Exception as e:  # noqa: BLE001
                 self.ev.error(f"번역 오류: {e}")

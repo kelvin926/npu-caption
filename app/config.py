@@ -50,6 +50,17 @@ def model_dir(repo_id: str) -> Path:
     return MODELS_DIR / repo_id.split("/")[-1]
 
 
+MT_MODEL = "local/A.X-4.0-Light-int4-cw-ov"
+OLD_MT_MODEL = "OpenVINO/Qwen3-8B-int4-cw-ov"  # 설정 버전 1 의 기본 번역 모델
+CONFIG_VERSION = 2
+
+
+def _integrated_only(device: str) -> str:
+    """외장 GPU(GPU.1 …)는 전력을 많이 써서 쓰지 않는다: 내장 GPU(GPU.0)로 바꾼다."""
+    d = (device or "").strip()
+    return "GPU.0" if d.upper().startswith("GPU.") and d.upper() != "GPU.0" else d
+
+
 @dataclass
 class Config:
     # --- 음성 인식 (Whisper) ---
@@ -62,10 +73,13 @@ class Config:
 
     # --- 번역 (LLM) ---
     mt_enabled: bool = True
-    mt_model: str = "OpenVINO/Qwen3-8B-int4-cw-ov"
+    # SK텔레콤 A.X 4.0 Light (7B, 한국어 전용): 같은 문장들로 비교해 보니 Qwen3-8B 보다 번역이 훨씬
+    # 자연스럽고("다섯 년" 같은 실수가 없다), 한국어 토큰 효율이 좋아 출력 토큰이 40% 적어 더 빠르다.
+    # 미리 변환된 것이 없어 setup 때 원본을 받아 NPU 용 int4 로 직접 변환한다 (scripts/convert_model.py).
+    mt_model: str = MT_MODEL
     mt_device: str = "NPU"
     target_language: str = "한국어"
-    mt_context_segments: int = 3  # 번역 시 참고로 넘길 직전 문장 수
+    mt_context_segments: int = 3  # 번역 시 넘길 직전 문장 수 (지금 번역기는 앞 문장을 넘기지 않는다)
 
     # --- 실시간 요약 (LLM) ---
     summary_enabled: bool = True
@@ -113,6 +127,8 @@ class Config:
     hotkey_bookmark: str = "ctrl+alt+b"
     hotkey_panel: str = "ctrl+alt+n"
 
+    config_version: int = CONFIG_VERSION
+
     @classmethod
     def load(cls) -> "Config":
         cfg = cls()
@@ -123,9 +139,15 @@ class Config:
                     data = json.loads(path.read_text(encoding="utf-8"))
                 except (OSError, json.JSONDecodeError):
                     continue
+                if data.get("config_version", 1) < 2 and data.get("mt_model") == OLD_MT_MODEL:
+                    # 예전 설정 파일은 모든 값을 저장해 두어서, 기본 번역 모델이 바뀐 것을 따라가지 못한다
+                    data["mt_model"] = MT_MODEL
+                data["config_version"] = CONFIG_VERSION
                 for key, value in data.items():
                     if key in known:
                         setattr(cfg, key, value)
+        for key in ("stt_device", "mt_device", "summary_device"):
+            setattr(cfg, key, _integrated_only(getattr(cfg, key)))
         return cfg
 
     def save(self) -> None:

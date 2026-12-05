@@ -67,15 +67,31 @@ def run_headless(args, cfg: Config) -> int:
             who = "나" if sp == "me" else "상대"
             print(f"[{fmt_ts(t0)}] #{i} {who} ({lang}) {text}", flush=True)
 
+    first_seen: dict[int, float] = {}  # 합쳐 번역한 줄: 가장 앞 조각이 확정된 시각
+    shown: dict[int, float] = {}  # 번역(임시·생성 중 포함)이 처음 화면에 보인 시각
+
     def on_translation(i, text, done):
+        now = time.monotonic()
+        if text and i not in shown:
+            shown[i] = now
         if done:
             session.add_translation(i, text)
-            lag = time.monotonic() - t_seen.get(i, time.monotonic())
+            lag = now - t_seen.get(i, now)
             lags.append(lag)
-            print(f"         → #{i} {text}   (원문 확정 후 {lag:.1f}s)", flush=True)
+            start = first_seen.pop(i, t_seen.get(i, now))
+            first = now - start
+            seen = shown.pop(i, now) - start
+            print(f"         → #{i} {text}   (원문 확정 후 {lag:.1f}s, 첫 조각부터 {first:.1f}s, 첫 표시 {seen:.1f}s)",
+                  flush=True)
 
     def on_merged(ids, into):
         session.merge(ids, into)
+        seen = [t_seen[x] for x in ids if x in t_seen]
+        if seen:
+            first_seen[into] = min(seen)
+        early = [shown.pop(x) for x in ids if x in shown]
+        if early:
+            shown[into] = min(early + ([shown[into]] if into in shown else []))
         print(f"         (조각 {ids} 를 #{into} 와 합쳐 번역)", flush=True)
 
     ev = Events(

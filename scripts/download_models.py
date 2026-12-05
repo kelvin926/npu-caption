@@ -1,6 +1,7 @@
 """필요한 모델을 받는다.
 
-- Whisper / 번역·요약 LLM: Hugging Face 의 OpenVINO 공식 계정에서 미리 변환된 모델
+- Whisper / 요약 LLM: Hugging Face 의 OpenVINO 공식 계정에서 미리 변환된 모델
+- 번역 LLM ("local/…"): 한국어 전용 모델 원본을 받아 직접 변환 (scripts/convert_model.py)
 - Silero VAD: GitHub (snakers4/silero-vad) 의 ONNX 파일
 
 사용법:  python scripts/download_models.py
@@ -12,6 +13,7 @@ import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from huggingface_hub import snapshot_download  # noqa: E402
 
@@ -33,6 +35,11 @@ def main() -> None:
             repos.append(repo)
     for repo in repos:
         target = model_dir(repo)
+        if repo.startswith("local/"):  # 미리 변환된 것이 없어서 원본을 받아 직접 변환하는 모델
+            from convert_model import convert
+
+            convert(target.name)
+            continue
         print(f"[모델] {repo} -> {target}")
         snapshot_download(repo_id=repo, local_dir=str(target))
         print(f"[모델] OK  {repo}")
