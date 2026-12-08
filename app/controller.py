@@ -795,15 +795,15 @@ class App:
             return
         # 설정 값이 아니라 지금 실제로 올라가 있는 장치 (설정을 바꾸고 다시 시작하기 전에도 맞게)
         t = self.pipe.translator
-        mt = "꺼짐" if t is None else f"A.X 4.0 Light · {where(getattr(t, 'device', self.cfg.mt_device))}"
+        mt = "꺼짐" if t is None else f"A.X({where(getattr(t, 'device', self.cfg.mt_device))})"
         if self._mt_switching:
-            mt += " (바꾸는 중)"
+            mt += " 바꾸는 중"
         summ = self.summarizer
         sm = ("올리는 중" if self._summary_loading else
-              f"Qwen3-8B · {where(getattr(summ.llm, 'device', self.cfg.summary_device))}" if summ is not None
+              f"Qwen3-8B({where(getattr(summ.llm, 'device', self.cfg.summary_device))})" if summ is not None
               else "꺼짐")
         stt_dev = getattr(self.pipe.stt, "device", None) or self.cfg.stt_device
-        self.panel.set_engines(f"인식 Whisper · {where(stt_dev)}   │   번역 {mt}   │   요약 {sm}")
+        self.panel.set_engines(f"인식 Whisper({where(stt_dev)})  ·  번역 {mt}  ·  요약 {sm}")
 
     def _set_mt_device(self, dev: str, couple_summary: bool = True, fallback: bool = False) -> None:
         """번역 장치를 바꾼다 (기록 중에도). couple_summary 면 외장 GPU 로 번역할 때만 내장 GPU 로 요약을 켠다

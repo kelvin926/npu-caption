@@ -42,7 +42,7 @@ C_ME = QColor(120, 200, 190)  # 내 마이크 문장 표시
 # 상태 점: 기록 중 = 빨강(노트 창 ● REC 와 같은 색), 일시정지·경고 = 주황, 대기·정리 = 회색
 DOT = {"loading": QColor(240, 180, 60), "live": QColor(235, 70, 60), "paused": QColor(240, 170, 60),
        "warn": QColor(240, 170, 60), "idle": QColor(150, 150, 150), "error": QColor(235, 90, 80)}
-C_REC = QColor(255, 110, 100)
+C_REC = QColor("#e5484d")  # 노트 창 REC 와 같은 빨강
 _HANGUL = re.compile(r"[가-힣]")
 
 

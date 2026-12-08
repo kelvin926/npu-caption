@@ -163,6 +163,9 @@ class HistoryWindow(QWidget):
 
         t = self.list_table = QTableWidget(0, 6)
         t.setHorizontalHeaderLabels(["날짜", "제목", "길이", "문장", "녹음", "요약"])
+        t.horizontalHeaderItem(1).setTextAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        for col in (2, 3, 4):
+            t.horizontalHeaderItem(col).setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         t.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         t.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         t.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
@@ -223,12 +226,14 @@ class HistoryWindow(QWidget):
             for col, val in enumerate(cells):
                 item = QTableWidgetItem(val)
                 item.setData(Qt.ItemDataRole.UserRole, str(s.folder))
-                if col != 1:
+                if col in (2, 3, 4):  # 숫자는 오른쪽 끝을 맞춰야 크기를 견주기 쉽다
+                    item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                elif col != 1:
                     item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
                 if col == 1:
                     item.setToolTip(s.title + (f"\n입력: {s.source}" if s.source else ""))
                     if s.default_title and s.preview:
-                        item.setForeground(QColor("#8a93a3"))
+                        item.setForeground(QColor(MUTED))
                 t.setItem(i, col, item)
         more = f" · '{self.filter.text().strip()}'로 거름" if q else ""
         self.list_info.setText(f"기록 {len(shown)}개 · 녹음 {_size(total)}{more}. 여러 개를 고르려면 Ctrl·Shift+클릭.")

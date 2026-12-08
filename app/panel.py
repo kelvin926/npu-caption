@@ -15,7 +15,7 @@ from typing import Callable
 
 from PySide6.QtCore import QSettings, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (
-    QColor, QGuiApplication, QKeySequence, QShortcut, QTextBlockFormat, QTextCharFormat, QTextCursor,
+    QColor, QGuiApplication, QKeySequence, QShortcut, QTextBlockFormat, QTextCharFormat, QTextCursor, QTextFormat,
 )
 from PySide6.QtWidgets import (
     QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMenu, QPushButton, QSizePolicy, QSplitter, QTabWidget,
@@ -40,9 +40,9 @@ QWidget {{ color: {TEXT}; font-family: 'Malgun Gothic'; font-size: 13px; }}
 QLabel#Clock {{ font-family: '{MONO}'; font-size: 22px; color: {TEXT}; }}
 QLabel#Rec {{ color: {REC_RED}; font-size: 12px; font-weight: 600; }}
 QLabel#Muted {{ color: {MUTED}; font-size: 12px; }}
-QLabel#Engines {{ color: {MUTED}; font-family: '{MONO}'; font-size: 11px; }}
+QLabel#Engines {{ color: {MUTED}; font-size: 11px; }}
 QLabel#SectionTitle {{ color: {TEXT2}; font-size: 12px; font-weight: 600; }}
-QLineEdit#Title {{ background: transparent; border: none; border-radius: 0; color: {TEXT}; font-size: 15px;
+QLineEdit#Title {{ background: transparent; border: none; border-radius: 0; color: {TEXT}; font-size: 17px;
     font-weight: 600; padding: 0; }}
 QLineEdit#Title:focus {{ border-bottom: 1px solid {ACCENT}; }}
 QPushButton, QToolButton {{ background: {RAISED}; border: 1px solid {LINE}; border-radius: 8px; padding: 6px 12px;
@@ -63,10 +63,10 @@ QWidget#ConsoleBar {{ background: {CARD}; border: 1px solid {LINE}; border-radiu
 QToolButton::menu-indicator {{ image: none; }}
 QTabWidget::pane {{ border: none; }}
 QTabBar {{ qproperty-drawBase: 0; }}
-QTabBar::tab {{ background: transparent; color: {MUTED}; padding: 6px 14px; margin-right: 4px; border: 1px solid transparent;
-    border-radius: 8px; font-weight: 600; }}
+QTabBar::tab {{ background: transparent; color: {MUTED}; padding: 6px 0 8px 0; margin-right: 20px; border: none;
+    border-bottom: 2px solid transparent; border-radius: 0; font-weight: 600; }}
 QTabBar::tab:hover {{ color: {TEXT2}; }}
-QTabBar::tab:selected {{ color: {TEXT}; background: {RAISED}; border-color: {LINE}; }}
+QTabBar::tab:selected {{ color: {TEXT}; border-bottom-color: {TEXT}; }}
 QTextBrowser, QPlainTextEdit {{ background: {CARD}; border: 1px solid {LINE}; border-radius: 12px; padding: 8px 10px;
     selection-background-color: #24406e; }}
 QSplitter::handle {{ background: {BG}; height: 12px; }}
@@ -149,18 +149,18 @@ def _tidy_markdown(doc) -> None:
         cur = QTextCursor(block)
         fmt = block.blockFormat()
         if fmt.headingLevel() > 0:
-            fmt.setTopMargin(0 if first else 20)
-            fmt.setBottomMargin(6)
+            fmt.setTopMargin(0 if first else 24)
+            fmt.setBottomMargin(8)
             cur.setBlockFormat(fmt)
             cur.select(QTextCursor.SelectionType.BlockUnderCursor)
             ch = QTextCharFormat()
-            ch.setFontPointSize(11)  # 제목은 크기 대신 색·굵기로 (본문과 같은 크기 가까이)
+            ch.setProperty(QTextFormat.Property.FontPixelSize, 12)  # 제목은 본문(14px)보다 작고 흐린 꼬리표처럼
             ch.setFontWeight(600)
             ch.setForeground(QColor(TEXT2))
             cur.mergeCharFormat(ch)
         else:
-            fmt.setLineHeight(150, QTextBlockFormat.LineHeightTypes.ProportionalHeight.value)
-            fmt.setBottomMargin(6)
+            fmt.setLineHeight(130, QTextBlockFormat.LineHeightTypes.ProportionalHeight.value)
+            fmt.setBottomMargin(8)
             cur.setBlockFormat(fmt)
         first = False
         block = block.next()
@@ -175,16 +175,30 @@ class ConsoleCell(QToolButton):
         self.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.setMinimumHeight(48)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)  # 누를 수 있는 칸
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(10, 6, 10, 6)
+        lay.setContentsMargins(12, 6, 10, 6)
         lay.setSpacing(2)
+        top = QHBoxLayout()
+        top.setSpacing(4)
         self._label = QLabel(label)
         self._label.setStyleSheet(f"color: {MUTED}; font-size: 11px; background: transparent;")
+        self._chevron = QLabel(chr(0xE70D))  # 펼침 표시 (메뉴가 있는 칸만)
+        self._chevron.setStyleSheet(f"color: {MUTED}; font-family: '{ICON_FONT}'; font-size: 9px; background: transparent;")
+        self._chevron.setVisible(False)
+        top.addWidget(self._label)
+        top.addStretch(1)
+        top.addWidget(self._chevron)
         self._value = QLabel(value)
         self._value.setStyleSheet(f"color: {TEXT}; font-size: 13px; background: transparent;")
-        for w in (self._label, self._value):
+        for w in (self._label, self._chevron, self._value):
             w.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-            lay.addWidget(w)
+        lay.addLayout(top)
+        lay.addWidget(self._value)
+
+    def setMenu(self, menu) -> None:  # noqa: N802
+        super().setMenu(menu)
+        self._chevron.setVisible(menu is not None)
 
     def set_value(self, value: str, lamp_color: str | None = None) -> None:
         """값 글. lamp_color 가 있으면 앞에 그 색 표시등 (켜짐 = 색, 꺼짐 = 어두운 회색)."""
@@ -200,12 +214,12 @@ def _log_row(t0: float | None, who_html: str, source: str, ko: str, partial: boo
     when = (f"<a href='t:{t0}' style='color:{MUTED};text-decoration:none;font-family:{MONO};font-size:11px'>"
             f"{fmt_ts(t0)}</a>" if t0 is not None else "")
     if ko:
-        body = (f"<div style='color:{TEXT};font-size:15px;line-height:140%'>{ko}</div>"
-                f"<div style='color:{MUTED};font-size:12px;margin-top:2px'>{source}</div>")
+        body = (f"<div style='color:{TEXT};font-size:15px;line-height:120%'>{ko}</div>"
+                f"<div style='color:{MUTED};font-size:12px;margin-top:4px'>{source}</div>")
     else:  # 아직 번역 전 (또는 번역하지 않는 문장): 원문을 조금 크게
-        body = f"<div style='color:{MUTED if partial else TEXT2};font-size:13px'>{source}{' …' if partial else ''}</div>"
+        body = f"<div style='color:{TEXT2};font-size:13px'>{source}{' …' if partial else ''}</div>"
     side = when + ((("<br>" if when else "") + who_html) if who_html else "")
-    return ("<table width='100%' cellspacing='0' cellpadding='0' style='margin-bottom:12px'><tr>"
+    return ("<table width='100%' cellspacing='0' cellpadding='0' style='margin-bottom:20px'><tr>"
             f"<td width='52' valign='top' style='padding-top:3px'>{side}</td><td valign='top'>{body}</td></tr></table>")
 
 
@@ -277,6 +291,7 @@ class NotePanel(QWidget):
         self.btn_pause.clicked.connect(self._toggle_pause)
         self.btn_end = QPushButton("기록 종료")
         self.btn_end.setObjectName("Danger")
+        self.btn_end.setIcon(glyph_icon("stop", "#ff9592"))
         self.btn_end.clicked.connect(self.end_requested.emit)
         self.btn_new = QPushButton("● 기록 시작")
         self.btn_new.setObjectName("Primary")
@@ -302,14 +317,19 @@ class NotePanel(QWidget):
         self.console.setObjectName("ConsoleBar")
         cl = QHBoxLayout(self.console)
         cl.setContentsMargins(4, 4, 4, 4)
-        cl.setSpacing(4)
+        cl.setSpacing(0)
         self.btn_source = self._console_button("입력", "PC 소리")
         self.btn_sound = self._console_button("회의 소리", "끔")
         self.btn_sound.clicked.connect(lambda: self.sound_toggled.emit(not self._sound_on))
         self.btn_sound.setToolTip("끔 = 소리 없이 자막만, 켬 = 이어폰·스피커로도 듣기\n"
                                   "(Teams·Zoom 의 스피커를 'CABLE Input' 으로 정해 두었을 때)")
         self.btn_device = self._console_button("번역", "NPU")
-        for b in (self.btn_source, self.btn_sound, self.btn_device):
+        for i, b in enumerate((self.btn_source, self.btn_sound, self.btn_device)):
+            if i:  # 칸 사이 가는 세로선 (위아래 8px 띄움)
+                div = QWidget()
+                div.setFixedWidth(1)
+                div.setStyleSheet(f"background: {LINE}; margin: 8px 0;")
+                cl.addWidget(div)
             cl.addWidget(b, 1)
         root.addWidget(self.console)
 
@@ -343,11 +363,12 @@ class NotePanel(QWidget):
         tl = QVBoxLayout(tr_box)
         tl.setContentsMargins(0, 8, 0, 0)
         tl.setSpacing(8)
+        # 찾기 칸은 탭 줄 오른쪽에 (기록 탭에서만): 회의 중에 한 줄을 아낀다
         self.find = QLineEdit()
         self.find.setPlaceholderText("기록에서 찾기")
         self.find.setClearButtonEnabled(True)
+        self.find.setFixedWidth(180)
         self.find.textChanged.connect(lambda _: self._render_transcript())
-        tl.addWidget(self.find)
         self.transcript = QTextBrowser()
         self.transcript.setOpenLinks(False)
         self.transcript.anchorClicked.connect(self._anchor)
@@ -373,6 +394,7 @@ class NotePanel(QWidget):
         sl.addLayout(sh)
         self.summary_view = QTextBrowser()
         self.summary_view.setOpenLinks(False)
+        self.summary_view.setStyleSheet("font-size: 14px;")  # 한국어 요약은 본문 글보다 작지 않게
         pal = self.summary_view.palette()  # 요약 속 시각 링크를 기록의 시각과 같은 색으로
         pal.setColor(pal.ColorRole.Link, QColor(ACCENT))
         self.summary_view.setPalette(pal)
@@ -382,6 +404,13 @@ class NotePanel(QWidget):
         # 회의 중 주로 보는 것은 기록이므로 '기록' 을 먼저 (TAB_LOG = 0, TAB_SUMMARY = 1)
         self.tabs.addTab(tr_box, "기록")
         self.tabs.addTab(sum_box, "요약")
+        # 모서리 자리는 탭 줄 높이에 딱 맞춰 잘리므로, 여백 상자에 넣어 오른쪽 테두리·아래 간격이 살아 있게
+        corner = QWidget()
+        cl = QHBoxLayout(corner)
+        cl.setContentsMargins(0, 0, 2, 6)
+        cl.addWidget(self.find)
+        self.tabs.setCornerWidget(corner, Qt.Corner.TopRightCorner)
+        self.tabs.currentChanged.connect(lambda i: corner.setVisible(i == self.TAB_LOG))
         split.addWidget(self.tabs)
 
         memo_box = QWidget()
@@ -404,21 +433,30 @@ class NotePanel(QWidget):
         self.memo.timestamp_clicked.connect(self.play_requested.emit)
         self.memo.memo_changed.connect(self._save_memo)
         ml.addWidget(self.memo)
+        self.memo.setMinimumHeight(88)
         split.addWidget(memo_box)
-        split.setSizes([600, 200])
+        split.setStretchFactor(0, 1)
+        split.setSizes([720, 120])
+        self._split = split
+        state = self.settings.value(f"split_{'review' if mode == 'review' else 'live'}")
+        if state is not None:
+            split.restoreState(state)
         root.addWidget(split, 1)
 
-        # ---- 바닥: 상태 한 줄 + 어떤 모델이 어디서 도는지
+        # ---- 바닥: 상태 한 줄 + 어떤 모델이 어디서 도는지 (한 덩어리로 붙여서)
+        foot = QVBoxLayout()
+        foot.setSpacing(2)
         self.status = QLabel("")
         self.status.setObjectName("Muted")
         self.status.setWordWrap(True)
         self.status.linkActivated.connect(self._open_saved)
-        root.addWidget(self.status)
+        foot.addWidget(self.status)
         self.engines = QLabel("")
         self.engines.setObjectName("Engines")
         self.engines.setWordWrap(True)
         self.engines.setVisible(False)
-        root.addWidget(self.engines)
+        foot.addWidget(self.engines)
+        root.addLayout(foot)
 
         sc = QShortcut(QKeySequence("Ctrl+S"), self)
         sc.activated.connect(self._save_memo)
@@ -465,7 +503,9 @@ class NotePanel(QWidget):
         self.setGeometry(scr.right() - w - 16 - off, scr.top() + 40 + off, w, scr.height() - 120)
 
     def save_geometry(self) -> None:
-        self.settings.setValue(f"geometry_{'review' if self.mode == 'review' else 'live'}", self.saveGeometry())
+        key = "review" if self.mode == "review" else "live"
+        self.settings.setValue(f"geometry_{key}", self.saveGeometry())
+        self.settings.setValue(f"split_{key}", self._split.saveState())  # 기록·메모 나눔 비율도
         self.settings.sync()
 
     def set_always_on_top(self, on: bool) -> None:
@@ -491,12 +531,14 @@ class NotePanel(QWidget):
                                   and self.session.audio_path.exists())
         self.btn_summary.setVisible(mode != "idle")
         self.btn_history.setVisible(mode in ("idle", "ended"))
+        # 기록 중이 아닐 때 큰 시계는 뜻이 없다: 작고 흐리게
+        self.clock_label.setStyleSheet("" if live else f"font-family: 'Malgun Gothic'; font-size: 12px; color: {MUTED};")
         self.console.setVisible(mode != "review")  # 지난 기록 창에는 회의 중 조작이 필요 없다
         self._update_sum_onoff_visible()
         if mode == "review" and self.session is not None:
             s = self.session
             self.setWindowTitle(f"NPU 노트 — {s.title} (지난 기록)")
-            self.clock_label.setText(fmt_ts(s.duration))
+            self.clock_label.setText(f"길이 {fmt_ts(s.duration)}")
             day = "월화수목금토일"[s.started.weekday()]
             self.status.setText(f"{s.started:%Y-%m-%d} ({day}) {s.started:%H:%M} · 길이 {fmt_ts(s.duration)}"
                                 + (f" · {s.source}" if s.source else ""))
@@ -560,7 +602,7 @@ class NotePanel(QWidget):
     def set_saved(self, path: str) -> None:
         """기록을 저장한 뒤: 긴 경로 대신 '폴더 열기' 링크 (경로는 말풍선)."""
         self._saved_folder = str(Path(path).parent) if Path(path).suffix else str(path)
-        self.status.setText("저장했습니다 · <a href='open' style='color:#7aa2f7;text-decoration:none'>폴더 열기</a>")
+        self.status.setText(f"저장했습니다 · <a href='open' style='color:{ACCENT};text-decoration:none'>폴더 열기</a>")
         self.status.setToolTip(str(path))
 
     def _open_saved(self, _link: str) -> None:
@@ -580,9 +622,10 @@ class NotePanel(QWidget):
 
     def set_paused(self, paused: bool) -> None:
         self._paused = paused
-        self.btn_pause.setText("▶ 계속" if paused else "일시정지")
-        self.rec.setText("❚❚ 일시정지" if paused else "● REC")
-        self.rec.setStyleSheet("color: #f0aa3c;" if paused else "color: #ff5f56;")
+        self.btn_pause.setText("계속" if paused else "일시정지")
+        self.btn_pause.setIcon(glyph_icon("play" if paused else "pause"))
+        self.rec.setText("일시정지" if paused else "● REC")
+        self.rec.setStyleSheet(f"color: {TEXT2};" if paused else f"color: {REC_RED};")
 
     def _toggle_pause(self) -> None:
         self.pause_toggled.emit(not self._paused)
@@ -594,7 +637,7 @@ class NotePanel(QWidget):
                 self.clock_label.setText(fmt_ts(t))
             if not self._paused:  # 글은 늘 빨강, 점만 깜빡인다 (어두운 쪽에서 '녹음 안 함' 으로 읽히지 않게)
                 on = int(t or 0) % 2 == 0
-                self.rec.setText(f"<span style='color:{'#ff5f56' if on else '#5a2a2a'}'>●</span> REC")
+                self.rec.setText(f"<span style='color:{REC_RED if on else '#4a4a4e'}'>●</span> REC")
         if self._dirty_transcript and self.tabs.currentIndex() == self.TAB_LOG:
             self._render_transcript()
         elif (self._recent_dirty and self.tabs.currentIndex() == self.TAB_SUMMARY and self.mode == "live"
@@ -658,7 +701,7 @@ class NotePanel(QWidget):
             parts.append(_log_row(t0, who_html, mark(text), mark(e.ko) if e.ko else ""))
         if self._partial is not None and pat is None:
             _, sp, text = self._partial
-            parts.append(_log_row(None, f"<span style='color:{MUTED};font-size:11px'>말하는 중</span>",
+            parts.append(_log_row(None, f"<span style='color:{ACCENT};font-size:11px'>말하는 중</span>",
                                   html.escape(text), "", partial=True))
         if multi and pat is None:
             parts.insert(0, f"<p style='color:{MUTED};font-size:12px;margin:0 0 12px 0'>목소리로 사람을 나눴습니다. "

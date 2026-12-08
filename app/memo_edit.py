@@ -65,7 +65,7 @@ class MemoEdit(QPlainTextEdit):
     def gutter_width(self) -> int:
         # 보통은 'mm:ss' 만 들어가게 좁게, 1시간이 넘는 시각이 생기면 넓힌다
         long = any(b.userState() >= 36000 for b in self._blocks())
-        return self.fontMetrics().horizontalAdvance("0:00:00" if long else "00:00") + 16
+        return 64 if long else 52  # 노트 창 기록의 시각 칸과 같은 폭
 
     def _blocks(self):
         b = self.document().begin()
@@ -90,10 +90,8 @@ class MemoEdit(QPlainTextEdit):
     def paint_gutter(self, e) -> None:
         p = QPainter(self._gutter)
         p.fillRect(e.rect(), C_GUTTER_BG)
-        p.setPen(C_GUTTER_LINE)  # 시각 칸과 글 사이 가는 줄
-        p.drawLine(self._gutter.width() - 1, e.rect().top(), self._gutter.width() - 1, e.rect().bottom())
-        small = QFont(self.font())
-        small.setPixelSize(max(10, self.font().pixelSize() - 2))
+        small = QFont("Consolas")  # 기록의 시각과 같은 고정폭 11px, 왼쪽 맞춤
+        small.setPixelSize(11)
         p.setFont(small)
         block = self.firstVisibleBlock()
         top = int(self.blockBoundingGeometry(block).translated(self.contentOffset()).top())
@@ -104,11 +102,11 @@ class MemoEdit(QPlainTextEdit):
                 st = block.userState()
                 if st >= 0:
                     p.setPen(C_TS)
-                    p.drawText(0, top, self._gutter.width() - 8, lh, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                    p.drawText(4, top, self._gutter.width() - 4, lh, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
                                fmt_ts(st / 10))
                 elif block.text().strip():
                     p.setPen(C_TS_NONE)
-                    p.drawText(0, top, self._gutter.width() - 8, lh, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                    p.drawText(4, top, self._gutter.width() - 4, lh, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
                                "--:--")
             block = block.next()
             top = bottom
