@@ -16,7 +16,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
-from PySide6.QtCore import QSettings, Qt, Signal
+from PySide6.QtCore import QSettings, Qt, QTimer, Signal
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QAbstractItemView, QComboBox, QFileDialog, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit,
     QMessageBox, QPushButton, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
@@ -31,7 +32,9 @@ PERIODS = {"전체 기간": None, "최근 7일": 7, "최근 30일": 30}
 _STYLE = STYLE + ("QTableWidget { background: #171b22; border: 1px solid #232a36; gridline-color: #232a36; } "
                   "QHeaderView::section { background: #1b2029; color: #aeb7c6; border: none; padding: 4px; } "
                   "QComboBox { background: #1f2430; border: 1px solid #2c3342; border-radius: 4px; padding: 3px 6px; } "
-                  "QLineEdit { background: #1f2430; border: 1px solid #2c3342; border-radius: 4px; padding: 4px 6px; }")
+                  "QLineEdit { background: #1f2430; border: 1px solid #2c3342; border-radius: 4px; padding: 4px 6px; } "
+                  "QTableWidget::item:selected { background: #2b4a85; color: #ffffff; } "
+                  "QPushButton#Danger:disabled { background: #1f2430; border-color: #2c3342; color: #5b6372; }")
 
 
 def _size(n: int) -> str:
@@ -51,6 +54,11 @@ class SessionInfo:
     audio_bytes: int
     has_summary: bool
     source: str = ""
+    preview: str = ""  # 첫 번역 문장 (제목이 기본값일 때 무슨 기록인지 알아보게)
+
+    @property
+    def default_title(self) -> bool:
+        return self.title == f"{self.started:%Y-%m-%d %H:%M} 회의"
 
 
 def quick_info(folder: Path) -> SessionInfo | None:
@@ -65,6 +73,7 @@ def quick_info(folder: Path) -> SessionInfo | None:
         audio_bytes = audio.stat().st_size if audio.exists() else 0
         duration = float(meta.get("duration", 0.0) or 0.0) or max(0.0, (audio_bytes - 44) / 2 / 16000)
         n = merged = 0
+        preview = ""
         tp = folder / "transcript.jsonl"
         if tp.exists():
             data = tp.read_bytes()
@@ -75,9 +84,15 @@ def quick_info(folder: Path) -> SessionInfo | None:
                         merged += len(json.loads(line).get("ids", []))
                     except ValueError:
                         pass
+                elif not preview and b'"type": "translation"' in line:
+                    try:
+                        preview = (json.loads(line).get("ko") or "").strip()
+                    except ValueError:
+                        pass
         sp = folder / "summary.md"
         return SessionInfo(folder, meta.get("title", folder.name), started, duration, max(0, n - merged),
-                           audio_bytes, sp.exists() and sp.stat().st_size > 20, meta.get("source", ""))
+                           audio_bytes, sp.exists() and sp.stat().st_size > 20, meta.get("source", ""),
+                           preview[:60])
     except (OSError, ValueError, KeyError):
         return None
 
@@ -128,10 +143,7 @@ class HistoryWindow(QWidget):
         self.filter.setPlaceholderText("제목·날짜로 거르기 (예: 12-08, 연구실)")
         self.filter.setClearButtonEnabled(True)
         self.filter.textChanged.connect(lambda _: self._fill_sessions())
-        btn = QPushButton("새로 고침")
-        btn.clicked.connect(self.refresh)
         top.addWidget(self.filter, 1)
-        top.addWidget(btn)
         v.addLayout(top)
 
         t = self.list_table = QTableWidget(0, 6)
@@ -187,15 +199,20 @@ class HistoryWindow(QWidget):
             total += audio
             keep = self.why_keep(s.folder)
             day = "월화수목금토일"[s.started.weekday()]
-            cells = (f"{s.started:%Y-%m-%d} ({day}) {s.started:%H:%M}", s.title + ("  · 기록 중" if keep else ""),
+            title = s.title
+            if s.default_title and s.preview:  # 날짜만 되풀이하는 제목 대신 첫 번역 문장을 흐리게
+                title = f"“{s.preview}…”"
+            cells = (f"{s.started:%Y-%m-%d} ({day}) {s.started:%H:%M}", title + ("  · 기록 중" if keep else ""),
                      fmt_ts(s.duration), str(s.sentences), _size(audio), "있음" if s.has_summary else "")
             for col, val in enumerate(cells):
                 item = QTableWidgetItem(val)
                 item.setData(Qt.ItemDataRole.UserRole, str(s.folder))
                 if col != 1:
                     item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                if col == 1 and s.source:
-                    item.setToolTip(f"입력: {s.source}")
+                if col == 1:
+                    item.setToolTip(s.title + (f"\n입력: {s.source}" if s.source else ""))
+                    if s.default_title and s.preview:
+                        item.setForeground(QColor("#8a93a3"))
                 t.setItem(i, col, item)
         more = f" · '{self.filter.text().strip()}' 로 거름" if q else ""
         self.list_info.setText(f"기록 {len(shown)}개 · 녹음 {_size(total)}{more}. 여러 개를 고르려면 Ctrl·Shift+클릭.")
@@ -299,6 +316,11 @@ class HistoryWindow(QWidget):
         self.query = QLineEdit()
         self.query.setPlaceholderText("찾을 낱말 (원문·번역, 비우면 최근 기록 전체)")
         self.query.returnPressed.connect(self.search)
+        self._search_timer = QTimer(self)  # 입력이 0.3초 멈추면 바로 찾는다
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(300)
+        self._search_timer.timeout.connect(self.search)
+        self.query.textChanged.connect(lambda _: self._search_timer.start())
         self.period = QComboBox()
         self.period.addItems(list(PERIODS))
         btn = QPushButton("찾기")
@@ -384,7 +406,10 @@ class HistoryWindow(QWidget):
         self._rows = rows
         self._fill(query)
         more = f" (처음 {MAX_RESULTS}개만)" if len(rows) >= MAX_RESULTS else ""
-        self.info.setText(f"{n_sessions}개 기록에서 {len(rows)}개 문장{more}. 줄을 더블클릭하면 그 기록을 엽니다.")
+        if not rows and query:
+            self.info.setText(f"‘{query}’ 가 들어간 문장이 없습니다.")
+        else:
+            self.info.setText(f"{n_sessions}개 기록에서 {len(rows)}개 문장{more}. 줄을 더블클릭하면 그 기록을 엽니다.")
 
     def _fill(self, query: str) -> None:
         t = self.table

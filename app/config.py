@@ -57,7 +57,7 @@ def model_dir(repo_id: str) -> Path:
 
 MT_MODEL = "local/A.X-4.0-Light-int4-cw-ov"
 OLD_MT_MODEL = "OpenVINO/Qwen3-8B-int4-cw-ov"  # 설정 버전 1 의 기본 번역 모델
-CONFIG_VERSION = 4
+CONFIG_VERSION = 5
 
 
 def _integrated_only(device: str) -> str:
@@ -143,7 +143,7 @@ class Config:
     overlay_bold: str = "target"  # target = 번역만 굵게, both, none
     overlay_outline: int = 0  # 글자 테두리 두께 (배경을 투명하게 하고 영상 위에 띄울 때)
     overlay_fade: bool = True  # 지난 문장일수록 흐리게
-    overlay_show_stats: bool = True  # 오른쪽 위에 인식·번역 시간
+    overlay_show_stats: bool = False  # 오른쪽 위에 인식·번역 시간 늘 보이기 (끄면 번역이 밀릴 때만 주황·빨강으로)
     overlay_show_partial: bool = True  # 말하는 중인(아직 확정 안 된) 문장과 그 미리 번역도 보이기
     overlay_on_top: bool = True
     font_family: str = "Malgun Gothic"
@@ -185,6 +185,8 @@ class Config:
                     data["overlay_lines"] = 0  # 예전 기본값(3문장만) → 창 높이만큼
                 if version < 4:
                     data["auto_start"] = False  # 실행하자마자 녹음하지 않는다 (2026-12-09 요청)
+                if version < 5:
+                    data["overlay_show_stats"] = False  # 지연 시간은 밀릴 때만 (늘 보이면 회의 중 눈을 끈다)
                 data["config_version"] = CONFIG_VERSION
                 for key, value in data.items():
                     if key in known:

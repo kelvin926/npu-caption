@@ -194,7 +194,8 @@ class App:
         """기록 전: 녹음·받아 적기를 하지 않고 '● 기록 시작' 을 기다린다."""
         dev = self._mt_label()
         self.overlay.set_idle(True)
-        self.overlay.set_status(f"준비 완료 · 아직 녹음하지 않습니다 · 번역 {dev}", "paused")
+        self.overlay.clock = None
+        self.overlay.set_status(f"대기 중 · 녹음하지 않음 · 번역 {dev}", "idle")
         if self.panel.session is None:
             self.panel.set_mode("idle")
         self.panel.set_status(f"준비 완료 (번역: {dev}). '● 기록 시작' 을 누르면 녹음과 받아 적기를 시작합니다.")
@@ -219,6 +220,8 @@ class App:
             return
         self.player.stop()
         self.overlay.set_idle(False)
+        self.overlay.clock = self.pipe.clock
+        self.overlay.paused = False
         self.first_id = self.pipe.reset_session()
         self.pipe.reset_clock()
         self.session = Session.new()
@@ -293,7 +296,8 @@ class App:
         self.closing = s
         self.panel.set_mode("ended")
         self.panel.set_status("기록을 정리하는 중입니다 (남은 인식·번역과 마지막 요약)…")
-        self.overlay.set_status("기록 종료 · 정리 중… (남은 번역과 마지막 요약)", "paused")
+        self.overlay.clock = None
+        self.overlay.set_status("기록 종료 · 정리 중… (남은 번역과 마지막 요약)", "idle")
         for sp in list(self.pipe.sources):
             self.pipe.detach_source(sp)
         self.system_source = None
@@ -373,8 +377,8 @@ class App:
         self.panel.btn_new.setEnabled(True)
         if self.panel.session is not None:
             self.panel.title.setText(self.panel.session.title)  # 요약으로 붙인 제목
-        self.panel.set_status(f"저장했습니다: {path}")
-        self.overlay.set_status("기록 종료됨 · 새 기록을 시작하려면 '● 기록 시작'", "paused")
+        self.panel.set_saved(path)
+        self.overlay.set_status(f"저장됨 · 노트 창 {self.cfg.hotkey_panel.upper()}", "idle")
         self.overlay.set_idle(True)
         self._refresh_tray()
         self.tray.showMessage("NPU 실시간 자막", "회의 기록을 저장했습니다. 노트 창에서 요약·메모·녹음을 볼 수 있습니다.",
@@ -388,7 +392,11 @@ class App:
         lang = LANGUAGES.get(self.cfg.source_language, self.cfg.source_language).split(" ")[0]
         mt = " · 번역 멈춤" if self.mt_paused else (" · 번역 5070" if self._mt_is_nvidia() else "")
         text = f"듣는 중 · {name}{mic} · {lang}{mt}"
-        self.overlay.set_status("일시정지됨" if self.paused else text, "paused" if self.paused else "live")
+        # 자막 창 머리줄은 짧게 (앞에 'REC 12:34' 가 붙는다), 노트 창은 자세히
+        short = f"{name}{mic}" + (" · 번역 멈춤" if self.mt_paused else "")
+        self.overlay.paused = self.paused
+        self.overlay.set_status("일시정지됨 · 다시 시작하려면 ▶ 계속" if self.paused else short,
+                                "paused" if self.paused else "live")
         self.panel.set_status(text)
         self._refresh_tray()
 
@@ -412,7 +420,7 @@ class App:
         elif not self._silence_warned and now - self._last_sound > self._SILENCE_WARN_S and not self.args.file:
             self._silence_warned = True
             msg = f"{int(self._SILENCE_WARN_S)}초째 소리가 들어오지 않습니다 · 메뉴 '소리 입력' 을 확인하세요"
-            self.overlay.set_status(msg, "live")
+            self.overlay.set_status(msg, "warn")
             self.panel.set_status(msg + f" (지금: {self._source_desc() or '기본 입력'})")
 
     def _copy_recent(self, minutes: int) -> None:
@@ -483,6 +491,8 @@ class App:
         b.mt_failed.connect(self._on_mt_failed)
         self.overlay.start_requested.connect(self.start_session)
         self.overlay.device_requested.connect(lambda: self.m_mt.exec(QCursor.pos()))
+        self.overlay.pause_requested.connect(lambda: self.a_pause.toggle() if self.session is not None else None)
+        self.overlay.end_requested.connect(self._confirm_end)
 
         p = self.panel
         p.play_requested.connect(self.play_at)
@@ -525,7 +535,7 @@ class App:
         if self.session is not None:
             self._set_live_status()
         elif self.finishing:
-            self.overlay.set_status("기록 종료 · 정리 중…", "paused")
+            self.overlay.set_status("기록 종료 · 정리 중…", "idle")
         elif self.loaded:
             self._show_idle()
 
@@ -647,7 +657,7 @@ class App:
             self.summary.attach(self.session)
             self.summary.start()
         self.panel.set_summary_enabled(True)
-        self.panel.set_status(f"실시간 요약을 켰습니다 ({self.cfg.summary_device}).")
+        self.panel.set_status(f"실시간 요약을 켰습니다 ({self._device_name(self.cfg.summary_device)}).")
         self._refresh_engines()
 
     def _mt_is_nvidia(self) -> bool:
@@ -858,8 +868,8 @@ class App:
         self.a_pause = self._act("일시정지", self._set_paused, True, False, cfg.hotkey_pause)
         self.a_session = self._act("기록 종료", self._toggle_session)
         self.a_session.setEnabled(False)
+        m.addAction(self.a_session)  # 맨 위: 기록 시작 / 종료
         m.addAction(self.a_pause)
-        m.addAction(self.a_session)
         m.addSeparator()
         self.a_panel = self._act("노트 창 보이기", self._toggle_panel, hint=cfg.hotkey_panel)
         self.a_hide = self._act("자막 숨기기", lambda v: self.overlay.setVisible(not v), True, False, cfg.hotkey_show)
@@ -879,16 +889,19 @@ class App:
 
         self.m_mt = m.addMenu("번역 장치")
         g = QActionGroup(self.m_mt)
-        self.a_mt_npu = QAction("절전 — NPU 로 번역 (문장당 약 1.3초, 요약 끔)", self.m_mt, checkable=True)
+        self.a_mt_npu = QAction("NPU — 절전 (문장당 ~1.3초)", self.m_mt, checkable=True)
+        self.a_mt_npu.setToolTip("전력을 가장 적게 씁니다. 이걸 고르면 실시간 요약은 끕니다 (노트 창에서 다시 켤 수 있음)")
         self.a_mt_npu.triggered.connect(lambda: self._set_mt_device("NPU"))
-        self.a_mt_nv = QAction("빠름 — RTX 5070 외장 GPU 로 번역 (약 0.3초, 말하는 도중에도 번역 · 전력 더 씀, "
-                               "요약은 내장 GPU)", self.m_mt, checkable=True)
+        self.a_mt_nv = QAction("RTX 5070 — 빠름 (문장당 ~0.3초)", self.m_mt, checkable=True)
+        self.a_mt_nv.setToolTip("외장 GPU 로 번역합니다. 말하는 도중에도 미리 번역해 보여 주고, 실시간 요약을 내장 GPU 에서 켭니다. "
+                                "전력을 더 씁니다")
         self.a_mt_nv.triggered.connect(lambda: self._set_mt_device(NVIDIA))
         for a in (self.a_mt_npu, self.a_mt_nv):
             g.addAction(a)
             self.m_mt.addAction(a)
         self.a_mt_npu.setChecked(not is_nvidia(cfg.mt_device))
         self.a_mt_nv.setChecked(is_nvidia(cfg.mt_device))
+        self.m_mt.setToolTipsVisible(True)
         self.m_mt.addSeparator()
         self.a_live = self._act("즉시 번역 (받아 적는 대로 바로 띄우고, 문장이 끝나면 고침)", self._set_mt_live, True,
                                 cfg.mt_live)
@@ -912,7 +925,9 @@ class App:
         self.m_cap.aboutToShow.connect(self._fill_caption_menu)
         self._fill_caption_menu()  # 처음 한 번 채워 둔다 (비어 있으면 하위 메뉴 화살표가 안 보임)
         m.addSeparator()
-        m.addAction(self._act("지난 기록 (목록 · 검색 · 삭제)…", self.open_history))
+        a_hist = self._act("지난 기록…", self.open_history)
+        a_hist.setToolTip("기록 목록 · 열기 · 이름 바꾸기 · 삭제 · 내용 검색")
+        m.addAction(a_hist)
         m_copy = m.addMenu("최근 내용 복사")
         for label, minutes in (("최근 5분", 5), ("최근 10분", 10), ("최근 30분", 30), ("지금 기록 전체", 0)):
             m_copy.addAction(self._act(label, lambda _=False, n=minutes: self._copy_recent(n)))
@@ -961,7 +976,8 @@ class App:
         choice("굵게", BOLD, cfg.overlay_bold, lambda v: ov.set_style(overlay_bold=v))
         m.addSeparator()
         toggle("지난 문장 흐리게", cfg.overlay_fade, lambda v: ov.set_style(overlay_fade=v))
-        toggle("인식·번역 시간 표시", cfg.overlay_show_stats, lambda v: ov.set_style(overlay_show_stats=v))
+        toggle("인식·번역 시간 늘 보이기 (끄면 밀릴 때만)", cfg.overlay_show_stats,
+               lambda v: ov.set_style(overlay_show_stats=v))
         toggle("말하는 중인 문장도 보이기 (끄면 문장이 끝나야 나타남)", cfg.overlay_show_partial,
                lambda v: ov.set_style(overlay_show_partial=v))
         toggle("자막 창 항상 위", cfg.overlay_on_top, ov.set_on_top)

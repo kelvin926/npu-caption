@@ -15,6 +15,8 @@ from .panel import STYLE
 
 DEVICES = ["NPU", "GPU.0", "CPU"]
 MT_DEVICES = ["NPU", "NVIDIA", "GPU.0", "CPU"]  # NVIDIA = 외장 RTX (llama.cpp, app/gpu_llm.py)
+DEVICE_NAMES = {"NPU": "NPU (전력 적게)", "GPU.0": "내장 GPU (GPU.0)", "NVIDIA": "RTX 5070 외장 GPU (빠름, 번역만)",
+                "CPU": "CPU (느림)"}
 
 
 class SettingsDialog(QDialog):
@@ -96,47 +98,61 @@ class SettingsDialog(QDialog):
         v.addWidget(hint)
         v.addWidget(self.r_room)
         v.addSpacing(10)
+        # 내 마이크('나') 옵션: PC 소리·특정 앱 모드에서만 (마이크만 모드는 마이크가 이미 주 입력)
+        me_box = QWidget()
+        mv = QVBoxLayout(me_box)
+        mv.setContentsMargins(0, 0, 0, 0)
         self.mic = QCheckBox("내 마이크도 기록 ('나' 로 표시)")
         self.mic.setChecked(cfg.mic_enabled)
         self.mic_tr = QCheckBox("내 말도 번역")
         self.mic_tr.setChecked(cfg.mic_translate)
         self.mic_ov = QCheckBox("자막 창에 내 말도 표시")
         self.mic_ov.setChecked(cfg.show_mic_in_overlay)
-        for c in (self.mic, self.mic_tr, self.mic_ov):
-            v.addWidget(c)
+        mv.addWidget(self.mic)
+        for c in (self.mic_tr, self.mic_ov):  # '내 마이크도 기록' 을 켰을 때만 의미가 있다
+            row = QHBoxLayout()
+            row.addSpacing(22)
+            row.addWidget(c)
+            mv.addLayout(row)
+            self.mic.toggled.connect(c.setEnabled)
+            c.setEnabled(cfg.mic_enabled)
         hint2 = QLabel("스피커로 들으면 상대 소리가 마이크로 다시 들어갈 수 있어 헤드셋을 권장합니다 "
                        "(비슷한 문장은 자동으로 걸러 냅니다).")
         hint2.setObjectName("Muted")
         hint2.setWordWrap(True)
-        v.addWidget(hint2)
-        self.r_room.toggled.connect(lambda on: self.mic.setEnabled(not on))  # 대면 모드는 마이크가 주 입력
-        self.mic.setEnabled(not self.r_room.isChecked())
-        self.mic_raw = QCheckBox("마이크만: 원음으로 받기 (Windows 잡음 제거·목소리 보정 끔)")
+        mv.addWidget(hint2)
+        v.addWidget(me_box)
+        # 마이크만(대면) 모드에서만 쓰는 옵션
+        room_box = QWidget()
+        rv = QVBoxLayout(room_box)
+        rv.setContentsMargins(0, 0, 0, 0)
+        self.mic_raw = QCheckBox("원음으로 받기 (Windows 잡음 제거·목소리 보정 끔)")
         self.mic_raw.setChecked(cfg.mic_raw)
-        v.addWidget(self.mic_raw)
+        rv.addWidget(self.mic_raw)
         hint_r = QLabel("노트북 마이크의 보정은 잡음과 함께 목소리 특징도 깎아 사람 구분이 잘 안 됩니다. "
                         "원음은 잡음이 더 들어오지만 목소리가 덜 뭉개집니다. 마이크가 지원하지 않으면 보정된 소리로 받습니다.")
         hint_r.setObjectName("Muted")
         hint_r.setWordWrap(True)
-        v.addWidget(hint_r)
-        self.r_room.toggled.connect(self.mic_raw.setEnabled)
-        self.mic_raw.setEnabled(self.r_room.isChecked())
+        rv.addWidget(hint_r)
         h = QHBoxLayout()
-        h.addWidget(QLabel("마이크만: 주변 소리 거르기"))
+        h.addWidget(QLabel("주변 소리 거르기"))
         self.gate = QSpinBox()
         self.gate.setRange(0, 30)
         self.gate.setSuffix(" dB")
         self.gate.setValue(round(cfg.room_gate_db))
         h.addWidget(self.gate)
         h.addStretch(1)
-        v.addLayout(h)
+        rv.addLayout(h)
         hint_g = QLabel("대화 소리보다 이만큼 넘게 작은 말(옆자리 말소리·음악)은 받아 적지 않습니다. 기본 12, 0 은 끔. "
                         "마이크에서 먼 사람 말이 빠지면 키우고, 옆 테이블 말이 적히면 줄이세요.")
         hint_g.setObjectName("Muted")
         hint_g.setWordWrap(True)
-        v.addWidget(hint_g)
-        self.r_room.toggled.connect(self.gate.setEnabled)
-        self.gate.setEnabled(self.r_room.isChecked())
+        rv.addWidget(hint_g)
+        v.addWidget(room_box)
+        room_box.setVisible(self.r_room.isChecked())
+        me_box.setVisible(not self.r_room.isChecked())
+        self.r_room.toggled.connect(room_box.setVisible)
+        self.r_room.toggled.connect(lambda on: me_box.setVisible(not on))
         v.addSpacing(10)
         self.dia = QCheckBox("목소리로 사람 구분 (자막·기록에 '화자 1, 2 …', 노트 창에서 이름 붙이기)")
         self.dia.setChecked(cfg.diarize)
@@ -230,12 +246,8 @@ class SettingsDialog(QDialog):
         f.addRow("번역", self.dev_mt)
         f.addRow("요약", self.dev_sum)
         f.addRow("사람 구분", self.dev_dia)
-        note = QLabel("번역 장치(NPU ↔ NVIDIA)는 저장하면 바로 바뀝니다 (메뉴 '번역 장치' 와 같음). 나머지 장치는 "
-                      "프로그램을 다시 시작해야 적용됩니다. NPU 는 처음 쓸 때 컴파일에 몇 분 걸립니다.\n"
-                      "기본값: 인식 = 내장 GPU (NPU 보다 6배 빠름), 번역 = NPU, 요약 = 내장 GPU,\n"
-                      "사람 구분 = 내장 GPU (문장당 수십 ms).\n"
-                      "NVIDIA = 외장 RTX 5070 으로 번역 (문장당 약 0.2초, 전력을 더 씀). 이때만 요약을 켜 두기를 권합니다.\n"
-                      "인식과 번역을 둘 다 NPU 에 두면 서로 NPU 를 다퉈 말이 빠를 때 번역이 크게 밀립니다.")
+        note = QLabel("번역 장치는 저장하면 바로 바뀝니다 (메뉴 '번역 장치' 와 같음). 나머지는 다시 시작하면 적용됩니다.\n"
+                      "권장: 인식 = 내장 GPU (NPU 보다 6배 빠름), 번역 = NPU (절전) 또는 RTX 5070 (빠름), 요약 = 내장 GPU.")
         note.setObjectName("Muted")
         note.setWordWrap(True)
         f.addRow(note)
@@ -261,6 +273,7 @@ class SettingsDialog(QDialog):
             sb.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
         bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
         bb.button(QDialogButtonBox.StandardButton.Save).setText("저장")
+        bb.button(QDialogButtonBox.StandardButton.Save).setObjectName("Primary")
         bb.button(QDialogButtonBox.StandardButton.Cancel).setText("취소")
         bb.accepted.connect(self.accept)
         bb.rejected.connect(self.reject)
@@ -277,11 +290,13 @@ class SettingsDialog(QDialog):
         return c
 
     def _dev_combo(self, value: str, devices: list[str] = DEVICES) -> QComboBox:
+        """장치 고르기: 알아보기 쉬운 이름으로 보이고 값은 장치 이름 (NPU, GPU.0, NVIDIA, CPU)."""
         c = QComboBox()
-        c.setEditable(True)
         for d in devices:
-            c.addItem(d)
-        c.setCurrentText(value)
+            c.addItem(DEVICE_NAMES.get(d, d), d)
+        if c.findData(value) < 0:
+            c.addItem(value, value)
+        c.setCurrentIndex(c.findData(value))
         return c
 
     def _refresh_apps(self) -> None:
@@ -344,10 +359,10 @@ class SettingsDialog(QDialog):
         c.overlay_show_stats = self.stats.isChecked()
         c.overlay_on_top = self.on_top.isChecked()
         c.min_silence_ms = self.silence.value()
-        c.stt_device = self.dev_stt.currentText().strip()
-        c.mt_device = self.dev_mt.currentText().strip()
-        c.summary_device = self.dev_sum.currentText().strip()
-        c.diarize_device = self.dev_dia.currentText().strip()
+        c.stt_device = self.dev_stt.currentData()
+        c.mt_device = self.dev_mt.currentData()
+        c.summary_device = self.dev_sum.currentData()
+        c.diarize_device = self.dev_dia.currentData()
         return c
 
     def glossary_text(self) -> str:

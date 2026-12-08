@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import html
 import re
+from pathlib import Path
 from typing import Callable
 
 from PySide6.QtCore import QSettings, Qt, QTimer, QUrl, Signal
@@ -125,18 +126,24 @@ class NotePanel(QWidget):
         self.btn_new = QPushButton("새 기록 시작")
         self.btn_new.setObjectName("Primary")
         self.btn_new.clicked.connect(self.new_requested.emit)
+        self.btn_play0 = QPushButton("▶ 처음부터 듣기")
+        self.btn_play0.setToolTip("녹음을 처음부터 재생합니다 (기록의 시각을 누르면 그 자리부터)")
+        self.btn_play0.clicked.connect(lambda: self.play_requested.emit(0.0))
+        self.btn_play0.setVisible(False)
         self.btn_menu = QToolButton()
         self.btn_menu.setText("⋯")
+        self.btn_menu.setStyleSheet("font-size: 18px; padding: 1px 10px;")
         self.btn_menu.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         if menu is not None:
             self.btn_menu.setMenu(menu)
-        for w in (self.btn_pause, self.btn_end, self.btn_new, self.btn_menu):
+        for w in (self.btn_play0, self.btn_pause, self.btn_end, self.btn_new, self.btn_menu):
             head.addWidget(w)
         root.addLayout(head)
 
         self.status = QLabel("")
         self.status.setObjectName("Muted")
         self.status.setWordWrap(True)
+        self.status.linkActivated.connect(self._open_saved)
         root.addWidget(self.status)
         # 어떤 모델이 어디서 도는지 한 줄 (인식 · 번역 · 요약)
         self.engines = QLabel("")
@@ -272,12 +279,19 @@ class NotePanel(QWidget):
         self.btn_new.setVisible(mode in ("ended", "idle"))
         self.btn_new.setText("● 기록 시작")  # 자막 창·메뉴와 같은 말
         self.btn_star.setVisible(live)
-        self.btn_summary.setText("지금 요약" if live else "요약 다시 만들기")
+        has_sum = bool(self._summary_text.strip())
+        self.btn_summary.setText("지금 요약" if live else ("요약 다시 만들기" if has_sum else "요약 만들기"))
+        self.btn_play0.setVisible(mode in ("review", "ended") and self.session is not None
+                                  and self.session.audio_path.exists())
         self.btn_summary.setVisible(mode != "idle")
         self.btn_sum_onoff.setVisible(mode != "review")
         if mode == "review" and self.session is not None:
-            self.setWindowTitle(f"NPU 노트 — {self.session.title} (지난 기록)")
-            self.clock_label.setText(fmt_ts(self.session.duration))
+            s = self.session
+            self.setWindowTitle(f"NPU 노트 — {s.title} (지난 기록)")
+            self.clock_label.setText(fmt_ts(s.duration))
+            day = "월화수목금토일"[s.started.weekday()]
+            self.status.setText(f"{s.started:%Y-%m-%d} ({day}) {s.started:%H:%M} · 길이 {fmt_ts(s.duration)}"
+                                + (f" · {s.source}" if s.source else ""))
         elif mode == "ended":
             self.status.setText("기록이 끝났습니다. 타임스탬프를 누르면 녹음을 들을 수 있습니다.")
         elif mode == "idle":
@@ -290,6 +304,7 @@ class NotePanel(QWidget):
         self.title.setReadOnly(idle)
         self.memo.setPlaceholderText(
             "'● 기록 시작' 을 누르면 여기에 메모할 수 있습니다. 줄마다 녹음 시각이 자동으로 붙습니다." if idle else
+            "이 기록에 메모를 더할 수 있습니다 (녹음을 들으며 쓰면 그 시각이 붙습니다)." if mode == "review" else
             "여기에 메모하세요. 줄마다 녹음 시각이 자동으로 붙습니다.\n"
             "Ctrl+Alt+B: 다른 창을 보면서도 '★ 중요' 표시 추가")
         self._render_summary()
@@ -328,12 +343,26 @@ class NotePanel(QWidget):
         self._render_summary()
         self._update_summary_info()
 
+    def set_saved(self, path: str) -> None:
+        """기록을 저장한 뒤: 긴 경로 대신 '폴더 열기' 링크 (경로는 말풍선)."""
+        self._saved_folder = str(Path(path).parent) if Path(path).suffix else str(path)
+        self.status.setText("저장했습니다 · <a href='open' style='color:#7aa2f7;text-decoration:none'>폴더 열기</a>")
+        self.status.setToolTip(str(path))
+
+    def _open_saved(self, _link: str) -> None:
+        import os
+
+        folder = getattr(self, "_saved_folder", "")
+        if folder and Path(folder).exists():
+            os.startfile(folder)
+
     def set_engines(self, text: str) -> None:
         self.engines.setText(text)
         self.engines.setVisible(bool(text) and self.mode != "review")
 
     def set_status(self, text: str) -> None:
         self.status.setText(text)
+        self.status.setToolTip("")
 
     def set_paused(self, paused: bool) -> None:
         self._paused = paused
@@ -393,12 +422,16 @@ class NotePanel(QWidget):
         hits = 0
         multi = self.session.multi_people()
         names = self.session.speaker_names
+        # 한 사람(상대)뿐이고 내 마이크도 없으면 줄마다 '상대' 를 붙이지 않는다
+        show_who = multi or bool(names) or any(e.speaker == "me" for e in self.session.entries.values())
         for t0, text, e in self.session.display_rows():
             if pat is not None and not (pat.search(text) or pat.search(e.ko or "")):
                 continue
             hits += 1
             who = html.escape(self.session.who(e, multi))
-            if e.speaker == "me":
+            if not show_who:
+                who_html = ""
+            elif e.speaker == "me":
                 who_html = f"<span style='color:#78c8be;font-size:12px'>{who}</span>"
             elif e.person > 0 and (multi or str(e.person) in names):
                 # 누르면 이름 붙이기 (화자 1 → 김 교수)
@@ -409,9 +442,9 @@ class NotePanel(QWidget):
             parts.append(
                 f"<p style='margin:0 0 9px 0'>"
                 f"<a href='t:{t0}' style='color:#7aa2f7;text-decoration:none'>{fmt_ts(t0)}</a>"
-                f"&nbsp;{who_html}<br>"
-                f"<span style='color:#c5ccd6'>{mark(text)}</span>"
-                + (f"<br><span style='color:#ffffff;font-size:14px'>{mark(e.ko)}</span>" if e.ko else "")
+                + (f"&nbsp;{who_html}" if who_html else "") + "<br>"
+                f"<span style='color:#8a93a3;font-size:12px'>{mark(text)}</span>"
+                + (f"<br><span style='color:#f2f4f8;font-size:15px'>{mark(e.ko)}</span>" if e.ko else "")
                 + "</p>"
             )
         if self._partial is not None and pat is None:
@@ -493,10 +526,8 @@ class NotePanel(QWidget):
         parts = []
         if self._summary_at:
             parts.append(f"{self._summary_at} 기준")
-        if self.mode == "live":
-            nxt = self.next_summary_in()
-            if nxt is not None:
-                parts.append(f"다음 갱신 약 {int(nxt)}초 뒤")
+        if self.mode == "live":  # 초를 세는 글은 회의 중 눈을 끌어서 고정된 말로
+            parts.append("1분쯤마다 자동 갱신")
         self.summary_info.setText(" · ".join(parts))
 
     # ------------------------------------------------------------------ 재생
