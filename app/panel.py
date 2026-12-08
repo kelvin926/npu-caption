@@ -28,6 +28,7 @@ QWidget { color: #d7dce4; font-family: 'Malgun Gothic'; font-size: 13px; }
 QLabel#Clock { font-size: 18px; font-weight: 600; color: #ffffff; }
 QLabel#Rec { color: #ff5f56; font-size: 13px; font-weight: 700; }
 QLabel#Muted { color: #8a93a3; font-size: 12px; }
+QLabel#Engines { color: #6f7a8c; font-size: 11px; }
 QLabel#SectionTitle { color: #aeb7c6; font-size: 12px; font-weight: 700; letter-spacing: 0.5px; }
 QLineEdit#Title { background: transparent; border: none; color: #ffffff; font-size: 15px; font-weight: 600; padding: 0; }
 QLineEdit#Title:focus { border-bottom: 1px solid #3b82f6; }
@@ -136,6 +137,12 @@ class NotePanel(QWidget):
         self.status.setObjectName("Muted")
         self.status.setWordWrap(True)
         root.addWidget(self.status)
+        # 어떤 모델이 어디서 도는지 한 줄 (인식 · 번역 · 요약)
+        self.engines = QLabel("")
+        self.engines.setObjectName("Engines")
+        self.engines.setWordWrap(True)
+        self.engines.setVisible(False)
+        root.addWidget(self.engines)
 
         # ---- 재생 바 (재생 중에만 보임)
         self.player_bar = QWidget()
@@ -276,6 +283,14 @@ class NotePanel(QWidget):
             self.setWindowTitle("NPU 노트")
             self.clock_label.setText("00:00")
             self.title.setPlaceholderText("기록을 시작하면 제목이 생깁니다")
+        # 기록 전에는 메모를 받을 곳이 없다 (쓴 글이 사라지지 않게 잠근다)
+        idle = mode == "idle" or self.session is None
+        self.memo.setReadOnly(idle)
+        self.title.setReadOnly(idle)
+        self.memo.setPlaceholderText(
+            "'● 기록 시작' 을 누르면 여기에 메모할 수 있습니다. 줄마다 녹음 시각이 자동으로 붙습니다." if idle else
+            "여기에 메모하세요. 줄마다 녹음 시각이 자동으로 붙습니다.\n"
+            "Ctrl+Alt+B: 다른 창을 보면서도 '★ 중요' 표시 추가")
         self._render_summary()
         self._update_summary_info()
 
@@ -311,6 +326,10 @@ class NotePanel(QWidget):
         self.tabs.setTabText(0, "요약" if on or loading else "요약 (꺼짐)")
         self._render_summary()
         self._update_summary_info()
+
+    def set_engines(self, text: str) -> None:
+        self.engines.setText(text)
+        self.engines.setVisible(bool(text) and self.mode != "review")
 
     def set_status(self, text: str) -> None:
         self.status.setText(text)

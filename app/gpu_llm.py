@@ -138,23 +138,60 @@ class GpuLLM:
                 self.tok = ov_genai.Tokenizer(str(model_dir(cfg.mt_model)))
         except Exception:  # noqa: BLE001
             self.tok = None
-        LOG_DIR.mkdir(parents=True, exist_ok=True)
-        self._log = open(LOG_DIR / "llama-server.log", "w", encoding="utf-8", errors="replace")
-        args = [str(SERVER_EXE), "-m", str(self.model), "--device", dev, "-ngl", "999", "-c", str(_CTX),
-                "-np", "1", "--host", "127.0.0.1", "--port", str(self.port), "--no-webui"]
+        self._dev = dev
+        self._closed = False
+        self._restarts: list[float] = []
+        self.proc = None
+        self._log = None
         on_status(f"외장 GPU 번역 엔진 시작 중… ({dev})")
-        self.proc = subprocess.Popen(args, cwd=str(LLAMA_DIR), stdin=subprocess.DEVNULL, stdout=self._log,
-                                     stderr=subprocess.STDOUT, creationflags=_no_window())
-        if _job is None:
-            _job = _Job()
-        _job.add(self.proc)
-        self._wait_ready(180.0)
+        self._spawn()
         try:  # 첫 생성은 그래픽 파이프라인을 만드느라 몇 초 걸린다: 첫 문장이 늦지 않게 미리 한 번
             self.chat("Translate into Korean.", "Hello, everyone.", 8)
         except Exception:  # noqa: BLE001
             pass
 
     # ------------------------------------------------------------------ 프로세스
+    def _spawn(self) -> None:
+        global _job
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        if self._log is not None:
+            try:
+                self._log.close()
+            except Exception:  # noqa: BLE001
+                pass
+        self._log = open(LOG_DIR / "llama-server.log", "a" if self._restarts else "w", encoding="utf-8",
+                         errors="replace")
+        self.port = _free_port()
+        args = [str(SERVER_EXE), "-m", str(self.model), "--device", self._dev, "-ngl", "999", "-c", str(_CTX),
+                "-np", "1", "--host", "127.0.0.1", "--port", str(self.port), "--no-webui"]
+        self.proc = subprocess.Popen(args, cwd=str(LLAMA_DIR), stdin=subprocess.DEVNULL, stdout=self._log,
+                                     stderr=subprocess.STDOUT, creationflags=_no_window())
+        if _job is None:
+            _job = _Job()
+        _job.add(self.proc)
+        self._wait_ready(180.0)
+
+    def _revive(self) -> bool:
+        """엔진이 죽었으면 (그래픽 드라이버 재시작·메모리 부족 등) 한 번 다시 띄운다. 10분에 두 번까지만."""
+        if self._closed or (self.proc is not None and self.proc.poll() is None):
+            return False
+        now = time.monotonic()
+        self._restarts = [t for t in self._restarts if now - t < 600]
+        if len(self._restarts) >= 2:
+            return False
+        self._restarts.append(now)
+        self._spawn()
+        return True
+
+    def _kill(self) -> None:
+        p = self.proc
+        if p is not None and p.poll() is None:
+            p.terminate()
+            try:
+                p.wait(5)
+            except subprocess.TimeoutExpired:
+                p.kill()
+
     def _wait_ready(self, timeout: float) -> None:
         end = time.monotonic() + timeout
         while time.monotonic() < end:
@@ -171,21 +208,17 @@ class GpuLLM:
             except OSError:
                 pass
             time.sleep(0.3)
-        self.close()
+        self._kill()
         raise TimeoutError("외장 GPU 번역 엔진이 제때 준비되지 않았습니다 (logs/llama-server.log)")
 
     def close(self) -> None:
         """엔진을 끝낸다 (외장 GPU 를 놓아 준다). 진행 중인 번역이 있으면 끝날 때까지 기다린다."""
         with self.lock:
-            p = getattr(self, "proc", None)
-            if p is not None and p.poll() is None:
-                p.terminate()
-                try:
-                    p.wait(5)
-                except subprocess.TimeoutExpired:
-                    p.kill()
+            self._closed = True
+            self._kill()
             try:
-                self._log.close()
+                if self._log is not None:
+                    self._log.close()
             except Exception:  # noqa: BLE001
                 pass
 
@@ -216,32 +249,43 @@ class GpuLLM:
             "prompt": self._prompt(system, user, history), "n_predict": max_new_tokens, "temperature": 0.0,
             "top_k": 1, "stream": True, "cache_prompt": True, "stop": _STOPS,
         })
-        acc: list[str] = []
         with self.lock:
-            if self.proc.poll() is not None:
+            if self._closed:
+                raise RuntimeError("외장 GPU 번역 엔진을 내렸습니다")
+            if self.proc.poll() is not None and not self._revive():
                 raise RuntimeError("외장 GPU 번역 엔진이 꺼졌습니다 (logs/llama-server.log)")
-            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=60)
             try:
-                conn.request("POST", "/completion", body, {"Content-Type": "application/json"})
-                resp = conn.getresponse()
-                if resp.status != 200:
-                    raise RuntimeError(f"외장 GPU 번역 엔진 오류 {resp.status}: {resp.read()[:200]!r}")
-                for raw in resp:  # 서버가 보내는 'data: {...}' 줄 (토큰마다)
-                    line = raw.strip()
-                    if not line.startswith(b"data:"):
-                        continue
-                    data = json.loads(line[5:])
-                    acc.append(data.get("content", ""))
-                    if on_partial:
-                        partial = strip_think("".join(acc))
-                        if partial:
-                            on_partial(partial)
-                    if data.get("stop"):
-                        break
-                    if should_stop and should_stop():
-                        break  # 연결을 끊으면 서버도 생성을 멈춘다
-            finally:
-                conn.close()
+                return self._generate(body, on_partial, should_stop)
+            except (OSError, http.client.HTTPException):
+                time.sleep(0.2)
+                if self._revive():  # 엔진이 도중에 죽었으면 다시 띄워 한 번 더
+                    return self._generate(body, on_partial, should_stop)
+                raise
+
+    def _generate(self, body: str, on_partial, should_stop) -> str:
+        acc: list[str] = []
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=60)
+        try:
+            conn.request("POST", "/completion", body, {"Content-Type": "application/json"})
+            resp = conn.getresponse()
+            if resp.status != 200:
+                raise RuntimeError(f"외장 GPU 번역 엔진 오류 {resp.status}: {resp.read()[:200]!r}")
+            for raw in resp:  # 서버가 보내는 'data: {...}' 줄 (토큰마다)
+                line = raw.strip()
+                if not line.startswith(b"data:"):
+                    continue
+                data = json.loads(line[5:])
+                acc.append(data.get("content", ""))
+                if on_partial:
+                    partial = strip_think("".join(acc))
+                    if partial:
+                        on_partial(partial)
+                if data.get("stop"):
+                    break
+                if should_stop and should_stop():
+                    break  # 연결을 끊으면 서버도 생성을 멈춘다
+        finally:
+            conn.close()
         return strip_think("".join(acc))
 
 

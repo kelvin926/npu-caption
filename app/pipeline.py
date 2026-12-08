@@ -53,6 +53,10 @@ _PARTIAL_GAP_WHILE_MT_S = 3.0  # 번역 중에는 중간 결과(NPU 를 같이 �
 # (더 짧으면 0.6초 기다려 다음 말과 묶는다), 끝나지 않은 말은 임시 번역을 먼저 띄운 뒤 문장이 끝나면 고친다.
 _LIVE_MIN_WORDS = 4
 _LIVE_HOLD_WAIT_S = 1.2
+# NPU(느린 번역)에서 즉시 번역: 끊긴 말의 임시 번역은 이만큼 이어지지 않을 때만 (NPU 를 임시 번역이 붙잡아
+# 확정 번역이 늦어지지 않게). 빠른 외장 GPU 는 바로.
+_LIVE_DRAFT_AFTER_SLOW_S = 1.2
+_MT_FAILS_BEFORE_FALLBACK = 2  # 외장 GPU 번역이 연달아 이만큼 실패하면 NPU 로 바꾸자고 알린다
 DIARIZE_SOURCES = ("other", "room")  # 여러 사람이 섞여 들리는 입력 (내 마이크 'me' 는 한 사람)
 _SR = 16000
 
@@ -135,6 +139,8 @@ class Events:
     merged: Callable[[list, int], None] = lambda ids, into: None
     # 지연 상황: (인식 대기, 번역 대기, 최근 인식 초, 최근 번역 초)
     stats: Callable[[int, int, float, float], None] = lambda a, b, c, d: None
+    # 번역 엔진이 계속 실패함 (외장 GPU 엔진이 죽는 등): 오류 내용. 화면은 NPU 로 바꿔 이어 간다
+    mt_failed: Callable[[str], None] = lambda msg: None
 
 
 @dataclass
@@ -188,6 +194,10 @@ class Pipeline:
         self._busy_draft = False
         self._last_partial_at: dict[str, float] = {}
         self._live_partial: dict[str, tuple[int, str]] = {}  # 입력별 지금 말하는 중인 문장 (미리 번역용)
+        self._levels: dict[str, tuple[float, float]] = {}  # 입력별 (시각, 마지막 조각 소리 크기 dB)
+        self._closed: dict[str, int] = {}  # 입력별 마지막으로 끝난(확정·버림) 문장 id — 늦게 온 중간 결과 무시
+        self._mt_using = None  # 번역 스레드가 지금 쓰는 번역기 (엔진을 바꿀 때 다 쓸 때까지 기다린다)
+        self._mt_fails = 0
         self.stt = None
         self.translator = None
         self.diarizer = None  # speakers.Diarizer (사람 구분)
@@ -244,9 +254,10 @@ class Pipeline:
     def set_translator(self, translator) -> None:
         """번역 엔진을 바꾼다 (기록 중에도). 진행 중이던 번역은 예전 엔진으로 끝난다."""
         old, self.translator = self.translator, translator
+        self._mt_fails = 0
         if old is not None and old is not translator:
-            end = time.monotonic() + 15.0  # 예전 엔진으로 하던 번역이 끝나기를 기다린 뒤 내린다
-            while self._busy_mt and time.monotonic() < end:
+            end = time.monotonic() + 30.0  # 번역 스레드가 예전 엔진으로 하던 번역(다시 번역 포함)을 마칠 때까지
+            while self._mt_using is old and time.monotonic() < end:
                 time.sleep(0.05)
             try:
                 old.close()
@@ -383,10 +394,19 @@ class Pipeline:
         def feed(audio: np.ndarray, t_end: float) -> None:
             if speaker in self.suppress:
                 return
+            if audio.size:  # 들어오는 소리 크기 (자막 창 막대·무음 경고용)
+                rms = float(np.sqrt(np.mean(np.square(audio, dtype=np.float64))))
+                self._levels[speaker] = (time.monotonic(), 20 * np.log10(rms + 1e-9))
             if self.recorder is not None:
                 self.recorder.add(speaker, audio, t_end)
             self._audio_q.put((speaker, audio, t_end))
         return feed
+
+    def level_db(self) -> float:
+        """지금 들어오는 소리 크기 (입력들 중 큰 쪽, dB). 0.5초 넘게 소리 조각이 안 오면 -90."""
+        now = time.monotonic()
+        vals = [db for t, db in list(self._levels.values()) if now - t < 0.5]
+        return max(vals, default=-90.0)
 
     def wait_idle(self, timeout: float = 60.0) -> None:
         """테스트용: 쌓인 일이 다 처리될 때까지 기다린다."""
@@ -406,9 +426,12 @@ class Pipeline:
             except queue.Empty:
                 # 기본 루프백은 재생이 멈추면 데이터가 아예 안 온다 → 일정 시간 조용하면 문장 마무리
                 now = time.monotonic()
-                for sp, seg in self.segmenters.items():
-                    if seg.triggered and now - last_audio.get(sp, now) > self.cfg.min_silence_ms / 1000:
-                        seg.flush()
+                try:
+                    for sp, seg in list(self.segmenters.items()):  # 다른 스레드가 입력을 붙여도 괜찮게
+                        if seg.triggered and now - last_audio.get(sp, now) > self.cfg.min_silence_ms / 1000:
+                            seg.flush()
+                except Exception as e:  # noqa: BLE001
+                    self.ev.error(f"VAD 오류: {e}")
                 continue
             seg = self.segmenters.get(speaker)
             if seg is None:
@@ -428,6 +451,11 @@ class Pipeline:
                 p = self._partials.get(seg.speaker)
                 if p is not None and p.seg_id == seg.seg_id:
                     del self._partials[seg.speaker]
+                # 이 문장의 중간 결과가 늦게 와도 (인식 스레드가 처리 중이었으면) 다시 띄우지 않는다
+                self._closed[seg.speaker] = max(self._closed.get(seg.speaker, -1), seg.seg_id)
+            lp = self._live_partial.get(seg.speaker)
+            if lp is not None and lp[0] <= seg.seg_id:
+                self._live_partial.pop(seg.speaker, None)  # 그 미리 번역도 그만
             if seg.dropped:
                 self.ev.final(seg.seg_id, "", "", seg.t_start, seg.t_end, seg.speaker, False, 0)
             else:
@@ -466,6 +494,12 @@ class Pipeline:
         min_gap = max(self.cfg.partial_interval_s, self._last_stt * 1.5)
         if self.translation_busy() and self._mt_shares_memory():
             min_gap = max(min_gap, _PARTIAL_GAP_WHILE_MT_S)  # 번역이 NPU 를 쓰는 중: 번역이 밀리지 않게 양보
+        if self._pending and not self.mt_paused:  # 기다리던 말을 곧 넘길 때는 중간 결과로 인식을 붙잡지 않는다
+            text = self._pending_text()
+            wait = _SHORT_WAIT_S if sentence_complete(text) else \
+                (_LIVE_HOLD_WAIT_S if self.cfg.mt_live else _HOLD_WAIT_S)
+            if 0 <= wait - (now - self._pending_last) <= max(self._last_stt, 0.3):
+                return None
         with self._partial_lock:
             for sp in sorted(self._partials, key=lambda s: s != "other"):
                 if now - self._last_partial_at.get(sp, 0) >= min_gap:
@@ -528,7 +562,9 @@ class Pipeline:
             return
         r = self.stt.transcribe(seg.audio, self._stt_context(seg))
         self.ev.stats(self._stt_q.qsize(), self._mt_q.qsize(), self._last_stt, self._last_mt)
-        if r.text:
+        with self._partial_lock:
+            closed = seg.seg_id <= self._closed.get(seg.speaker, -1)
+        if r.text and not closed:  # 그사이 문장이 끝났거나 잡음으로 버려졌으면 띄우지 않는다
             self.ev.partial(seg.seg_id, r.text, seg.t_start, seg.speaker)
             self._translate_partial(seg, r)
 
@@ -537,7 +573,7 @@ class Pipeline:
         문장이 끝나면 확정 번역으로 바뀐다."""
         if not (self.cfg.mt_live and self._mt_fast()) or self.mt_paused or looks_korean(r.text, r.language):
             return
-        if seg.speaker == "me" and not self.cfg.mic_translate:
+        if seg.speaker == "me" and not (self.cfg.mic_translate and self.cfg.show_mic_in_overlay):
             return
         if len(r.text.split()) < 3 or filler_only(r.text):
             return
@@ -592,7 +628,8 @@ class Pipeline:
         if len(combined) >= _HOLD_MAX_CHARS:
             self._submit_pending()
             return
-        min_words = _LIVE_MIN_WORDS if self.cfg.mt_live else _MIN_UNIT_WORDS
+        # 즉시 번역: 빠른 외장 GPU 면 끝난 문장은 길이와 상관없이 바로, NPU 면 4단어 이상이면 바로
+        min_words = (1 if self._mt_fast() else _LIVE_MIN_WORDS) if self.cfg.mt_live else _MIN_UNIT_WORDS
         if sentence_complete(combined):
             if unit_size(combined) >= min_words:
                 self._submit_pending()
@@ -648,6 +685,9 @@ class Pipeline:
                 if not self._mt_q.queue:
                     break
                 nxt = self._mt_q.queue[0]
+                if nxt.partial:  # 확정 번역이 기다리는 동안 쌓인 미리 번역은 어차피 낡았다
+                    self._mt_q.queue.popleft()
+                    continue
                 if nxt.draft or (nxt.speaker, nxt.person) != (job.speaker, job.person) or \
                         len(job.text) + len(nxt.text) + 1 > _MT_MERGE_MAX_CHARS:
                     break
@@ -671,15 +711,22 @@ class Pipeline:
         text = self._pending_text()
         live = self.cfg.mt_live
         wait = _SHORT_WAIT_S if sentence_complete(text) else (_LIVE_HOLD_WAIT_S if live else _HOLD_WAIT_S)
-        draft_after = 0.0 if live else _DRAFT_AFTER_S  # 즉시 번역: 기다리는 말도 바로 임시 번역
+        # 즉시 번역: 기다리는 말도 임시 번역을 먼저 (빠른 장치는 바로, NPU 는 조금 이어지지 않을 때)
+        draft_after = (0.0 if self._mt_fast() else _LIVE_DRAFT_AFTER_SLOW_S) if live else _DRAFT_AFTER_S
         if (now - self._pending_last > wait and not speaking) or now - self._pending_since > _HOLD_MAX_S:
             self._submit_pending()
+        elif sentence_complete(text) and not self._mt_fast():
+            pass  # 끝난 짧은 문장은 곧(0.6초) 확정 번역하므로 NPU 로 임시 번역하지 않는다
         elif now - self._pending_since >= draft_after and not self._final_mt_waiting():
             ids = self._pending_ids()
             if ids and ids != self._drafted:
                 self._drafted = ids
                 self._mt_q.put(_MTJob(list(ids), mark_cut(text), self._pending_speaker, draft=True,
                                       person=self._pending_person))
+
+    def _newer_preview_queued(self, speaker: str) -> bool:
+        with self._mt_q.mutex:
+            return any(j.partial and j.speaker == speaker for j in self._mt_q.queue)
 
     def _final_queued(self) -> bool:
         with self._mt_q.mutex:
@@ -703,7 +750,8 @@ class Pipeline:
 
             def stale() -> bool:  # 더 새 중간 결과가 왔거나 문장이 끝났거나 다른 번역이 기다리면
                 cur = self._live_partial.get(sp)
-                return not self._mt_q.empty() or cur is None or cur[0] != target or mark_cut(cur[1]) != latest
+                return self._final_queued() or self._newer_preview_queued(sp) or cur is None or \
+                    cur[0] != target or mark_cut(cur[1]) != latest
         else:
             def stale() -> bool:  # 확정 번역이 기다리거나, 그사이 말이 이어졌으면 (미리 번역 대기는 상관없다)
                 return self._final_queued() or self._pending_ids() != tuple(job.seg_ids)
@@ -712,7 +760,7 @@ class Pipeline:
             return
         for i in job.seg_ids[:-1]:  # 앞 조각에 먼저 띄운 임시 번역은 이번 것(앞 조각 포함)으로 바꾼다
             self.ev.translation(i, "", False)
-        text, _ = self.translator.translate(
+        text, _ = (self._mt_using or self.translator).translate(
             job.text, on_partial=lambda t: None if stale() else self.ev.translation(target, t, False), abort=stale)
         if text and not stale():
             self.ev.translation(target, text, False)
@@ -726,7 +774,11 @@ class Pipeline:
                 continue
             self._busy_mt = True
             self._busy_draft = job.draft
+            self._mt_using = self.translator  # 이 일은 끝까지 이 번역기로 (그사이 엔진을 바꿔도)
+            target_id, prefix = None, ""
             try:
+                if self._mt_using is None:
+                    continue
                 if job.draft:
                     self._translate_draft(job)
                     continue
@@ -746,10 +798,11 @@ class Pipeline:
                 n = self.cfg.mt_context_segments
                 ctx = list(self._context[-n:]) if n > 0 else []
                 join = (lambda t, p=prefix: f"{p} {t}".strip())
-                text, dt = self.translator.translate(
+                text, dt = self._mt_using.translate(
                     job.text, ctx, on_partial=lambda t, i=target_id: self.ev.translation(i, join(t), False)
                 )
                 self._last_mt = dt
+                self._mt_fails = 0
                 if text:
                     self._context.append((job.text, text))
                     self._context = self._context[-20:]
@@ -761,6 +814,14 @@ class Pipeline:
                 self.ev.stats(self._stt_q.qsize(), self._mt_q.qsize(), self._last_stt, self._last_mt)
             except Exception as e:  # noqa: BLE001
                 self.ev.error(f"번역 오류: {e}")
+                if target_id is not None and not job.draft:
+                    # 회색 임시 번역이 그대로 남지 않게 마무리한다 (꼬리였으면 앞 번역은 살린다)
+                    self.ev.translation(target_id, prefix, True)
+                if getattr(self._mt_using, "fast", False):
+                    self._mt_fails += 1
+                    if self._mt_fails == _MT_FAILS_BEFORE_FALLBACK:
+                        self.ev.mt_failed(str(e))
             finally:
                 self._busy_mt = False
                 self._busy_draft = False
+                self._mt_using = None

@@ -10,7 +10,7 @@ import threading
 from dataclasses import fields
 
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
-from PySide6.QtGui import QAction, QActionGroup, QIcon
+from PySide6.QtGui import QAction, QActionGroup, QCursor, QIcon
 from PySide6.QtNetwork import QLocalServer
 from PySide6.QtWidgets import QApplication, QInputDialog, QMenu, QMessageBox, QSystemTrayIcon, QTabWidget
 
@@ -46,6 +46,7 @@ class Bridge(QObject):
     session_closed = Signal(str)  # notes.md 경로
     summary_loaded = Signal(object)  # Summarizer, 또는 올리다 난 예외
     mt_switched = Signal(object, str)  # 새 Translator (실패하면 None), 오류 내용
+    mt_failed = Signal(str)  # 외장 GPU 번역이 계속 실패함 → NPU 로
     sync = Signal(object)  # threading.Event — 앞서 보낸 신호가 모두 처리됐는지 확인용
 
 
@@ -61,6 +62,12 @@ class App:
         self.qapp.setQuitOnLastWindowClosed(False)
         self.qapp.setApplicationName("NPU 실시간 자막")
         self.icon = make_icon(cfg.font_family)
+        from .icon import PAUSED, REC
+
+        # 트레이·노트 창 아이콘에 점을 찍어 기록 중(빨강)·일시정지(노랑)를 한눈에 보이게
+        self.icon_rec = make_qicon(cfg.font_family, REC)
+        self.icon_paused = make_qicon(cfg.font_family, PAUSED)
+        self._tray_state = ""
         self.qapp.setWindowIcon(self.icon)
 
         self.glossary = Glossary()
@@ -85,7 +92,7 @@ class App:
         self.pipe = Pipeline(cfg, Events(
             status=self.b.status.emit, error=self.b.error.emit, partial=self.b.partial.emit,
             final=self.b.final.emit, translation=self.b.translation.emit, merged=self.b.merged.emit,
-            stats=self.b.stats.emit,
+            stats=self.b.stats.emit, mt_failed=self.b.mt_failed.emit,
         ), self.glossary)
         self.player = Player(on_position=self.b.play_pos.emit, on_state=self.b.play_state.emit)
 
@@ -103,6 +110,12 @@ class App:
         if cfg.panel_always_on_top:
             self.panel.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
         self._connect()
+        # 들어오는 소리 크기 (자막 창 막대) + 오래 조용하면 알림 (입력을 잘못 골랐는지 확인하게)
+        self._last_sound = 0.0
+        self._silence_warned = False
+        self._level_timer = QTimer()
+        self._level_timer.timeout.connect(self._on_level_tick)
+        self._level_timer.start(150)
         self._build_tray()
         self._start_ipc()
         self._start_hotkeys()
@@ -162,6 +175,7 @@ class App:
         if self.panel.session is None:
             self.panel.set_mode("idle")
         self.panel.set_status(f"준비 완료 (번역: {dev}). '● 기록 시작' 을 누르면 녹음과 받아 적기를 시작합니다.")
+        self._refresh_tray()
 
     # ================================================================== 세션
     def _room_mode(self) -> bool:
@@ -261,6 +275,7 @@ class App:
             self.pipe.detach_source(sp)
         self.system_source = None
         self._refresh_session_action()
+        self._refresh_tray()
         duration = self.pipe.clock()
         self.finishing = True
         self.panel.btn_new.setEnabled(False)
@@ -300,6 +315,7 @@ class App:
         self.panel.set_status(f"저장했습니다: {path}")
         self.overlay.set_status("기록 종료됨 · 새 기록을 시작하려면 '● 기록 시작'", "paused")
         self.overlay.set_idle(True)
+        self._refresh_tray()
         self.tray.showMessage("NPU 실시간 자막", "회의 기록을 저장했습니다. 노트 창에서 요약·메모·녹음을 볼 수 있습니다.",
                               QSystemTrayIcon.MessageIcon.Information, 4000)
 
@@ -311,6 +327,69 @@ class App:
         text = f"듣는 중 · {name}{mic} · {lang}{mt}"
         self.overlay.set_status("일시정지됨" if self.paused else text, "paused" if self.paused else "live")
         self.panel.set_status(text)
+        self._refresh_tray()
+
+    _SILENCE_WARN_S = 45.0
+
+    def _on_level_tick(self) -> None:
+        import time
+
+        if self.session is None or self.paused:
+            self._last_sound = time.monotonic()
+            self._silence_warned = False
+            return
+        db = self.pipe.level_db()
+        self.overlay.set_level(db)
+        now = time.monotonic()
+        if db > -55:
+            self._last_sound = now
+            if self._silence_warned:
+                self._silence_warned = False
+                self._set_live_status()
+        elif not self._silence_warned and now - self._last_sound > self._SILENCE_WARN_S and not self.args.file:
+            self._silence_warned = True
+            msg = f"{int(self._SILENCE_WARN_S)}초째 소리가 들어오지 않습니다 · 메뉴 '소리 입력' 을 확인하세요"
+            self.overlay.set_status(msg, "live")
+            self.panel.set_status(msg + f" (지금: {self._source_desc() or '기본 입력'})")
+
+    def _copy_recent(self, minutes: int) -> None:
+        """최근 N분(0 = 전체)의 원문·번역을 클립보드로 (메신저·문서에 바로 붙여 넣기)."""
+        s = self.target or self.panel.session
+        if s is None:
+            self.overlay.toast("복사할 기록이 없습니다", 2)
+            return
+        end = self.pipe.clock() if s is self.target else (s.duration or 0.0)
+        since = end - minutes * 60 if minutes else -1.0
+        multi = s.multi_people()
+        lines = []
+        for e in s.ordered_entries():
+            if e.t1 < since or not e.text:
+                continue
+            who = s.who(e, multi)
+            lines.append(f"[{fmt_ts(e.t0)}] {who + ': ' if who else ''}{e.text}" + (f"\n  → {e.ko}" if e.ko else ""))
+        if not lines:
+            self.overlay.toast("그 시간 안에 받아 적은 내용이 없습니다", 2)
+            return
+        QApplication.clipboard().setText("\n".join(lines))
+        what = f"최근 {minutes}분" if minutes else "기록 전체"
+        self.overlay.toast(f"{what} {len(lines)}문장을 복사했습니다", 2.5)
+
+    def _refresh_tray(self) -> None:
+        """트레이 아이콘·툴팁: 기록 중 / 일시정지 / 대기 (켜 두기만 하고 녹음하지 않는 때와 구분되게)."""
+        if not hasattr(self, "tray"):
+            return
+        if self.session is not None:
+            state = "paused" if self.paused else "rec"
+        else:
+            state = "idle"
+        mt = self._mt_label() if self.loaded else "준비 중"
+        tip = {"rec": "기록 중", "paused": "일시정지", "idle": "대기 (녹음하지 않음)"}[state]
+        self.tray.setToolTip(f"NPU 실시간 자막 · {tip} · 번역 {mt}")
+        if state != self._tray_state:
+            self._tray_state = state
+            icon = {"rec": self.icon_rec, "paused": self.icon_paused}.get(state, self.icon)
+            self.tray.setIcon(icon)
+            self.panel.setWindowIcon(icon)
 
     # ================================================================== 파이프라인 이벤트
     def _connect(self) -> None:
@@ -336,7 +415,9 @@ class App:
         b.sync.connect(lambda ev: ev.set())
         b.summary_loaded.connect(self._on_summary_loaded)
         b.mt_switched.connect(self._on_mt_switched)
+        b.mt_failed.connect(self._on_mt_failed)
         self.overlay.start_requested.connect(self.start_session)
+        self.overlay.device_requested.connect(lambda: self.m_mt.exec(QCursor.pos()))
 
         p = self.panel
         p.play_requested.connect(self.play_at)
@@ -439,6 +520,7 @@ class App:
             if w is not None or summ is not None:
                 threading.Thread(target=self._unload_summary, args=(w, summ), name="summary-unload",
                                  daemon=True).start()
+        self._refresh_engines()
         if announce:
             self.overlay.toast("실시간 요약 켜는 중…" if on else "실시간 요약 끔 (요약 모델을 내렸습니다)", 2.5)
 
@@ -476,6 +558,7 @@ class App:
             self.summary.start()
         self.panel.set_summary_enabled(True)
         self.panel.set_status(f"실시간 요약을 켰습니다 ({self.cfg.summary_device}).")
+        self._refresh_engines()
 
     def _mt_is_nvidia(self) -> bool:
         from .gpu_llm import is_nvidia
@@ -496,6 +579,27 @@ class App:
             a.blockSignals(False)
         self.a_mt_npu.setEnabled(self.cfg.mt_enabled and not self._mt_switching)
         self.a_mt_nv.setEnabled(self.cfg.mt_enabled and not self._mt_switching)
+        self.overlay.device_label = ("" if not self.cfg.mt_enabled else
+                                     "바꾸는 중…" if self._mt_switching else "5070" if nv else "NPU")
+        self.overlay.update()
+        self._refresh_engines()
+
+    def _refresh_engines(self) -> None:
+        """노트 창 한 줄: 어떤 모델이 어느 장치에서 도는지."""
+        def where(dev: str) -> str:
+            d = (dev or "").upper()
+            return {"NPU": "NPU", "CPU": "CPU", "NVIDIA": "RTX 5070"}.get(d, "내장 GPU" if d.startswith("GPU") else dev)
+
+        if not self.loaded:
+            self.panel.set_engines("")
+            return
+        t = self.pipe.translator
+        mt = "꺼짐" if t is None else f"A.X 4.0 Light · {where(getattr(t, 'device', self.cfg.mt_device))}"
+        if self._mt_switching:
+            mt += " (바꾸는 중)"
+        sm = ("올리는 중" if self._summary_loading else
+              f"Qwen3-8B · {where(self.cfg.summary_device)}" if self.summary is not None else "꺼짐")
+        self.panel.set_engines(f"인식 Whisper · {where(self.cfg.stt_device)}   │   번역 {mt}   │   요약 {sm}")
 
     def _set_mt_device(self, dev: str) -> None:
         """번역 장치를 바꾼다 (기록 중에도). 외장 GPU 로 번역할 때만 내장 GPU 로 실시간 요약을 켠다."""
@@ -550,6 +654,13 @@ class App:
             self._set_live_status()
         elif self.loaded and not self.finishing:
             self._show_idle()
+
+    def _on_mt_failed(self, err: str) -> None:
+        """외장 GPU 번역 엔진이 되살려도 계속 실패하면 (그래픽 드라이버 문제 등) NPU 로 바꿔 자막을 이어 간다."""
+        if self._mt_is_nvidia() and not self._mt_switching:
+            self.tray.showMessage("NPU 실시간 자막", f"외장 GPU 번역이 멈춰 NPU 로 바꿉니다.\n{err}",
+                                  QSystemTrayIcon.MessageIcon.Warning, 5000)
+            self._set_mt_device("NPU")
 
     def _set_mt_live(self, on: bool) -> None:
         self.cfg.mt_live = on
@@ -648,10 +759,10 @@ class App:
 
         self.m_mt = m.addMenu("번역 장치")
         g = QActionGroup(self.m_mt)
-        self.a_mt_npu = QAction("NPU (절전 · 문장당 약 1.3초)", self.m_mt, checkable=True)
+        self.a_mt_npu = QAction("절전 — NPU 로 번역 (문장당 약 1.3초, 요약 끔)", self.m_mt, checkable=True)
         self.a_mt_npu.triggered.connect(lambda: self._set_mt_device("NPU"))
-        self.a_mt_nv = QAction("RTX 5070 외장 GPU (빠름 · 문장당 약 0.2초 · 전력 더 씀, 요약은 내장 GPU)",
-                               self.m_mt, checkable=True)
+        self.a_mt_nv = QAction("빠름 — RTX 5070 외장 GPU 로 번역 (약 0.3초, 말하는 도중에도 번역 · 전력 더 씀, "
+                               "요약은 내장 GPU)", self.m_mt, checkable=True)
         self.a_mt_nv.triggered.connect(lambda: self._set_mt_device(NVIDIA))
         for a in (self.a_mt_npu, self.a_mt_nv):
             g.addAction(a)
@@ -682,6 +793,9 @@ class App:
         self._fill_caption_menu()  # 처음 한 번 채워 둔다 (비어 있으면 하위 메뉴 화살표가 안 보임)
         m.addSeparator()
         m.addAction(self._act("지난 기록 (목록 · 검색 · 삭제)…", self.open_history))
+        m_copy = m.addMenu("최근 내용 복사")
+        for label, minutes in (("최근 5분", 5), ("최근 10분", 10), ("최근 30분", 30), ("지금 기록 전체", 0)):
+            m_copy.addAction(self._act(label, lambda _=False, n=minutes: self._copy_recent(n)))
         m_exp = m.addMenu("내보내기")
         m_exp.addAction(self._act("회의록 (Markdown)", lambda: self._export("md")))
         m_exp.addAction(self._act("표 (CSV · 엑셀)", lambda: self._export("csv")))
@@ -728,6 +842,8 @@ class App:
         m.addSeparator()
         toggle("지난 문장 흐리게", cfg.overlay_fade, lambda v: ov.set_style(overlay_fade=v))
         toggle("인식·번역 시간 표시", cfg.overlay_show_stats, lambda v: ov.set_style(overlay_show_stats=v))
+        toggle("말하는 중인 문장도 보이기 (끄면 문장이 끝나야 나타남)", cfg.overlay_show_partial,
+               lambda v: ov.set_style(overlay_show_partial=v))
         toggle("자막 창 항상 위", cfg.overlay_on_top, ov.set_on_top)
         m.addSeparator()
         m.addAction(self._act("글자 크게 (Ctrl+휠)", lambda: ov.scale_font(1.1)))

@@ -1171,6 +1171,7 @@ class LiveTranslationTest(PipelineFlowTest.__base__):
             1: ("When I first read Animal Farm, I thought it was a", "en"),
             2: ("book about talking animals.", "en"),
         }, mt_live=True)
+        p.translator.fast = True  # 빠른 외장 GPU: 끊긴 말도 바로 임시 번역
         p.segmenters["other"] = types.SimpleNamespace(triggered=True)
         p._on_segment(seg(1))
         time.sleep(0.5)  # 2.5초를 기다리지 않고 바로 임시 번역
@@ -1185,6 +1186,55 @@ class LiveTranslationTest(PipelineFlowTest.__base__):
         self.assertEqual(p.translator.jobs[-1][0],
                          "When I first read Animal Farm, I thought it was a book about talking animals.")
         self.assertIn(2, self.translations)
+
+    def test_slow_translator_drafts_after_a_short_pause_only(self):
+        import types
+
+        p = self.make({1: ("When I first read Animal Farm, I thought it was a", "en")}, mt_live=True)
+        p.segmenters["other"] = types.SimpleNamespace(triggered=True)  # NPU: 바로 임시 번역하면 NPU 를 붙잡는다
+        p._on_segment(seg(1))
+        time.sleep(0.5)
+        self.assertEqual(p.translator.jobs, [])
+        time.sleep(1.2)  # 1.2초 이어지지 않으면 임시 번역 (예전 2.5초보다 빨리)
+        self.assertEqual([t for t, _ in p.translator.jobs], ["When I first read Animal Farm, I thought it was a…"])
+        p.stop()
+
+    def test_fast_translator_sends_even_one_word_sentence_at_once(self):
+        import types
+
+        p = self.make({1: ("Sure.", "en")}, mt_live=True)
+        p.translator.fast = True
+        p.segmenters["other"] = types.SimpleNamespace(triggered=True)
+        p._on_segment(seg(1))
+        time.sleep(0.4)
+        p.wait_idle(3)
+        p.stop()
+        self.assertEqual([t for t, _ in p.translator.jobs], ["Sure."])
+        self.assertIn(1, self.translations)
+
+    def test_failed_translation_closes_the_line(self):
+        p = self.make({1: ("This sentence will fail to translate.", "en")}, mt_live=True)
+        def boom(*a, **k):
+            raise RuntimeError("engine gone")
+        p.translator.translate = boom
+        errors = []
+        p.ev.error = errors.append
+        p._on_segment(seg(1))
+        time.sleep(0.5)
+        p.wait_idle(3)
+        p.stop()
+        self.assertEqual(self.translations.get(1), "")  # 회색 '번역 중' 으로 남지 않게 마무리
+        self.assertTrue(any("engine gone" in e for e in errors))
+
+    def test_late_partial_of_dropped_segment_is_not_shown(self):
+        p = self.make({}, mt_live=True)
+        dropped = seg(9)
+        dropped.dropped = True
+        p._on_segment(dropped)  # VAD 가 잡음으로 버림 (인식 스레드는 그 문장의 중간 결과를 처리 중)
+        p.stt = FakeSTT({9: ("Thank you for watching.", "en")})
+        p._transcribe(seg(9, final=False))
+        p.stop()
+        self.assertNotIn((9, "Thank you for watching."), self.partials)
 
     def test_very_short_sentence_still_waits_a_moment(self):
         import types

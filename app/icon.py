@@ -11,7 +11,7 @@ BLUE = QColor(37, 99, 235)
 ICO_SIZES = (16, 20, 24, 32, 40, 48, 64, 128, 256)
 
 
-def draw(size: int, font_family: str = "Malgun Gothic") -> QImage:
+def draw(size: int, font_family: str = "Malgun Gothic", badge: QColor | None = None) -> QImage:
     """size×size 아이콘 그림 (QGuiApplication 이 떠 있어야 글꼴을 쓸 수 있다)."""
     img = QImage(size, size, QImage.Format.Format_ARGB32)
     img.fill(Qt.GlobalColor.transparent)
@@ -29,14 +29,26 @@ def draw(size: int, font_family: str = "Malgun Gothic") -> QImage:
     p.setFont(f)
     p.setPen(QColor("white"))
     p.drawText(QRectF(0, 0, size, size), Qt.AlignmentFlag.AlignCenter, "자")
+    if badge is not None:  # 오른쪽 아래 점 (기록 중 = 빨강, 일시정지 = 노랑)
+        r = size * 0.42
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(255, 255, 255))
+        p.drawEllipse(QRectF(size - r - 0.5, size - r - 0.5, r, r))
+        inner = r * 0.72
+        p.setBrush(badge)
+        p.drawEllipse(QRectF(size - r - 0.5 + (r - inner) / 2, size - r - 0.5 + (r - inner) / 2, inner, inner))
     p.end()
     return img
 
 
-def make_qicon(font_family: str = "Malgun Gothic") -> QIcon:
+REC = QColor(239, 68, 68)
+PAUSED = QColor(245, 180, 40)
+
+
+def make_qicon(font_family: str = "Malgun Gothic", badge: QColor | None = None) -> QIcon:
     icon = QIcon()
     for size in (16, 24, 32, 48, 64, 128, 256):
-        icon.addPixmap(QPixmap.fromImage(draw(size, font_family)))
+        icon.addPixmap(QPixmap.fromImage(draw(size, font_family, badge)))
     return icon
 
 

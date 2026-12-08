@@ -144,6 +144,7 @@ class Config:
     overlay_outline: int = 0  # 글자 테두리 두께 (배경을 투명하게 하고 영상 위에 띄울 때)
     overlay_fade: bool = True  # 지난 문장일수록 흐리게
     overlay_show_stats: bool = True  # 오른쪽 위에 인식·번역 시간
+    overlay_show_partial: bool = True  # 말하는 중인(아직 확정 안 된) 문장과 그 미리 번역도 보이기
     overlay_on_top: bool = True
     font_family: str = "Malgun Gothic"
     font_size_source: int = 14

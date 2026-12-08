@@ -37,6 +37,7 @@ OUTLINES = {0: "없음", 1: "얇게", 2: "보통", 3: "굵게"}
 BOLD = {"target": "번역만 굵게", "both": "모두 굵게", "none": "굵게 안 함"}
 
 C_HEADER = QColor(255, 255, 255, 150)
+LAG_COLORS = {1: QColor(245, 180, 60), 2: QColor(255, 105, 97)}  # 번역 밀림: 주황, 빨강
 C_ME = QColor(120, 200, 190)  # 내 마이크 문장 표시
 DOT = {"loading": QColor(240, 180, 60), "live": QColor(80, 200, 120), "paused": QColor(150, 150, 150),
        "error": QColor(235, 90, 80)}
@@ -73,6 +74,7 @@ class Row:
 class CaptionOverlay(QWidget):
     toggled_click_through = Signal(bool)
     start_requested = Signal()  # 기록을 시작하지 않았을 때 가운데 '● 기록 시작' 단추
+    device_requested = Signal()  # 머리줄 '번역 장치' 단추 (번역이 밀릴 때 빠른 장치로 바꾸기)
     style_changed = Signal()  # 글자 크기·배경·표시 내용을 바꿈 → 설정 저장
 
     def __init__(self, cfg: Config):
@@ -85,6 +87,9 @@ class CaptionOverlay(QWidget):
         self.stats_text = ""
         self.click_through = False
         self.idle = False  # 기록 전 (가운데에 '● 기록 시작' 단추)
+        self.lag = 0  # 번역 밀림 정도: 0 괜찮음, 1 조금 밀림(주황), 2 많이 밀림(빨강)
+        self.level_db = -90.0  # 들어오는 소리 크기 (머리줄 막대)
+        self.device_label = ""  # 머리줄 '번역 장치' 단추 글 (예: "NPU", "5070")
         self.font_scale = float(self.settings.value("font_scale", 1.0))
         self._migrate_qsettings()
         self.menu: QMenu | None = None
@@ -161,7 +166,15 @@ class CaptionOverlay(QWidget):
         if backlog >= 2:
             parts.append(f"대기 {backlog}")
         self.stats_text = " · ".join(parts)
+        # 번역이 밀리면 지연 표시를 주황·빨강으로 (마우스를 올리면 '번역 장치' 단추로 빠른 장치를 고를 수 있다)
+        self.lag = 2 if (mt_s > 5 or backlog >= 6) else 1 if (mt_s > 2.5 or backlog >= 3) else 0
         self.update()
+
+    def set_level(self, db: float) -> None:
+        """들어오는 소리 크기 (dB). 머리줄 상태 점 옆 막대로 보인다 (소리가 실제로 들어오는지 확인용)."""
+        if abs(db - self.level_db) >= 2 or (db < -60) != (self.level_db < -60):
+            self.level_db = db
+            self.update()
 
     def toast(self, text: str, seconds: float = 1.6) -> None:
         """머리줄에 잠깐 알림 ("복사했습니다")."""
@@ -423,6 +436,8 @@ class CaptionOverlay(QWidget):
             self.set_click_through(True)
         elif key == "start":
             self.start_requested.emit()
+        elif key == "device":
+            self.device_requested.emit()
         elif key == "menu" and self.menu is not None:
             self.menu.exec(QCursor.pos())
 
@@ -537,6 +552,8 @@ class CaptionOverlay(QWidget):
 
         last: 맨 아래(최신) 문장인지. 번역을 기다리는 앞 조각들("Um," "Well, if that is so abundant,")은
         뒤 문장과 함께 번역되므로 조각마다 '…' 줄을 두지 않는다 (자리만 차지해서)."""
+        if row.partial and not self.cfg.overlay_show_partial:
+            return []  # 미확정 문장 숨기기: 문장이 끝나 확정되면 나타난다
         if row.korean:  # 한국어 원문은 번역 글꼴로 크게
             blocks = [(fonts["tgt"], colors["tgt"], row.source)] if row.source else []
         else:
@@ -684,6 +701,12 @@ class CaptionOverlay(QWidget):
         fm = QFontMetrics(font)
         items = [
             ("menu", "⋯", "메뉴 (오른쪽 클릭과 같음)"),
+        ]
+        if self.device_label:
+            warn = " · 번역이 밀립니다" if self.lag else ""
+            items.append(("device", f"번역 {self.device_label}",
+                          f"번역 장치 바꾸기 (NPU = 절전, RTX 5070 = 빠름){warn}"))
+        items += [
             ("lock", "클릭 통과", f"자막 뒤 창을 누를 수 있게 합니다 ({self.cfg.hotkey_click_through.upper()} 로 해제)"),
             ("copy", "복사", "마지막 문장 복사 (문장을 더블클릭하면 그 문장)"),
             ("mode", MODES.get(self.cfg.overlay_mode, "원문+번역"), "표시 내용: 원문+번역 → 번역만 → 원문만"),
@@ -700,7 +723,10 @@ class CaptionOverlay(QWidget):
             rect = QRect(x - w, top - 2, w, h + 4)
             hot = rect.contains(mouse)
             p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor(70, 76, 92, 225) if hot else QColor(28, 31, 38, 190))
+            bg = QColor(70, 76, 92, 225) if hot else QColor(28, 31, 38, 190)
+            if key == "device" and self.lag:
+                bg = LAG_COLORS[self.lag].darker(160 if not hot else 120)
+            p.setBrush(bg)
             p.drawRoundedRect(rect, 5, 5)
             p.setPen(QColor(255, 255, 255, 235))
             p.drawText(rect, Qt.AlignmentFlag.AlignCenter, label)
@@ -737,12 +763,20 @@ class CaptionOverlay(QWidget):
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(dot)
         p.drawEllipse(QPoint(inner.left() + 4, inner.top() + hh // 2), 4, 4)
+        left = inner.left() + 14
+        if self.state == "live":  # 들어오는 소리 크기: 막대 4개 (-50·-40·-30·-20 dB 를 넘으면 하나씩)
+            bw, gap = 3, 2
+            for i, th in enumerate((-50, -40, -30, -20)):
+                bh = int(hh * (0.35 + 0.15 * i))
+                on = self.level_db > th
+                p.setBrush(QColor(120, 220, 150, 230) if on else QColor(255, 255, 255, 45))
+                p.drawRect(QRect(left + i * (bw + gap), inner.top() + (hh + bh) // 2 - bh + 1, bw, bh))
+            left += 4 * (bw + gap) + 6
         status = self.status_text
         if time.monotonic() < self._toast_until:
             status = self._toast
         elif self.click_through:
             status += f"   ·   클릭 통과 중 ({self.cfg.hotkey_click_through.upper()} 로 해제)"
-        left = inner.left() + 14
         if self._hover and not self.click_through:
             right_end = self._draw_buttons(p, inner.right(), inner.top(), hh, hfont)
         else:
@@ -750,7 +784,7 @@ class CaptionOverlay(QWidget):
             stats = self.stats_text if self.cfg.overlay_show_stats else ""
             right_end = inner.right() - (hfm.horizontalAdvance(stats) + 8 if stats else 0)
             if stats:
-                p.setPen(C_HEADER)
+                p.setPen(LAG_COLORS.get(self.lag, C_HEADER))
                 p.drawText(QRect(left, inner.top(), inner.right() - left, hh),
                            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, stats)
         p.setFont(hfont)
