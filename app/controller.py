@@ -14,7 +14,7 @@ from PySide6.QtGui import QAction, QActionGroup, QCursor, QIcon
 from PySide6.QtNetwork import QLocalServer
 from PySide6.QtWidgets import QApplication, QInputDialog, QMenu, QMessageBox, QSystemTrayIcon, QTabWidget
 
-from .config import IPC_NAME, LANGUAGES, SESSIONS_DIR, Config
+from .config import IPC_NAME, LANGUAGES, SESSIONS_DIR, Config, fmt_hotkey
 from .glossary import Glossary
 from .hotkeys import GlobalHotkeys
 from .icon import make_qicon
@@ -200,7 +200,8 @@ class App:
         self.overlay.set_status(f"대기 중 · 녹음하지 않음 · 번역 {dev}", "idle")
         if self.panel.session is None:
             self.panel.set_mode("idle")
-        self.panel.set_status(f"준비 완료 (번역: {dev}). '● 기록 시작' 을 누르면 녹음과 받아 적기를 시작합니다.")
+        self.panel.set_status(f"준비 완료. 오른쪽 위 '● 기록 시작'({fmt_hotkey(self.cfg.hotkey_pause)})을 누르면 "
+                              "녹음과 받아 적기를 시작합니다.")
         self._refresh_tray()
 
     # ================================================================== 세션
@@ -384,7 +385,7 @@ class App:
         if self.panel.session is not None:
             self.panel.title.setText(self.panel.session.title)  # 요약으로 붙인 제목
         self.panel.set_saved(path)
-        self.overlay.set_status(f"저장됨 · 노트 창 {self.cfg.hotkey_panel.upper()}", "idle")
+        self.overlay.set_status(f"저장했습니다 · 노트 창 {fmt_hotkey(self.cfg.hotkey_panel)}", "idle")
         self.overlay.set_idle(True)
         self._refresh_tray()
         self.tray.showMessage("NPU 실시간 자막", "회의 기록을 저장했습니다. 노트 창에서 요약·메모·녹음을 볼 수 있습니다.",
@@ -396,7 +397,7 @@ class App:
         name = self._source_desc()
         mic = " + 마이크" if "me" in self.pipe.sources else ""
         lang = LANGUAGES.get(self.cfg.source_language, self.cfg.source_language).split(" ")[0]
-        mt = " · 번역 멈춤" if self.mt_paused else (" · 번역 5070" if self._mt_is_nvidia() else "")
+        mt = " · 번역 멈춤" if self.mt_paused else ""  # 어느 장치로 번역하는지는 노트 창 아래 줄에
         text = f"듣는 중 · {name}{mic} · {lang}{mt}"
         # 자막 창 머리줄은 짧게 (앞에 'REC 12:34' 가 붙는다), 노트 창은 자세히
         short = f"{name}{mic}" + (" · 번역 멈춤" if self.mt_paused else "")
@@ -425,7 +426,7 @@ class App:
                 self._set_live_status()
         elif not self._silence_warned and now - self._last_sound > self._SILENCE_WARN_S and not self.args.file:
             self._silence_warned = True
-            msg = f"{int(self._SILENCE_WARN_S)}초째 소리가 들어오지 않습니다 · 메뉴 '소리 입력' 을 확인하세요"
+            msg = f"{int(self._SILENCE_WARN_S)}초째 소리가 들어오지 않습니다 · 메뉴 '소리 입력'을 확인하세요"
             self.overlay.set_status(msg, "warn")
             self.panel.set_status(msg + f" (지금: {self._source_desc() or '기본 입력'})")
 
@@ -830,7 +831,7 @@ class App:
 
     def _summarize_now(self) -> None:
         if self.summary is None:
-            QMessageBox.information(self.panel, "요약", "실시간 요약이 꺼져 있습니다. '요약 켜기' 를 눌러 주세요.")
+            QMessageBox.information(self.panel, "요약", "실시간 요약이 꺼져 있습니다. '요약 켜기'를 눌러 주세요.")
             return
         if self.session is not None:
             self.summary.request_now()
@@ -855,7 +856,7 @@ class App:
         from .summarizer import SummaryWorker
 
         if self.summarizer is None:
-            bridge.error.emit("요약 모델이 꺼져 있습니다. 노트 창의 '요약 켜기' 를 누른 뒤 다시 시도하세요.")
+            bridge.error.emit("요약 모델이 꺼져 있습니다. 노트 창의 '요약 켜기'를 누른 뒤 다시 시도하세요.")
             return
 
         w = SummaryWorker(self.cfg, self.summarizer, lambda: s.duration or s.audio_seconds(),
@@ -883,7 +884,7 @@ class App:
     def play_at(self, t: float) -> None:
         s = self.session or self.panel.session
         if s is None or not s.audio_path.exists():
-            self.panel.set_status("녹음 파일이 없습니다 (설정에서 '녹음 저장' 이 꺼져 있었을 수 있습니다).")
+            self.panel.set_status("녹음 파일이 없습니다 (설정에서 '녹음 저장'이 꺼져 있었을 수 있습니다).")
             return
         src = self.system_source
         if self.session is not None and src is not None and not getattr(src, "excludes_self", False):
@@ -898,7 +899,7 @@ class App:
 
     # ================================================================== 메뉴·트레이·단축키
     def _act(self, text, slot=None, checkable=False, checked=False, hint=""):
-        a = QAction(text + (f"\t{hint.upper()}" if hint else ""), self.qapp)
+        a = QAction(text + (f"\t{fmt_hotkey(hint)}" if hint else ""), self.qapp)
         a.setCheckable(checkable)
         if checkable:
             a.setChecked(checked)
@@ -1118,7 +1119,7 @@ class App:
         if not people:
             QMessageBox.information(self.panel if self.panel.isVisible() else None, "화자 이름",
                                     "아직 목소리로 나눈 사람이 없습니다.\n두 사람 이상이 말하면 자막과 기록에 "
-                                    "'화자 1', '화자 2' 가 붙고, 여기서 이름을 바꿀 수 있습니다.")
+                                    "'화자 1', '화자 2'가 붙고, 여기서 이름을 바꿀 수 있습니다.")
             return
         items = [f"{person_label(n, s.speaker_names)}  ·  {c}문장" for n, c in people]
         item, ok = QInputDialog.getItem(self.panel if self.panel.isVisible() else None, "화자 이름 정하기",
@@ -1349,7 +1350,7 @@ class App:
 
         def resummarize():
             if self.summarizer is None:
-                win.set_status("요약 모델이 꺼져 있습니다. 노트 창의 '요약 켜기' 를 누른 뒤 다시 시도하세요.")
+                win.set_status("요약 모델이 꺼져 있습니다. 노트 창의 '요약 켜기'를 누른 뒤 다시 시도하세요.")
                 return
             if rb not in self._bridges:  # 창을 닫아도 요약이 끝날 때까지 통로를 붙잡아 둔다
                 self._bridges.append(rb)
@@ -1581,6 +1582,11 @@ class App:
         dlg.close()
         self._fill_caption_menu()  # 자막 모양 메뉴가 지금 값으로 만들어지는지
         self.overlay.grab().save(os.path.join(snap_dir, "overlay_at_ui.png"))
+        self.overlay._hover = True  # 마우스를 올렸을 때의 단추들
+        self.overlay.grab().save(os.path.join(snap_dir, "overlay_hover.png"))
+        self.overlay._hover = False
+        self.menu.adjustSize()
+        self.menu.grab().save(os.path.join(snap_dir, "menu.png"))
         self.open_history()
         self.qapp.processEvents()
         self.history_win.grab().save(os.path.join(snap_dir, "history_list.png"))

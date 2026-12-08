@@ -2,10 +2,10 @@
 
 - 이번 기록의 문장을 모두(최대 MAX_ROWS 개) 들고 있어서, 마우스 휠로 지난 문장을 거슬러 올라가 볼 수 있다.
   올려 보는 동안에는 새 문장이 와도 화면이 움직이지 않고, 아래에 '최신 문장으로' 단추가 뜬다.
-- 창 높이만큼 문장을 채워 보여 준다 (설정의 '표시할 문장 수' 로 줄일 수 있다).
+- 창 높이만큼 문장을 채워 보여 준다 (설정의 '표시할 문장 수'로 줄일 수 있다).
 - 네 변·모서리 어디를 끌어도 크기가 바뀐다. 마우스를 올리면 위쪽에 조절 단추가 나타난다.
 - 문장을 더블클릭하면 그 문장(원문과 번역)을 복사한다.
-- 목소리로 두 사람 이상을 나눴으면 문장 앞에 사람마다 다른 색으로 '화자 1 · ' (또는 붙인 이름) 을 단다.
+- 목소리로 두 사람 이상을 나눴으면 문장 앞에 사람마다 다른 색으로 '화자 1 · ' (또는 붙인 이름)을 단다.
 """
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QMenu, QToolTip, QWidget
 
-from .config import Config
+from .config import Config, fmt_hotkey
 from .session import person_color, person_label
 
 MAX_ROWS = 500  # 화면 기록 (넘치면 오래된 것부터 지운다. 노트 창의 '전체 기록' 에는 모두 남는다)
@@ -559,7 +559,8 @@ class CaptionOverlay(QWidget):
         if not base.isValid():
             base = QColor(255, 255, 255)
         gray = QColor(150, 158, 170)
-        return {"tgt": base, "tgt_pending": _mix(base, gray, 0.35), "src": _mix(base, gray, 0.3),
+        # 아직 쓰는 중(임시·미리 번역)인 번역은 확정된 것보다 확실히 흐리게
+        return {"tgt": base, "tgt_pending": _mix(base, gray, 0.5), "src": _mix(base, gray, 0.3),
                 "src_partial": _mix(base, gray, 0.55)}
 
     def _header_height(self) -> int:
@@ -712,7 +713,7 @@ class CaptionOverlay(QWidget):
         f = self._font(font.pixelSize() * 1.25, QFont.Weight.DemiBold)
         fm = QFontMetrics(f)
         label = "     기록 시작"  # 앞 칸에 빨간 녹음 점을 그린다
-        hint = "+".join(k.capitalize() for k in self.cfg.hotkey_pause.split("+"))
+        hint = fmt_hotkey(self.cfg.hotkey_pause)
         w = fm.horizontalAdvance(label) + 40
         h = fm.height() + 16
         rect = QRect(body.center().x() - w // 2, body.center().y() - h // 2, w, h)
@@ -730,8 +731,14 @@ class CaptionOverlay(QWidget):
         p.setBrush(QColor(255, 80, 80))
         p.drawEllipse(QPoint(cx, rect.center().y() + 1), dot_r, dot_r)
         p.setFont(font)
-        p.setPen(QColor(255, 255, 255, 120))
-        p.drawText(QRect(rect.right() + 10, rect.top(), 200, h), Qt.AlignmentFlag.AlignVCenter, hint)
+        hw = QFontMetrics(font).horizontalAdvance(hint) + 16
+        hint_rect = QRect(rect.right() + 8, rect.center().y() - QFontMetrics(font).height() // 2 - 3, hw,
+                          QFontMetrics(font).height() + 6)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(14, 16, 22, 200))
+        p.drawRoundedRect(hint_rect, 9, 9)
+        p.setPen(QColor(255, 255, 255, 200))
+        p.drawText(hint_rect, Qt.AlignmentFlag.AlignCenter, hint)
         self._buttons.append(("start", rect, "녹음과 받아 적기를 시작합니다"))
 
     def _draw_buttons(self, p: QPainter, right: int, top: int, h: int, font: QFont,
@@ -744,15 +751,15 @@ class CaptionOverlay(QWidget):
         if self.idle:
             items.insert(0, ("start", "● 기록 시작", "녹음과 받아 적기를 시작합니다"))
         elif self.clock is not None:
-            items += [("end", "■ 종료", "기록을 끝내고 회의록을 저장합니다"),
+            items += [("end", "■ 기록 종료", "기록을 끝내고 회의록을 저장합니다"),
                       ("pause", "▶ 계속" if self.paused else "❚❚ 일시정지",
-                       f"듣기를 잠시 멈춥니다 ({self.cfg.hotkey_pause.upper()})")]
+                       f"듣기를 잠시 멈춥니다 ({fmt_hotkey(self.cfg.hotkey_pause)})")]
         if self.device_label:
             warn = " · 번역이 밀립니다" if self.lag else ""
             items.append(("device", f"번역 {self.device_label}",
                           f"번역 장치 바꾸기 (NPU = 절전, RTX 5070 = 빠름){warn}"))
         items += [
-            ("lock", "클릭 통과", f"자막 뒤 창을 누를 수 있게 합니다 ({self.cfg.hotkey_click_through.upper()} 로 해제)"),
+            ("lock", "클릭 통과", f"자막 뒤 창을 누를 수 있게 합니다 ({fmt_hotkey(self.cfg.hotkey_click_through)}로 해제)"),
             ("mode", MODES.get(self.cfg.overlay_mode, "원문+번역"), "표시 내용: 원문+번역 → 번역만 → 원문만"),
             ("bg", f"배경 {round(self.cfg.overlay_opacity * 100)}%", "배경 진하기 (Shift+휠)"),
             ("bigger", "가+", "글자 크게 (Ctrl+휠)"),
@@ -772,14 +779,16 @@ class CaptionOverlay(QWidget):
             bg = QColor(70, 76, 92, 225) if hot else QColor(28, 31, 38, 190)
             if key == "start":
                 bg = QColor(59, 116, 240, 245) if hot else QColor(37, 99, 235, 225)
+            elif key == "end":  # 노트 창 '기록 종료' 와 같은 붉은 단추
+                bg = QColor(90, 42, 49, 240) if hot else QColor(58, 31, 36, 225)
             if key == "device" and self.lag:
                 bg = LAG_COLORS[self.lag].darker(160 if not hot else 120)
             p.setBrush(bg)
             p.drawRoundedRect(rect, 5, 5)
-            p.setPen(QColor(255, 255, 255, 235))
+            p.setPen(QColor(255, 180, 171) if key == "end" else QColor(255, 255, 255, 235))
             p.drawText(rect, Qt.AlignmentFlag.AlignCenter, label)
             self._buttons.append((key, rect, tip))
-            x -= w + 4
+            x -= w + (12 if key == "end" else 4)  # '기록 종료' 는 다른 단추와 조금 떨어뜨린다
         return x
 
     def paintEvent(self, e) -> None:  # noqa: N802
@@ -796,7 +805,7 @@ class CaptionOverlay(QWidget):
             bg = QColor(14, 16, 22)
         alpha = max(3, int(self.cfg.overlay_opacity * 255))
         if self.idle and not self.rows:
-            alpha = min(alpha, 90)  # 기록 전에는 화면을 덜 가리게 옅게
+            alpha = 90 if self._hover else 3  # 기록 전에는 화면을 가리지 않게 (단추·상태 글에는 따로 어두운 바탕)
         bg.setAlpha(alpha)
         p.fillPath(path, bg)
         edge_alpha = 14 if self.click_through else (60 if self._hover else 26)
@@ -837,7 +846,7 @@ class CaptionOverlay(QWidget):
         if time.monotonic() < self._toast_until:
             status = self._toast
         elif self.click_through:
-            status += f"   ·   클릭 통과 중 ({self.cfg.hotkey_click_through.upper()} 로 해제)"
+            status += f"   ·   클릭 통과 중 ({fmt_hotkey(self.cfg.hotkey_click_through)}로 해제)"
         if self._hover and not self.click_through:
             right_end = self._draw_buttons(p, inner.right(), inner.top(), hh, hfont)
         elif self.idle and not self.click_through and self.rows:
@@ -856,6 +865,12 @@ class CaptionOverlay(QWidget):
         p.setFont(hfont)
         status_rect = QRect(left, inner.top(), max(0, right_end - left - 6), hh)
         status = hfm.elidedText(status, Qt.TextElideMode.ElideRight, max(0, right_end - left - 6))
+        if self.idle and not self.rows and not self._hover:  # 바탕이 투명한 대기 화면: 글 뒤에만 어두운 바탕
+            pill = QRect(inner.left() - 6, inner.top() - 3, left - inner.left() + hfm.horizontalAdvance(status) + 14,
+                         hh + 6)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(14, 16, 22, 200))
+            p.drawRoundedRect(pill, 9, 9)
         p.setPen(QColor(0, 0, 0, 150))  # 배경을 투명하게 해도 읽히게 옅은 그림자
         p.drawText(status_rect.translated(1, 1), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, status)
         p.setPen(C_HEADER)
@@ -869,13 +884,14 @@ class CaptionOverlay(QWidget):
         self._row_rects = []
         self._latest_rect = None
         p.save()
-        p.setClipRect(body.adjusted(-4, -2, 4, 2))
+        p.setClipRect(body.adjusted(-12, -2, 4, 2))  # 왼쪽은 '쓰는 중' 막대 자리
         if not ids and self.state == "live":
             lines, h = self._lines(fonts["src_i"], "소리를 기다리는 중…", body.width())
             self._draw_lines(p, fonts["src_i"], lines, body.left(), body.bottom() - h, colors["src_partial"], 0.8)
         if not ids and self.idle and not self.click_through:
             self._draw_start_button(p, body, hfont)
         following = self._anchor is None
+        latest_pending = False
         if ids:
             bi = len(ids) - 1 if following else max(0, bisect_right(ids, self._anchor) - 1)
             y = body.bottom() + (0 if following else self._offset)
@@ -892,7 +908,11 @@ class CaptionOverlay(QWidget):
                 y -= total
                 if following and shown and y < body.top() - 2:
                     break  # 위가 잘린 반쪽 문장은 그리지 않는다 (휠로 올려 보면 나온다)
-                age = shown  # 화면에 그린 순서 (건너뛴 조각은 세지 않는다)
+                pending = row.partial or row.translating
+                if shown == 0:
+                    latest_pending = pending
+                # 화면에 그린 순서 (건너뛴 조각은 세지 않는다). 맨 아래가 아직 쓰는 중이면 그 위의 확정 문장부터 흐려진다
+                age = max(0, shown - 1) if latest_pending else shown
                 if not self.cfg.overlay_fade:
                     alpha = 1.0
                 elif following:
@@ -901,6 +921,10 @@ class CaptionOverlay(QWidget):
                     alpha = 0.92
                 yy = y
                 label = self._label(row)
+                if pending:  # 아직 바뀔 수 있는 줄: 왼쪽에 가는 파란 막대
+                    p.setPen(Qt.PenStyle.NoPen)
+                    p.setBrush(QColor(59, 130, 246, 170))
+                    p.drawRoundedRect(QRect(body.left() - 9, y + 2, 3, max(6, total - 4)), 1.5, 1.5)
                 for k, (font, color, (lines, h)) in enumerate(laid):
                     self._draw_lines(p, font, lines, body.left(), yy, color, alpha, label if k == 0 else None)
                     yy += h + gap_lines

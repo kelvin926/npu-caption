@@ -153,12 +153,15 @@ _TS_LOOSE = re.compile(r"\[\s*(\d{1,2})\s*[:：,.;]\s*(\d{2})\s*\]")
 _TS_BROKEN = re.compile(r"^(\s*[-*]\s*)\[(?!\d{2}:\d{2}\]|\d+:\d{2}:\d{2}\])[^\]\n]{1,10}\]\s*", re.M)
 _TS_DOUBLE = re.compile(r"^(\s*[-*]\s*)\d{1,2}:\d{2}\s+(\[\d{2}:\d{2}\])", re.M)
 _TS_ANY = re.compile(r"\[(\d{1,2}):(\d{2})(?::(\d{2}))?\]")
+_TS_PAREN = re.compile(r"\((\d{1,2}:\d{2}(?::\d{2})?(?:\s*[,，~\-–]\s*\d{1,2}:\d{2}(?::\d{2})?)*)\)")
 _TS_MULTI = re.compile(r"\[(\d{1,2}:\d{2}(?::\d{2})?)(?:\s*[,，~\-–]\s*\d{1,2}:\d{2}(?::\d{2})?)+\]")
 
 
 def clean_summary(text: str) -> str:
     """작은 모델이 가끔 내는 형식 실수를 바로잡는다: [0,23] → [00:23], [00:01, 00:05] → [00:01], 깨진 시각 표시 제거,
     괄호로 감싼 핵심 요약."""
+    text = re.sub(r"</?\s*(?:요약|summary|정리)\s*>", "", text, flags=re.I)  # 모델이 감싼 꼬리표 <요약> … </요약>
+    text = _TS_PAREN.sub(r"[\1]", text)  # (00:08) · (00:55, 01:50) → [00:08] · [00:55, 01:50] (누를 수 있는 시각으로)
     text = _TS_LOOSE.sub(lambda m: f"[{int(m.group(1)):02d}:{m.group(2)}]", text)
     text = _TS_MULTI.sub(lambda m: f"[{m.group(1)}]", text)  # [00:01, 00:05, 01:44] → [00:01]
     text = _TS_DOUBLE.sub(r"\1\2", text)

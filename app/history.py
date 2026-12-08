@@ -31,8 +31,6 @@ MAX_RESULTS = 3000
 PERIODS = {"전체 기간": None, "최근 7일": 7, "최근 30일": 30}
 _STYLE = STYLE + ("QTableWidget { background: #171b22; border: 1px solid #232a36; gridline-color: #232a36; } "
                   "QHeaderView::section { background: #1b2029; color: #aeb7c6; border: none; padding: 4px; } "
-                  "QComboBox { background: #1f2430; border: 1px solid #2c3342; border-radius: 4px; padding: 3px 6px; } "
-                  "QLineEdit { background: #1f2430; border: 1px solid #2c3342; border-radius: 4px; padding: 4px 6px; } "
                   "QTableWidget::item:selected { background: #2b4a85; color: #ffffff; } "
                   "QPushButton#Danger:disabled { background: #1f2430; border-color: #2c3342; color: #5b6372; }")
 
@@ -97,6 +95,19 @@ def quick_info(folder: Path) -> SessionInfo | None:
         return None
 
 
+def _when(t: datetime) -> str:
+    """기록 날짜를 읽기 쉽게: 오늘 14:20 / 어제 09:05 / 12-03 (수) 16:00 / 2025-11-20 10:00."""
+    today = datetime.now().date()
+    days = (today - t.date()).days
+    if days == 0:
+        return f"오늘 {t:%H:%M}"
+    if days == 1:
+        return f"어제 {t:%H:%M}"
+    if t.year == today.year:
+        return f"{t:%m-%d} ({'월화수목금토일'[t.weekday()]}) {t:%H:%M}"
+    return f"{t:%Y-%m-%d %H:%M}"
+
+
 def session_folders() -> list[Path]:
     if not SESSIONS_DIR.exists():
         return []
@@ -152,6 +163,7 @@ class HistoryWindow(QWidget):
         t.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         t.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         t.verticalHeader().setVisible(False)
+        t.setShowGrid(False)  # 고른 줄 가운데로 세로줄이 지나가지 않게
         h = t.horizontalHeader()
         fm = t.fontMetrics()
         for col, sample in ((0, "2026-12-08 (화) 23:26"), (2, "00:00:00"), (3, "0000"), (4, "0000MB"), (5, "있음")):
@@ -198,12 +210,11 @@ class HistoryWindow(QWidget):
             audio = s.audio_bytes
             total += audio
             keep = self.why_keep(s.folder)
-            day = "월화수목금토일"[s.started.weekday()]
             title = s.title
             if s.default_title and s.preview:  # 날짜만 되풀이하는 제목 대신 첫 번역 문장을 흐리게
                 title = f"“{s.preview}…”"
-            cells = (f"{s.started:%Y-%m-%d} ({day}) {s.started:%H:%M}", title + ("  · 기록 중" if keep else ""),
-                     fmt_ts(s.duration), str(s.sentences), _size(audio), "있음" if s.has_summary else "")
+            cells = (_when(s.started), title + ("  · 기록 중" if keep else ""),
+                     fmt_ts(s.duration), str(s.sentences), _size(audio), "✓" if s.has_summary else "")
             for col, val in enumerate(cells):
                 item = QTableWidgetItem(val)
                 item.setData(Qt.ItemDataRole.UserRole, str(s.folder))
@@ -214,7 +225,7 @@ class HistoryWindow(QWidget):
                     if s.default_title and s.preview:
                         item.setForeground(QColor("#8a93a3"))
                 t.setItem(i, col, item)
-        more = f" · '{self.filter.text().strip()}' 로 거름" if q else ""
+        more = f" · '{self.filter.text().strip()}'로 거름" if q else ""
         self.list_info.setText(f"기록 {len(shown)}개 · 녹음 {_size(total)}{more}. 여러 개를 고르려면 Ctrl·Shift+클릭.")
         if shown and not t.selectedItems():
             t.selectRow(0)  # 맨 위(가장 최근) 기록을 골라 둔다
@@ -406,8 +417,10 @@ class HistoryWindow(QWidget):
         self._rows = rows
         self._fill(query)
         more = f" (처음 {MAX_RESULTS}개만)" if len(rows) >= MAX_RESULTS else ""
+        self.btn_open.setEnabled(bool(rows))
+        self.btn_csv.setEnabled(bool(rows))
         if not rows and query:
-            self.info.setText(f"‘{query}’ 가 들어간 문장이 없습니다.")
+            self.info.setText(f"‘{query}’가 들어간 문장이 없습니다.")
         else:
             self.info.setText(f"{n_sessions}개 기록에서 {len(rows)}개 문장{more}. 줄을 더블클릭하면 그 기록을 엽니다.")
 

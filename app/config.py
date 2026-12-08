@@ -50,6 +50,11 @@ LANGUAGES = {
 }
 
 
+def fmt_hotkey(key: str) -> str:
+    """단축키를 사람이 읽는 꼴로: 'ctrl+alt+s' → 'Ctrl+Alt+S' (메뉴·자막 창·노트 창 모두 같은 모양)."""
+    return "+".join(k.strip().capitalize() for k in (key or "").split("+") if k.strip())
+
+
 def model_dir(repo_id: str) -> Path:
     """'OpenVINO/whisper-large-v3-turbo-int8-ov' -> MODELS_DIR/whisper-large-v3-turbo-int8-ov"""
     return MODELS_DIR / repo_id.split("/")[-1]

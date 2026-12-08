@@ -5,7 +5,7 @@
 - FileSource: WAV 파일을 실시간처럼 흘려보낸다 (테스트, 녹음 파일 자막용).
 - MicCapture: 기본 마이크 (PortAudio). RoomMic: 대면 모드 마이크 (원음을 먼저 시도, 안 되면 MicCapture).
 
-둘 다 콜백으로 (16 kHz mono float32 배열, 마지막 샘플의 세션 시각) 을 넘긴다.
+둘 다 콜백으로 (16 kHz mono float32 배열, 마지막 샘플의 세션 시각)을 넘긴다.
 """
 from __future__ import annotations
 

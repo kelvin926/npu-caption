@@ -5,7 +5,7 @@ import copy
 
 from PySide6.QtWidgets import (
     QAbstractSpinBox, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout, QLabel,
-    QPlainTextEdit, QPushButton, QRadioButton, QSpinBox, QTabWidget, QVBoxLayout, QWidget,
+    QPlainTextEdit, QPushButton, QRadioButton, QSizePolicy, QSpinBox, QTabWidget, QVBoxLayout, QWidget,
 )
 
 from .config import LANGUAGES, Config
@@ -23,9 +23,9 @@ class SettingsDialog(QDialog):
     def __init__(self, cfg: Config, glossary: Glossary, parent=None):
         super().__init__(parent)
         self.setWindowTitle("설정 — NPU 실시간 자막")
-        self.setStyleSheet(STYLE + "QDialog { background: #12151b; } QComboBox, QSpinBox, QDoubleSpinBox "
-                           "{ background: #1f2430; border: 1px solid #2c3342; border-radius: 4px; padding: 3px 6px; } "
-                           "QComboBox::drop-down { border: none; background: transparent; width: 20px; }")
+        self.setStyleSheet(STYLE + "QDialog { background: #12151b; } "
+                           "QCheckBox::indicator:checked, QRadioButton::indicator:checked { background: #3b82f6; "
+                           "border: 1px solid #3b82f6; border-radius: 3px; }")
         self.resize(580, 640)
         self.cfg = copy.deepcopy(cfg)
         self.glossary = glossary
@@ -44,7 +44,7 @@ class SettingsDialog(QDialog):
         f.addRow("", self.mt)
         self.mt_extra = QPlainTextEdit(cfg.mt_extra_prompt)
         self.mt_extra.setPlaceholderText("번역할 때 함께 지킬 지시 (비워 두어도 됩니다)\n"
-                                         "예: 반말 대신 존댓말로. / 'agent' 는 '에이전트' 로 적기.")
+                                         "예: 반말 대신 존댓말로. / 'agent'는 '에이전트'로 적기.")
         self.mt_extra.setFixedHeight(64)
         f.addRow("번역 지시 추가", self.mt_extra)
         self.mt_live = QCheckBox("즉시 번역 (받아 적는 대로 바로 띄우고, 문장이 끝나면 고침)")
@@ -103,7 +103,7 @@ class SettingsDialog(QDialog):
         me_box = QWidget()
         mv = QVBoxLayout(me_box)
         mv.setContentsMargins(0, 0, 0, 0)
-        self.mic = QCheckBox("내 마이크도 기록 ('나' 로 표시)")
+        self.mic = QCheckBox("내 마이크도 기록 ('나'로 표시)")
         self.mic.setChecked(cfg.mic_enabled)
         self.mic_tr = QCheckBox("내 말도 번역")
         self.mic_tr.setChecked(cfg.mic_translate)
@@ -247,7 +247,7 @@ class SettingsDialog(QDialog):
         f.addRow("번역", self.dev_mt)
         f.addRow("요약", self.dev_sum)
         f.addRow("사람 구분", self.dev_dia)
-        note = QLabel("번역 장치는 저장하면 바로 바뀝니다 (메뉴 '번역 장치' 와 같음). 나머지는 다시 시작하면 적용됩니다.\n"
+        note = QLabel("번역 장치는 저장하면 바로 바뀝니다 (메뉴 '번역 장치'와 같음). 나머지는 다시 시작하면 적용됩니다.\n"
                       "권장: 인식 = 내장 GPU (NPU 보다 6배 빠름), 번역 = NPU (절전) 또는 RTX 5070 (빠름), 요약 = 내장 GPU.")
         note.setObjectName("Muted")
         note.setWordWrap(True)
@@ -266,6 +266,14 @@ class SettingsDialog(QDialog):
         v.addWidget(self.gloss, 1)
         tabs.addTab(w, "용어집")
 
+        # 일반·자막·장치 탭: 줄 간격이 벌어지지 않게 아래를 비워 둔다 (QFormLayout 은 늘어날 줄이 없으면 칸을 벌린다)
+        for i in range(tabs.count()):
+            lay_i = tabs.widget(i).layout()
+            if isinstance(lay_i, QFormLayout):
+                lay_i.setVerticalSpacing(8)
+                filler = QWidget()  # 남는 높이는 이 빈 칸이 가져간다
+                filler.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Expanding)
+                lay_i.addRow(filler)
         lay = QVBoxLayout(self)
         lay.addWidget(tabs)
         # 스타일시트를 입히면 위/아래 화살표가 빈 칸으로 보여서 숫자만 직접 적게 한다 (휠·방향키로도 바뀜).

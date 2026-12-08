@@ -4,7 +4,7 @@
    특정 앱만 빼고 PC 전체 소리를 받는다(EXCLUDE).
    - Zoom 만 / Teams 만 / Chrome 만 자막 → INCLUDE
    - PC 전체 소리지만 이 프로그램이 내는 소리(녹음 재생)는 빼기 → EXCLUDE(자기 자신)
-   ActivateAudioInterfaceAsync("VAD\\Process_Loopback") 로 IAudioClient 를 얻는다.
+   ActivateAudioInterfaceAsync("VAD\\Process_Loopback")로 IAudioClient 를 얻는다.
 2. 마이크 원음 (RawMicCapture): 기본 마이크를 Windows 소리 보정(잡음 제거·목소리 집중·자동 음량 등) 없이
    받는다 (IAudioClient2::SetClientProperties 의 AUDCLNT_STREAMOPTIONS_RAW).
 """

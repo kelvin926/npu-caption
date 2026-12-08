@@ -1450,6 +1450,18 @@ class AppCaptureChoiceTest(unittest.TestCase):
 
 
 
+class SummaryTimestampTest(unittest.TestCase):
+    def test_parenthesised_times_become_clickable(self):
+        from app.summarizer import clean_summary
+
+        out = clean_summary("### 주요 내용\n- **협력 주행**: 공유 지도 (00:55, 01:50)\n- 요점 (00:08)\n"
+                            "- 메모 연결 (메모: 00:26)")
+        self.assertIn("[00:55]", out)
+        self.assertIn("[00:08]", out)
+        self.assertIn("(메모: 00:26)", out)  # 시각만 든 괄호가 아니면 그대로
+        self.assertNotIn("<요약>", clean_summary("<요약>\n### 핵심 요약\n회의 내용이다.\n</요약>"))
+
+
 class TitleTest(unittest.TestCase):
     def test_clean_title(self):
         from app.summarizer import clean_title

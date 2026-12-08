@@ -16,7 +16,8 @@ from .session import MemoLine, fmt_ts
 
 C_TS = QColor(122, 162, 247)
 C_TS_NONE = QColor(90, 96, 110)
-C_GUTTER_BG = QColor(22, 25, 32)
+C_GUTTER_BG = QColor(23, 27, 34)  # 메모 칸과 같은 색 (#171b22)
+C_GUTTER_LINE = QColor(35, 42, 54)
 
 
 class _Gutter(QWidget):
@@ -62,7 +63,15 @@ class MemoEdit(QPlainTextEdit):
 
     # ------------------------------------------------------------------ 여백(시각 칸)
     def gutter_width(self) -> int:
-        return self.fontMetrics().horizontalAdvance("0:00:00") + 18
+        # 보통은 'mm:ss' 만 들어가게 좁게, 1시간이 넘는 시각이 생기면 넓힌다
+        long = any(b.userState() >= 36000 for b in self._blocks())
+        return self.fontMetrics().horizontalAdvance("0:00:00" if long else "00:00") + 16
+
+    def _blocks(self):
+        b = self.document().begin()
+        while b.isValid():
+            yield b
+            b = b.next()
 
     def _update_margins(self, *_):
         self.setViewportMargins(self.gutter_width(), 0, 0, 0)
@@ -81,6 +90,8 @@ class MemoEdit(QPlainTextEdit):
     def paint_gutter(self, e) -> None:
         p = QPainter(self._gutter)
         p.fillRect(e.rect(), C_GUTTER_BG)
+        p.setPen(C_GUTTER_LINE)  # 시각 칸과 글 사이 가는 줄
+        p.drawLine(self._gutter.width() - 1, e.rect().top(), self._gutter.width() - 1, e.rect().bottom())
         small = QFont(self.font())
         small.setPixelSize(max(10, self.font().pixelSize() - 2))
         p.setFont(small)

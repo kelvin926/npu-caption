@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Callable
 
 from PySide6.QtCore import QSettings, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QGuiApplication, QKeySequence, QShortcut
+from PySide6.QtGui import QColor, QGuiApplication, QKeySequence, QShortcut, QTextBlockFormat, QTextCursor
 from PySide6.QtWidgets import (
     QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMenu, QPushButton, QSplitter, QTabWidget, QTextBrowser,
     QToolButton, QVBoxLayout, QWidget,
@@ -47,6 +47,13 @@ QTabBar::tab:selected { color: #ffffff; border-bottom: 2px solid #3b82f6; }
 QTextBrowser, QPlainTextEdit { background: #171b22; border: 1px solid #232a36; border-radius: 8px; padding: 6px;
     selection-background-color: #2b4a85; }
 QSplitter::handle { background: #12151b; height: 8px; }
+QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox { background: #1f2430; border: 1px solid #2c3342; border-radius: 6px;
+    padding: 5px 8px; color: #e6e9ef; selection-background-color: #2b4a85; }
+QLineEdit:focus, QComboBox:focus, QSpinBox:focus { border-color: #3b82f6; }
+QComboBox::drop-down { border: none; background: transparent; width: 20px; }
+QComboBox QAbstractItemView { background: #1b2029; border: 1px solid #2c3342; selection-background-color: #2b4a85; }
+QLineEdit#Title { background: transparent; border: none; border-radius: 0; color: #ffffff; font-size: 15px;
+    font-weight: 600; padding: 0; }
 QMenu { background: #1b2029; border: 1px solid #2c3342; padding: 4px; }
 QMenu::item { padding: 6px 22px 6px 14px; border-radius: 4px; }
 QMenu::item:selected { background: #2b4a85; }
@@ -65,6 +72,25 @@ def _ts_to_sec(m: re.Match) -> float:
 def _link_timestamps_md(md: str) -> str:
     """요약 속 [mm:ss] 를 누를 수 있는 링크로."""
     return _TS_RE.sub(lambda m: f"[{m.group(0)[1:-1]}](t:{_ts_to_sec(m)})", md)
+
+
+def _tidy_markdown(doc) -> None:
+    """마크다운 요약 다듬기: 제목 위아래 여백, 글머리표 들여쓰기 줄이기, 한글 줄 간격 넉넉히."""
+    doc.setIndentWidth(14)
+    block = doc.begin()
+    first = True
+    while block.isValid():
+        cur = QTextCursor(block)
+        fmt = block.blockFormat()
+        if fmt.headingLevel() > 0:
+            fmt.setTopMargin(0 if first else 14)
+            fmt.setBottomMargin(4)
+        else:
+            fmt.setLineHeight(140, QTextBlockFormat.LineHeightTypes.ProportionalHeight.value)
+            fmt.setBottomMargin(5)
+        cur.setBlockFormat(fmt)
+        first = False
+        block = block.next()
 
 
 class NotePanel(QWidget):
@@ -193,6 +219,9 @@ class NotePanel(QWidget):
         sl.addLayout(sh)
         self.summary_view = QTextBrowser()
         self.summary_view.setOpenLinks(False)
+        pal = self.summary_view.palette()  # 요약 속 시각 링크를 전체 기록의 시각과 같은 색으로
+        pal.setColor(pal.ColorRole.Link, QColor("#7aa2f7"))
+        self.summary_view.setPalette(pal)
         self.summary_view.anchorClicked.connect(self._anchor)
         sl.addWidget(self.summary_view)
         self.tabs.addTab(sum_box, "요약")
@@ -284,7 +313,7 @@ class NotePanel(QWidget):
         self.btn_play0.setVisible(mode in ("review", "ended") and self.session is not None
                                   and self.session.audio_path.exists())
         self.btn_summary.setVisible(mode != "idle")
-        self.btn_sum_onoff.setVisible(mode != "review")
+        self.btn_sum_onoff.setVisible(mode in ("live", "idle"))
         if mode == "review" and self.session is not None:
             s = self.session
             self.setWindowTitle(f"NPU 노트 — {s.title} (지난 기록)")
@@ -303,7 +332,7 @@ class NotePanel(QWidget):
         self.memo.setReadOnly(idle)
         self.title.setReadOnly(idle)
         self.memo.setPlaceholderText(
-            "'● 기록 시작' 을 누르면 여기에 메모할 수 있습니다. 줄마다 녹음 시각이 자동으로 붙습니다." if idle else
+            "'● 기록 시작'을 누르면 여기에 메모할 수 있습니다. 줄마다 녹음 시각이 자동으로 붙습니다." if idle else
             "이 기록에 메모를 더할 수 있습니다 (녹음을 들으며 쓰면 그 시각이 붙습니다)." if mode == "review" else
             "여기에 메모하세요. 줄마다 녹음 시각이 자동으로 붙습니다.\n"
             "Ctrl+Alt+B: 다른 창을 보면서도 '★ 중요' 표시 추가")
@@ -366,8 +395,9 @@ class NotePanel(QWidget):
 
     def set_paused(self, paused: bool) -> None:
         self._paused = paused
-        self.btn_pause.setText("다시 시작" if paused else "일시정지")
+        self.btn_pause.setText("▶ 계속" if paused else "일시정지")
         self.rec.setText("❚❚ 일시정지" if paused else "● REC")
+        self.rec.setStyleSheet("color: #f0aa3c;" if paused else "color: #ff5f56;")
 
     def _toggle_pause(self) -> None:
         self.pause_toggled.emit(not self._paused)
@@ -377,8 +407,9 @@ class NotePanel(QWidget):
             t = self.clock()
             if t is not None:
                 self.clock_label.setText(fmt_ts(t))
-            if not self._paused:  # REC 깜빡임
-                self.rec.setStyleSheet("color: #ff5f56;" if int(t or 0) % 2 == 0 else "color: #7a2e2a;")
+            if not self._paused:  # 글은 늘 빨강, 점만 깜빡인다 (어두운 쪽에서 '녹음 안 함' 으로 읽히지 않게)
+                on = int(t or 0) % 2 == 0
+                self.rec.setText(f"<span style='color:{'#ff5f56' if on else '#5a2a2a'}'>●</span> REC")
         if self._dirty_transcript and self.tabs.currentIndex() == 1:
             self._render_transcript()
         elif (self._recent_dirty and self.tabs.currentIndex() == 0 and self.mode == "live"
@@ -481,14 +512,15 @@ class NotePanel(QWidget):
         old = sb.value()
         if self.mode in ("live", "idle") and not self._summary_on and not self._summary_loading:
             msg = ("실시간 요약이 꺼져 있습니다. 요약 모델을 내려 두어 내장 그래픽을 쓰지 않습니다.<br>"
-                   "'요약 켜기' 를 누르면 다시 켭니다 (켜면 그때까지의 내용부터 요약합니다).")
+                   "'요약 켜기'를 누르면 다시 켭니다 (켜면 그때까지의 내용부터 요약합니다).")
             self.summary_view.setHtml(f"<p style='color:#6b7385'>{msg}</p>")
         elif self._summary_text.strip():
             self.summary_view.setMarkdown(_link_timestamps_md(self._summary_text))
+            _tidy_markdown(self.summary_view.document())
         else:
-            msg = {"live": "요약은 내용이 조금 쌓이면 자동으로 만들어집니다 (약 1분마다 갱신).",
+            msg = {"live": "요약은 내용이 조금 쌓이면 자동으로 만들어집니다.",
                    "idle": "기록을 시작하면 들은 내용이 쌓이는 대로 여기에 요약합니다."}.get(
-                       self.mode, "요약이 없습니다. '요약 다시 만들기' 를 눌러 보세요.")
+                       self.mode, "요약이 없습니다. '요약 만들기'를 누르면 이 기록 전체를 요약합니다.")
             html_ = f"<p style='color:#6b7385'>{msg}</p>"
             if self.mode == "live":  # 첫 요약이 나오기 전에는 빈 칸 대신 최근 받아 적은 내용을
                 html_ += self._recent_html(6)
@@ -506,9 +538,10 @@ class NotePanel(QWidget):
             return ""
         out = ["<p style='color:#6b7385;font-size:12px;margin-top:10px'>최근 받아 적은 내용</p>"]
         for t0, text, e in rows:
-            out.append(f"<p style='margin:0 0 7px 0'><a href='t:{t0}' style='color:#7aa2f7;text-decoration:none'>"
-                       f"{fmt_ts(t0)}</a>&nbsp;<span style='color:#aeb7c6'>{html.escape(text)}</span>"
-                       + (f"<br><span style='color:#e6e9ef'>{html.escape(e.ko)}</span>" if e.ko else "") + "</p>")
+            out.append(f"<p style='margin:0 0 9px 0'><a href='t:{t0}' style='color:#7aa2f7;text-decoration:none'>"
+                       f"{fmt_ts(t0)}</a><br><span style='color:#8a93a3;font-size:12px'>{html.escape(text)}</span>"
+                       + (f"<br><span style='color:#f2f4f8;font-size:15px'>{html.escape(e.ko)}</span>" if e.ko else "")
+                       + "</p>")
         return "".join(out)
 
     next_summary_in: Callable[[], float | None] = staticmethod(lambda: None)

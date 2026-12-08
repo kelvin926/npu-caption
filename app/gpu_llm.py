@@ -2,7 +2,7 @@
 
 OpenVINO 는 NVIDIA 를 OpenCL 로만 써서 문장당 13초가 걸렸다. 그래서 llama.cpp 의 llama-server(Vulkan 빌드)를
 따로 띄워 같은 번역 모델(A.X 4.0 Light, GGUF Q4_K_M)을 올리고 HTTP(127.0.0.1)로 주고받는다.
-llm.LLM 과 같은 chat() 을 제공하므로 번역기는 엔진을 몰라도 된다.
+llm.LLM 과 같은 chat()을 제공하므로 번역기는 엔진을 몰라도 된다.
 
 - 엔진: DATA_DIR/llama/llama-server.exe (scripts/setup_dgpu.py 가 받는다)
 - 모델: MODELS_DIR/<cfg.mt_gguf>
