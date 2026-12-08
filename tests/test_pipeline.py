@@ -1383,5 +1383,17 @@ class AppCaptureChoiceTest(unittest.TestCase):
         self.assertIn("스피커", c.device_name)
 
 
+
+
+class TitleTest(unittest.TestCase):
+    def test_clean_title(self):
+        from app.summarizer import clean_title
+
+        self.assertEqual(clean_title('제목: "라이다 전처리 지연 줄이기".\n설명은 없습니다'), "라이다 전처리 지연 줄이기")
+        self.assertEqual(clean_title("### 협력 주행 공유 지도"), "협력 주행 공유 지도")
+        self.assertEqual(clean_title(""), "")
+        self.assertTrue(clean_title("가" * 50).endswith("…"))
+
+
 if __name__ == "__main__":
     unittest.main()

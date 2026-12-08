@@ -88,6 +88,7 @@ class NotePanel(QWidget):
         self.setStyleSheet(STYLE)
         self.setWindowTitle("NPU 노트")
         self._dirty_transcript = True
+        self._recent_dirty = False
         self._summary_text = session.summary if session else ""
         self._summary_busy = False
         self._summary_at = ""
@@ -351,11 +352,16 @@ class NotePanel(QWidget):
                 self.rec.setStyleSheet("color: #ff5f56;" if int(t or 0) % 2 == 0 else "color: #7a2e2a;")
         if self._dirty_transcript and self.tabs.currentIndex() == 1:
             self._render_transcript()
+        elif (self._recent_dirty and self.tabs.currentIndex() == 0 and self.mode == "live"
+              and not self._summary_text.strip() and self._summary_on):
+            self._render_summary()  # 첫 요약 전: 최근 받아 적은 내용 갱신
+        self._recent_dirty = False
         self._update_summary_info()
 
     # ------------------------------------------------------------------ 기록 (전체 기록 탭)
     def mark_transcript_dirty(self) -> None:
         self._dirty_transcript = True
+        self._recent_dirty = True
 
     def set_partial(self, seg_id: int, speaker: str, text: str) -> None:
         self._partial = (seg_id, speaker, text) if text else None
@@ -450,8 +456,27 @@ class NotePanel(QWidget):
             msg = {"live": "요약은 내용이 조금 쌓이면 자동으로 만들어집니다 (약 1분마다 갱신).",
                    "idle": "기록을 시작하면 들은 내용이 쌓이는 대로 여기에 요약합니다."}.get(
                        self.mode, "요약이 없습니다. '요약 다시 만들기' 를 눌러 보세요.")
-            self.summary_view.setHtml(f"<p style='color:#6b7385'>{msg}</p>")
+            html_ = f"<p style='color:#6b7385'>{msg}</p>"
+            if self.mode == "live":  # 첫 요약이 나오기 전에는 빈 칸 대신 최근 받아 적은 내용을
+                html_ += self._recent_html(6)
+            self.summary_view.setHtml(html_)
+            if self.mode == "live":
+                sb.setValue(sb.maximum())
+                return
         sb.setValue(old)
+
+    def _recent_html(self, n: int) -> str:
+        if self.session is None:
+            return ""
+        entries = [e for e in self.session.ordered_entries() if e.text][-n:]
+        if not entries:
+            return ""
+        out = ["<p style='color:#6b7385;font-size:12px;margin-top:10px'>최근 받아 적은 내용</p>"]
+        for e in entries:
+            out.append(f"<p style='margin:0 0 7px 0'><a href='t:{e.t0}' style='color:#7aa2f7;text-decoration:none'>"
+                       f"{fmt_ts(e.t0)}</a>&nbsp;<span style='color:#aeb7c6'>{html.escape(e.text)}</span>"
+                       + (f"<br><span style='color:#e6e9ef'>{html.escape(e.ko)}</span>" if e.ko else "") + "</p>")
+        return "".join(out)
 
     next_summary_in: Callable[[], float | None] = staticmethod(lambda: None)
 

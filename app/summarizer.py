@@ -596,6 +596,16 @@ def ensure_sections(text: str, memos: Sequence[str] | None = None, previous: str
     return "\n".join(out).strip()
 
 
+def clean_title(text: str) -> str:
+    """모델이 낸 제목 다듬기: 첫 줄만, 앞의 '제목:'·따옴표·끝의 마침표 떼기, 너무 길면 자르기."""
+    line = next((ln.strip() for ln in (text or "").splitlines() if ln.strip()), "")
+    line = re.sub(r"^(?:#+\s*|제목\s*[:：]\s*|[-*•]\s*)", "", line)
+    line = line.strip(" \"'“”‘’「」『』.。")
+    if len(line) > 30:
+        line = line[:30].rstrip() + "…"
+    return line if len(line) >= 2 else ""
+
+
 class Summarizer:
     def __init__(self, cfg: Config, glossary=None):
         self.cfg = cfg
@@ -639,6 +649,16 @@ class Summarizer:
                 out = ""  # 요약 꼴이 아니다 (받은 요청만 되풀이하는 등): 이번 것은 버리고 다음 갱신 때 다시
         return out, time.perf_counter() - t0
 
+
+    def make_title(self, summary: str) -> str:
+        """회의 요약을 보고 기록 목록에 쓸 짧은 제목 (예: "라이다 전처리 지연 줄이기"). 못 만들면 ""."""
+        body = _strip_ts(summary)[:1500].strip()
+        if not body:
+            return ""
+        system = ("당신은 회의록 제목을 붙이는 도우미입니다. 요약을 읽고 회의의 주제를 6~20자의 짧은 한국어 명사구로 씁니다. "
+                  "따옴표·마침표·날짜·'회의'라는 말 없이 제목만 출력합니다.")
+        out = self.llm.chat(system, body, max_new_tokens=24)
+        return clean_title(out)
 
     def compact(
         self,

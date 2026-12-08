@@ -298,6 +298,7 @@ class App:
                 if final_summary and (s.entries or s.memo_lines()):
                     self.summary.session = s
                     self.summary.run_once(final=True, at=duration)
+                    self._auto_title(s)
             s.finish(duration)
             path = s.export_markdown()
             self.b.session_closed.emit(str(path))
@@ -308,10 +309,26 @@ class App:
         else:
             finish()
 
+    def _auto_title(self, s: Session) -> None:
+        """기록 제목이 기본값(날짜 회의)이면 마지막 요약으로 주제 제목을 붙인다 (지난 기록 목록에서 찾기 쉽게)."""
+        summ = self.summarizer
+        if summ is None or not s.summary.strip() or s.title != f"{s.started:%Y-%m-%d %H:%M} 회의":
+            return
+        try:
+            title = summ.make_title(s.summary)
+        except Exception as e:  # noqa: BLE001
+            print(f"[알림] 제목을 만들지 못했습니다: {e}", file=sys.stderr, flush=True)
+            return
+        if title:
+            s.title = title
+            s.save_meta()
+
     def _on_session_closed(self, path: str) -> None:
         self.finishing = False
         self.closing = None
         self.panel.btn_new.setEnabled(True)
+        if self.panel.session is not None:
+            self.panel.title.setText(self.panel.session.title)  # 요약으로 붙인 제목
         self.panel.set_status(f"저장했습니다: {path}")
         self.overlay.set_status("기록 종료됨 · 새 기록을 시작하려면 '● 기록 시작'", "paused")
         self.overlay.set_idle(True)
