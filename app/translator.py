@@ -161,7 +161,7 @@ class Translator:
         """번역 엔진을 내린다 (장치를 바꿀 때): 외장 GPU 엔진은 끝내고, NPU 모델은 메모리에서 뺀다."""
         if hasattr(self.llm, "close"):
             self.llm.close()
-        else:
+        elif not self.fallback:  # 요약 모델로 대신 번역하던 것이면 요약이 계속 써야 하므로 내리지 않는다
             release_llm(self.llm)
 
     def _system(self) -> str:

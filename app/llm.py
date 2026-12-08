@@ -106,9 +106,12 @@ def get_llm(model: str, device: str, max_prompt_len: int = 1024, extra_props: di
     is_npu = device.upper().startswith("NPU")
     key = (model, device.upper(), max_prompt_len if is_npu else 0, tuple(sorted((extra_props or {}).items())))
     with _registry_lock:
-        if key not in _registry:
-            _registry[key] = LLM(model, device, max_prompt_len, extra_props)
-        return _registry[key]
+        if key in _registry:
+            return _registry[key]
+    # 올리는 데 몇 초~몇 분 걸리므로 잠금 밖에서 (그동안 화면 스레드가 다른 모델을 목록에서 빼도 멈추지 않게)
+    llm = LLM(model, device, max_prompt_len, extra_props)
+    with _registry_lock:
+        return _registry.setdefault(key, llm)
 
 
 def forget_llm(llm) -> None:

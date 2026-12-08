@@ -270,6 +270,7 @@ class CaptionOverlay(QWidget):
         self.update()
 
     def clear(self) -> None:
+        self.lag, self.stats_text = 0, ""
         self.rows.clear()
         self._people.clear()
         self._anchor, self._offset = None, 0
@@ -702,6 +703,8 @@ class CaptionOverlay(QWidget):
 
     def set_idle(self, idle: bool) -> None:
         self.idle = idle
+        if idle:  # 지난 기록의 '번역 밀림' 경고·시간을 다음 기록까지 들고 가지 않는다
+            self.lag, self.stats_text = 0, ""
         self.update()
 
     def _draw_start_button(self, p: QPainter, body: QRect, font: QFont) -> None:

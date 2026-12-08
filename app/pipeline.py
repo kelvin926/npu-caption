@@ -283,6 +283,14 @@ class Pipeline:
                 self._mt_q.not_empty.notify()
             self._retry_jobs = []
 
+    def finalize_failed(self) -> None:
+        """기록을 끝낼 때: 엔진이 죽어 끝내 못 한 번역은 원문만으로 마무리한다 (회색 '번역 중' 으로 남지 않게)."""
+        jobs, self._retry_jobs = self._retry_jobs, []
+        for job in jobs:
+            target = job.target()
+            if target is not None:
+                self.ev.translation(target, self._done_tr.get(target, "") if not job.seg_ids else "", True)
+
     def _mt_fast(self) -> bool:
         t = self.translator
         return t is not None and getattr(t, "fast", False)
@@ -380,6 +388,7 @@ class Pipeline:
         self._recent_other = []
         self._pending_person = 0
         self._live_partial = {}
+        self._retry_jobs = []  # 지난 기록의 못 한 번역이 새 기록에 섞이지 않게
         self.segmenters = {}
         self._room_gate.reset()
         if self.diarizer is not None:
@@ -590,7 +599,7 @@ class Pipeline:
     def _translate_partial(self, seg: Segment, r) -> None:
         """말하는 도중의 중간 결과도 미리 번역해 띄운다 (번역이 빠른 외장 GPU 이고 즉시 번역이 켜졌을 때).
         문장이 끝나면 확정 번역으로 바뀐다."""
-        if not self.cfg.mt_live or self.mt_paused or looks_korean(r.text, r.language):
+        if self.translator is None or not self.cfg.mt_live or self.mt_paused or looks_korean(r.text, r.language):
             return
         if seg.speaker == "me" and not (self.cfg.mic_translate and self.cfg.show_mic_in_overlay):
             return

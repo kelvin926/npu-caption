@@ -628,6 +628,41 @@ class ConfigMigrationTest(unittest.TestCase):
             finally:
                 C.CONFIG_PATH, C.PROJECT_CONFIG = old
 
+    def test_new_migrations_and_cli_values_not_saved(self):
+        import json
+        import types
+
+        from app import config as C
+        from app.main import build_config
+
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "config.json"
+            old = (C.CONFIG_PATH, C.PROJECT_CONFIG, C.DATA_DIR)
+            C.CONFIG_PATH, C.PROJECT_CONFIG, C.DATA_DIR = path, Path(d) / "none.json", Path(d)
+            try:
+                # 버전 3 설정: 실행하자마자 녹음하던 것을 끄고, 지연 시간은 밀릴 때만
+                path.write_text(json.dumps({"auto_start": True, "overlay_show_stats": True, "config_version": 3}),
+                                encoding="utf-8")
+                cfg = C.Config.load()
+                self.assertFalse(cfg.auto_start)
+                self.assertFalse(cfg.overlay_show_stats)
+                # 명령줄로 이번 실행에만 바꾼 값은 저장하지 않는다
+                path.write_text(json.dumps({"mt_enabled": True, "mt_device": "NVIDIA",
+                                            "config_version": C.CONFIG_VERSION}), encoding="utf-8")
+                args = types.SimpleNamespace(no_mt=True, no_summary=False, stt_device=None, mt_device="NPU",
+                                             summary_device=None, lang=None)
+                cfg = build_config(args)
+                self.assertFalse(cfg.mt_enabled)
+                self.assertEqual(cfg.mt_device, "NPU")
+                cfg.overlay_opacity = 0.5  # 화면에서 다른 것을 바꿔 저장해도
+                cfg.save()
+                saved = json.loads(path.read_text(encoding="utf-8"))
+                self.assertTrue(saved["mt_enabled"])
+                self.assertEqual(saved["mt_device"], "NVIDIA")
+                self.assertEqual(saved["overlay_opacity"], 0.5)
+            finally:
+                C.CONFIG_PATH, C.PROJECT_CONFIG, C.DATA_DIR = old
+
 
 class TranslatorRetryTest(unittest.TestCase):
     """맥락을 넣은 번역이 이상하면 맥락 없이 다시 번역한다 (모델 없이 가짜 LLM 으로)."""

@@ -94,6 +94,8 @@ class App:
         self._quitting = False
         self._closing_duration = 0.0
         self._bridges: list = []  # 요약 다시 만들기용 통로 (끝날 때까지 붙잡아 둔다)
+        self._resum_workers: set = set()  # 지금 도는 '요약 다시 만들기' (요약을 끌 때 멈추고 끝나기를 기다린다)
+        self._summary_resume = None  # (기록, 요약한 데까지, 반영한 메모) — 요약을 껐다 켜면 이어서
 
         self.pipe = Pipeline(cfg, Events(
             status=self.b.status.emit, error=self.b.error.emit, partial=self.b.partial.emit,
@@ -175,7 +177,7 @@ class App:
         self.panel.btn_new.setEnabled(True)
         self.panel.set_summary_enabled(self.summary is not None)
         self._sync_mt_menu()
-        self._sync_actions()
+        self._refresh_session_action()
         # 준비하는 동안 바꾼 것 맞추기: 요약 켜기/끄기, 번역 장치
         # (요약 모델이 실패했거나, 외장 GPU 를 못 써서 NPU 로 대신한 때는 다시 시도하지 않는다)
         want_summary = self.cfg.summary_enabled and not self._summary_load_failed
@@ -317,6 +319,7 @@ class App:
             path = None
             try:
                 self.pipe.wait_idle(30 if final_summary else 3)
+                self.pipe.finalize_failed()
                 # 파이프라인이 마지막으로 보낸 결과(번역 등)가 화면 스레드에서 세션에 반영될 때까지 기다린다
                 if threading.current_thread() is threading.main_thread():
                     self.qapp.processEvents()
@@ -436,11 +439,11 @@ class App:
         since = end - minutes * 60 if minutes else -1.0
         multi = s.multi_people()
         lines = []
-        for e in s.ordered_entries():
-            if e.t1 < since or not e.text:
+        for t0, text, e in s.display_rows():  # 뒤 문장과 합쳐 번역한 조각은 그 문장과 한 줄로
+            if e.t1 < since or not text:
                 continue
             who = s.who(e, multi)
-            lines.append(f"[{fmt_ts(e.t0)}] {who + ': ' if who else ''}{e.text}" + (f"\n  → {e.ko}" if e.ko else ""))
+            lines.append(f"[{fmt_ts(t0)}] {who + ': ' if who else ''}{text}" + (f"\n  → {e.ko}" if e.ko else ""))
         if not lines:
             self.overlay.toast("그 시간 안에 받아 적은 내용이 없습니다", 2)
             return
@@ -612,6 +615,10 @@ class App:
         else:
             w, summ = self.summary, self.summarizer
             self.summary = self.summarizer = None
+            if w is not None and self.session is not None:  # 다시 켜면 처음부터가 아니라 여기서부터 이어서
+                self._summary_resume = (self.session, w.cursor, list(w.memo_seen))
+            for rw in list(self._resum_workers):
+                rw._abort = True  # 돌고 있던 '요약 다시 만들기' 는 멈춘다 (예전 요약은 되살림)
             if summ is not None:
                 from .llm import forget_llm
 
@@ -641,14 +648,20 @@ class App:
         except Exception as e:  # noqa: BLE001
             self.b.summary_loaded.emit(e)
 
-    @staticmethod
-    def _unload_summary(worker, summarizer) -> None:
+    def _unload_summary(self, worker, summarizer) -> None:
+        import time
+
         from .llm import release_llm
 
         if worker is not None:
             worker.stop(abort=True)
+        end = time.monotonic() + 30
+        while self._resum_workers and time.monotonic() < end:  # '요약 다시 만들기' 가 멈출 때까지
+            time.sleep(0.1)
         if summarizer is not None:
-            release_llm(summarizer.llm)
+            t = self.pipe.translator
+            if getattr(t, "llm", None) is not summarizer.llm:  # 요약 모델로 대신 번역 중이면 내리지 않는다
+                release_llm(summarizer.llm)
 
     def _on_summary_loaded(self, obj) -> None:
         self._summary_loading = False
@@ -661,8 +674,11 @@ class App:
             return
         self.summarizer = obj
         self.summary = self._new_summary_worker(obj)
-        if self.session is not None:  # 기록 중이면 지금까지 내용부터 요약을 이어 간다
+        if self.session is not None:  # 기록 중이면 요약을 이어 간다 (껐던 자리부터)
             self.summary.attach(self.session)
+            resume, self._summary_resume = self._summary_resume, None
+            if resume is not None and resume[0] is self.session:
+                self.summary.cursor, self.summary.memo_seen = resume[1], resume[2]
             self.summary.start()
         self.panel.set_summary_enabled(True)
         self.panel.set_status(f"실시간 요약을 켰습니다 ({self._device_name(self.cfg.summary_device)}).")
@@ -839,8 +855,16 @@ class App:
                           on_partial=bridge.summary_partial.emit, on_done=bridge.summary_done.emit,
                           on_state=bridge.summary_state.emit, on_error=bridge.error.emit)
         w.session = s
-        s.summary = ""
-        w.run_once(final=True)
+        old, old_at = s.summary, s.summary_at
+        self._resum_workers.add(w)
+        try:
+            s.summary = ""
+            w.run_once(final=True)
+        finally:
+            self._resum_workers.discard(w)
+            if (w._abort or not s.summary.strip()) and old.strip():
+                s.set_summary(old, old_at)  # 중간에 멈췄거나 실패하면 예전 요약을 되살린다
+                bridge.summary_done.emit(old, 0.0)
 
     def _memo_clock(self):
         if self.session is not None and self.panel.mode == "live":
@@ -880,7 +904,7 @@ class App:
         cfg = self.cfg
         m = QMenu()
         self.a_pause = self._act("일시정지", self._set_paused, True, False, cfg.hotkey_pause)
-        self.a_session = self._act("기록 종료", self._toggle_session)
+        self.a_session = self._act("● 기록 시작", self._toggle_session)
         self.a_session.setEnabled(False)
         m.addAction(self.a_session)  # 맨 위: 기록 시작 / 종료
         m.addAction(self.a_pause)
@@ -1413,7 +1437,7 @@ class App:
             new_dev, self.cfg.mt_device = self.cfg.mt_device, old.mt_device
             self.cfg.save()
             # 이 창에서 요약 켜기/끄기도 정했으면 그것을 따른다 (장치에 맞춰 요약을 바꾸지 않음)
-            self._set_mt_device(new_dev, couple_summary=not summary_changed)
+            self._set_mt_device(new_dev, couple_summary=False)  # 요약은 이 창의 '실시간 요약' 선택대로
         changed_dev = (old.stt_device, old.summary_device, old.mt_enabled, old.diarize_device) != \
             (self.cfg.stt_device, self.cfg.summary_device, self.cfg.mt_enabled, self.cfg.diarize_device)
         if changed_dev:

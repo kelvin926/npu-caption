@@ -183,9 +183,9 @@ class Config:
                     data["mt_model"] = MT_MODEL
                 if version < 3 and data.get("overlay_lines") == 3:
                     data["overlay_lines"] = 0  # 예전 기본값(3문장만) → 창 높이만큼
-                if version < 4:
+                if version < 4 and path == CONFIG_PATH:
                     data["auto_start"] = False  # 실행하자마자 녹음하지 않는다 (2026-12-09 요청)
-                if version < 5:
+                if version < 5 and path == CONFIG_PATH:
                     data["overlay_show_stats"] = False  # 지연 시간은 밀릴 때만 (늘 보이면 회의 중 눈을 끈다)
                 data["config_version"] = CONFIG_VERSION
                 for key, value in data.items():
@@ -197,7 +197,9 @@ class Config:
 
     def save(self) -> None:
         DATA_DIR.mkdir(parents=True, exist_ok=True)
-        CONFIG_PATH.write_text(json.dumps(asdict(self), ensure_ascii=False, indent=2), encoding="utf-8")
+        data = asdict(self)
+        data.update(getattr(self, "keep_on_save", None) or {})  # 명령줄로 이번에만 바꾼 값은 원래대로 저장
+        CONFIG_PATH.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
 
     def to_dict(self) -> dict:
         return asdict(self)
