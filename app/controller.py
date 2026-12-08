@@ -319,6 +319,10 @@ class App:
         def finish():
             path = None
             try:
+                if self.recorder is not None:  # 입력은 이미 멈췄다: 녹음이 기록 길이보다 길어지지 않게 먼저 닫는다
+                    self.recorder.close()
+                    self.pipe.recorder = None
+                    self.recorder = None
                 self.pipe.wait_idle(30 if final_summary else 3)
                 self.pipe.finalize_failed()
                 # 파이프라인이 마지막으로 보낸 결과(번역 등)가 화면 스레드에서 세션에 반영될 때까지 기다린다
@@ -328,13 +332,13 @@ class App:
                     ev = threading.Event()
                     self.b.sync.emit(ev)
                     ev.wait(5.0)
-                if self.recorder is not None:
-                    self.recorder.close()
-                    self.pipe.recorder = None
-                    self.recorder = None
                 if worker is not None:
-                    # 돌고 있던 주기 요약은 끊는다 (마지막 요약이 처음부터 다시 정리하므로 기다리면 1분 가까이 늦어진다)
+                    # 돌고 있던 주기 요약은 끊는다 (마지막 요약이 처음부터 다시 정리하므로 기다리면 1분 가까이 늦어진다).
+                    # 끊긴 요약이 정말 끝난 뒤에 마지막 요약을 시작한다 (두 요약이 같은 진도를 함께 고치지 않게)
                     worker.stop(abort=True)
+                    t_sum = worker._t
+                    if t_sum is not None:
+                        t_sum.join(60)
                     if not self._quitting:
                         worker._abort = False
                     if final_summary and not self._quitting and not worker._abort and (s.entries or s.memo_lines()):
@@ -370,7 +374,7 @@ class App:
         except Exception as e:  # noqa: BLE001
             print(f"[알림] 제목을 만들지 못했습니다: {e}", file=sys.stderr, flush=True)
             return
-        if title:
+        if title and s.title == f"{s.started:%Y-%m-%d %H:%M} 회의":  # 그사이 직접 바꾼 제목은 그대로
             s.title = title
             s.save_meta()
 
@@ -616,8 +620,7 @@ class App:
         else:
             w, summ = self.summary, self.summarizer
             self.summary = self.summarizer = None
-            if w is not None and self.session is not None:  # 다시 켜면 처음부터가 아니라 여기서부터 이어서
-                self._summary_resume = (self.session, w.cursor, list(w.memo_seen))
+            self._summary_resume = None
             for rw in list(self._resum_workers):
                 rw._abort = True  # 돌고 있던 '요약 다시 만들기' 는 멈춘다 (예전 요약은 되살림)
             if summ is not None:
@@ -629,7 +632,8 @@ class App:
             if self.panel.tabs.currentIndex() == 0:
                 self.panel.tabs.setCurrentIndex(1)  # 요약 대신 전체 기록을 보여 준다
             if w is not None or summ is not None:
-                self._unload_thread = threading.Thread(target=self._unload_summary, args=(w, summ),
+                # 다시 켜면 처음부터가 아니라 끈 자리부터 이어서 (진도는 요약을 멈춘 뒤에 기억한다)
+                self._unload_thread = threading.Thread(target=self._unload_summary, args=(w, summ, self.session),
                                                        name="summary-unload", daemon=True)
                 self._unload_thread.start()
         self._refresh_engines()
@@ -649,13 +653,15 @@ class App:
         except Exception as e:  # noqa: BLE001
             self.b.summary_loaded.emit(e)
 
-    def _unload_summary(self, worker, summarizer) -> None:
+    def _unload_summary(self, worker, summarizer, session=None) -> None:
         import time
 
         from .llm import release_llm
 
         if worker is not None:
             worker.stop(abort=True)
+            if session is not None:
+                self._summary_resume = (session, worker.cursor, list(worker.memo_seen))
         end = time.monotonic() + 30
         while self._resum_workers and time.monotonic() < end:  # '요약 다시 만들기' 가 멈출 때까지
             time.sleep(0.1)
@@ -671,7 +677,11 @@ class App:
             self._set_summary_enabled(False, announce=False)
             return
         if not self.cfg.summary_enabled:  # 올리는 사이에 다시 껐다
-            threading.Thread(target=self._unload_summary, args=(None, obj), daemon=True).start()
+            from .llm import forget_llm
+
+            forget_llm(obj.llm)
+            self._unload_thread = threading.Thread(target=self._unload_summary, args=(None, obj), daemon=True)
+            self._unload_thread.start()
             return
         self.summarizer = obj
         self.summary = self._new_summary_worker(obj)
@@ -849,22 +859,26 @@ class App:
             rb.summary_state.connect(lambda b: self._bridges.remove(rb) if not b and rb in self._bridges else None)
             rb.error.connect(self._on_error)
             self._bridges.append(rb)
-            threading.Thread(target=self._resummarize, args=(s, rb), daemon=True).start()
+            self._start_resummarize(s, rb)
 
-    def _resummarize(self, s: Session, bridge: Bridge) -> None:
-        """끝난 세션이나 지난 기록의 요약을 처음부터 다시 만든다."""
+    def _start_resummarize(self, s: Session, bridge: Bridge) -> None:
+        """끝난 세션이나 지난 기록의 요약을 처음부터 다시 만든다. 일꾼은 화면 스레드에서 만들어 등록한 뒤 돌린다
+        (그 틈에 '요약 끄기' 를 눌러도 이 일을 멈추고 끝나기를 기다린 다음 모델을 내리게)."""
         from .summarizer import SummaryWorker
 
         if self.summarizer is None:
             bridge.error.emit("요약 모델이 꺼져 있습니다. 노트 창의 '요약 켜기'를 누른 뒤 다시 시도하세요.")
+            bridge.summary_state.emit(False)  # 통로를 놓아 준다
             return
-
         w = SummaryWorker(self.cfg, self.summarizer, lambda: s.duration or s.audio_seconds(),
                           on_partial=bridge.summary_partial.emit, on_done=bridge.summary_done.emit,
                           on_state=bridge.summary_state.emit, on_error=bridge.error.emit)
         w.session = s
-        old, old_at = s.summary, s.summary_at
         self._resum_workers.add(w)
+        threading.Thread(target=self._run_resummarize, args=(w, s, bridge), name="resummarize", daemon=True).start()
+
+    def _run_resummarize(self, w, s: Session, bridge: Bridge) -> None:
+        old, old_at = s.summary, s.summary_at
         try:
             s.summary = ""
             w.run_once(final=True)
@@ -1354,7 +1368,7 @@ class App:
                 return
             if rb not in self._bridges:  # 창을 닫아도 요약이 끝날 때까지 통로를 붙잡아 둔다
                 self._bridges.append(rb)
-            threading.Thread(target=self._resummarize, args=(s, rb), daemon=True).start()
+            self._start_resummarize(s, rb)
 
         win.summarize_requested.connect(resummarize)
         menu = QMenu(win)  # 지난 기록 창의 ⋯ 단추: 이 기록 내보내기

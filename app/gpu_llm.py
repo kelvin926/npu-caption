@@ -151,7 +151,7 @@ class GpuLLM:
             pass
 
     # ------------------------------------------------------------------ 프로세스
-    def _spawn(self) -> None:
+    def _spawn(self, timeout: float = 180.0) -> None:
         global _job
         LOG_DIR.mkdir(parents=True, exist_ok=True)
         if self._log is not None:
@@ -169,7 +169,7 @@ class GpuLLM:
         if _job is None:
             _job = _Job()
         _job.add(self.proc)
-        self._wait_ready(180.0)
+        self._wait_ready(timeout)
 
     def _revive(self) -> bool:
         """엔진이 죽었으면 (그래픽 드라이버 재시작·메모리 부족 등) 한 번 다시 띄운다. 10분에 두 번까지만."""
@@ -180,7 +180,7 @@ class GpuLLM:
         if len(self._restarts) >= 2:
             return False
         self._restarts.append(now)
-        self._spawn()
+        self._spawn(timeout=30.0)  # 되살릴 때는 짧게 (그래픽 드라이버가 멈춰 있으면 오래 기다리지 말고 NPU 로)
         return True
 
     def _kill(self) -> None:
@@ -287,10 +287,6 @@ class GpuLLM:
         finally:
             conn.close()
         return strip_think("".join(acc))
-
-
-def wanted(cfg: Config) -> bool:
-    return is_nvidia(cfg.mt_device)
 
 
 if __name__ == "__main__":  # 간단 확인: python -m app.gpu_llm

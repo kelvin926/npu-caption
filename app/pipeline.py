@@ -56,10 +56,11 @@ _LIVE_HOLD_WAIT_S = 1.2
 # NPU(느린 번역)에서 즉시 번역: 끊긴 말의 임시 번역은 이만큼 이어지지 않을 때만 (NPU 를 임시 번역이 붙잡아
 # 확정 번역이 늦어지지 않게). 빠른 외장 GPU 는 바로.
 _LIVE_DRAFT_AFTER_SLOW_S = 1.2
-_MT_FAILS_BEFORE_FALLBACK = 2
+_MT_FAILS_BEFORE_FALLBACK = 2  # 외장 GPU 번역이 연달아 이만큼 실패하면 NPU 로 바꾸자고 알린다
+_FALLBACK_RETRY_S = 20.0  # 그 요청이 받아들여지지 않았으면 이만큼 뒤 다시 알린다
 # NPU 에서도 말하는 도중 미리 번역 (번역이 놀 때만, 6단어 이상, 2.5초에 한 번까지)
 _SLOW_PREVIEW_MIN_WORDS = 6
-_SLOW_PREVIEW_GAP_S = 2.5  # 외장 GPU 번역이 연달아 이만큼 실패하면 NPU 로 바꾸자고 알린다
+_SLOW_PREVIEW_GAP_S = 2.5
 DIARIZE_SOURCES = ("other", "room")  # 여러 사람이 섞여 들리는 입력 (내 마이크 'me' 는 한 사람)
 _SR = 16000
 
@@ -156,7 +157,7 @@ class _MTJob:
     # 끝나지 않은 말을 기다리는 동안 먼저 보여 줄 임시 번역 (확정하지 않고, 맥락·기록에도 넣지 않는다)
     draft: bool = False
     retried: bool = False  # 엔진이 죽어 실패한 뒤 새 엔진으로 다시 하는 번역
-    # 말하는 도중의 중간 결과를 미리 번역 (번역이 빠른 외장 GPU 일 때만). draft 와 함께 참
+    # 말하는 도중의 중간 결과를 미리 번역 (외장 GPU 는 매번, NPU 는 번역이 놀 때만). draft 와 함께 참
     partial: bool = False
     person: int = 0  # 말한 사람 (다른 사람 말과는 합쳐 번역하지 않는다)
 
@@ -205,6 +206,7 @@ class Pipeline:
         self._mt_fails = 0
         self._retry_jobs: list[_MTJob] = []  # 외장 GPU 엔진이 죽어 못 한 확정 번역 (새 엔진으로 다시)
         self._last_slow_preview = 0.0
+        self._fallback_asked = -1e9
         self.stt = None
         self.translator = None
         self.diarizer = None  # speakers.Diarizer (사람 구분)
@@ -285,7 +287,8 @@ class Pipeline:
 
     def finalize_failed(self) -> None:
         """기록을 끝낼 때: 엔진이 죽어 끝내 못 한 번역은 원문만으로 마무리한다 (회색 '번역 중' 으로 남지 않게)."""
-        jobs, self._retry_jobs = self._retry_jobs, []
+        with self._mt_q.mutex:
+            jobs, self._retry_jobs = self._retry_jobs, []
         for job in jobs:
             target = job.target()
             if target is not None:
@@ -436,13 +439,19 @@ class Pipeline:
         vals = [db for t, db in list(self._levels.values()) if now - t < 0.5]
         return max(vals, default=-90.0)
 
+    def _idle(self) -> bool:
+        return (self._audio_q.empty() and self._stt_q.empty() and self._mt_q.empty() and not self._partials
+                and not self._pending and not self._busy_stt and not self._busy_mt)
+
     def wait_idle(self, timeout: float = 60.0) -> None:
-        """테스트용: 쌓인 일이 다 처리될 때까지 기다린다."""
+        """쌓인 일이 다 처리될 때까지 기다린다 (기록을 끝낼 때, 테스트). 일을 꺼내 '바쁨' 표시를 하기 전의 아주 짧은 틈을
+        '다 끝남' 으로 보지 않게 두 번 연달아 확인한다."""
         end = time.time() + timeout
         while time.time() < end:
-            if self._audio_q.empty() and self._stt_q.empty() and self._mt_q.empty() and not self._partials \
-                    and not self._pending and not self._busy_stt and not self._busy_mt:
-                return
+            if self._idle():
+                time.sleep(0.15)
+                if self._idle():
+                    return
             time.sleep(0.1)
 
     # ------------------------------------------------------------------ VAD 스레드
@@ -597,7 +606,7 @@ class Pipeline:
             self._translate_partial(seg, r)
 
     def _translate_partial(self, seg: Segment, r) -> None:
-        """말하는 도중의 중간 결과도 미리 번역해 띄운다 (번역이 빠른 외장 GPU 이고 즉시 번역이 켜졌을 때).
+        """말하는 도중의 중간 결과도 미리 번역해 띄운다 (즉시 번역이 켜졌을 때. 외장 GPU 는 매번, NPU 는 번역이 놀 때만).
         문장이 끝나면 확정 번역으로 바뀐다."""
         if self.translator is None or not self.cfg.mt_live or self.mt_paused or looks_korean(r.text, r.language):
             return
@@ -695,9 +704,10 @@ class Pipeline:
         ids = [i for i, _ in self._pending if i is not None]
         text = mark_cut(self._pending_text())
         carry = self._carry_from if not ids else None
+        # 넣은 뒤에 비운다 (그사이 wait_idle 이 '할 일 없음' 으로 보지 않게)
+        self._mt_q.put(_MTJob(ids, text, self._pending_speaker, carry, person=self._pending_person))
         self._pending = []
         self._carry_from = None
-        self._mt_q.put(_MTJob(ids, text, self._pending_speaker, carry, person=self._pending_person))
 
     def translation_busy(self) -> bool:
         """번역 중이거나 번역할 문장이 기다리는 중 (요약·중간 결과가 양보할 때 본다)."""
@@ -730,7 +740,7 @@ class Pipeline:
                 self._mt_q.queue.popleft()
             ids = job.seg_ids + nxt.seg_ids
             job = _MTJob(ids, job.text + " " + nxt.text, job.speaker, None if ids else job.append_to,
-                         person=job.person)
+                         person=job.person, retried=job.retried or nxt.retried)
         return job
 
     def _check_pending(self) -> None:
@@ -857,9 +867,12 @@ class Pipeline:
                 self.ev.error(f"번역 오류: {e}")
                 if fast and not job.retried and target_id is not None:
                     # 외장 GPU 엔진이 죽었다: 이 문장은 엔진을 바꾸면(NPU) 다시 번역한다 (임시 번역은 그대로 둔다)
-                    self._retry_jobs.append(job)
+                    with self._mt_q.mutex:
+                        self._retry_jobs.append(job)
                     self._mt_fails += 1
-                    if self._mt_fails == _MT_FAILS_BEFORE_FALLBACK:
+                    now = time.monotonic()
+                    if self._mt_fails >= _MT_FAILS_BEFORE_FALLBACK and now - self._fallback_asked > _FALLBACK_RETRY_S:
+                        self._fallback_asked = now  # 바꾸지 못했으면 20초 뒤 다시 요청한다
                         self.ev.mt_failed(str(e))
                 elif target_id is not None:
                     # 회색 임시 번역이 그대로 남지 않게 마무리한다 (꼬리였으면 앞 번역은 살린다)

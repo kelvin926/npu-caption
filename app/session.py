@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import threading
 import wave
@@ -157,10 +158,14 @@ class Session:
             f.write(json.dumps(obj, ensure_ascii=False) + "\n")
 
     def save_meta(self) -> None:
-        meta = {"title": self.title, "started": self.started.isoformat(timespec="seconds"), "source": self.source,
-                "ended": self.ended, "duration": round(self.duration, 1), "summary_at": round(self.summary_at, 1),
-                "speakers": self.speaker_names}
-        (self.folder / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+        """여러 스레드(정리·제목 붙이기와 화면)가 함께 써도 깨지지 않게: 잠그고, 임시 파일에 쓴 뒤 바꿔 끼운다."""
+        with self._lock:
+            meta = {"title": self.title, "started": self.started.isoformat(timespec="seconds"), "source": self.source,
+                    "ended": self.ended, "duration": round(self.duration, 1), "summary_at": round(self.summary_at, 1),
+                    "speakers": self.speaker_names}
+            tmp = self.folder / "meta.json.tmp"
+            tmp.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp, self.folder / "meta.json")
 
     # ------------------------------------------------------------------ 인식·번역
     def add_final(self, seg_id: int, text: str, lang: str, t0: float, t1: float, speaker: str = "other",
@@ -284,9 +289,10 @@ class Session:
 
     # ------------------------------------------------------------------ 종료·내보내기
     def finish(self, duration: float) -> None:
-        self.duration = duration
-        self.ended = datetime.now().isoformat(timespec="seconds")
-        self.save_meta()
+        with self._lock:
+            self.duration = duration
+            self.ended = datetime.now().isoformat(timespec="seconds")
+            self.save_meta()
 
     def export_markdown(self) -> Path:
         with self._lock:
