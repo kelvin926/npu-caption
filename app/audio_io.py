@@ -419,7 +419,8 @@ class FileSource:
             delay = target - time.perf_counter()
             if delay > 0:
                 time.sleep(delay)
-        self.on_done()
+        if not self._stop.is_set():  # 기록을 직접 끝내 멈춘 것이면 '파일이 끝났다' 고 알리지 않는다
+            self.on_done()
 
     def stop(self) -> None:
         self._stop.set()

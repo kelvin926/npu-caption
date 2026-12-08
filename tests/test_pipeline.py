@@ -1226,6 +1226,26 @@ class LiveTranslationTest(PipelineFlowTest.__base__):
         self.assertEqual(self.translations.get(1), "")  # 회색 '번역 중' 으로 남지 않게 마무리
         self.assertTrue(any("engine gone" in e for e in errors))
 
+    def test_sentence_lost_by_dead_gpu_engine_is_retried_on_the_next_engine(self):
+        p = self.make({1: ("This sentence hits a dead engine.", "en")}, mt_live=True)
+        dead = p.translator
+        dead.fast = True
+        def boom(*a, **k):
+            raise RuntimeError("engine gone")
+        dead.translate = boom
+        failed = []
+        p.ev.mt_failed = failed.append
+        p.ev.error = lambda m: None
+        p._on_segment(seg(1))
+        time.sleep(0.5)
+        self.assertNotIn(1, self.translations)  # 아직 마무리하지 않고 다시 할 것으로 남겨 둔다
+        good = FakeTranslator()
+        p.set_translator(good)  # 화면이 NPU 로 바꾸면
+        time.sleep(0.5)
+        p.wait_idle(3)
+        p.stop()
+        self.assertEqual(self.translations.get(1), "KO(This sentence hits a dead engine.)")
+
     def test_late_partial_of_dropped_segment_is_not_shown(self):
         p = self.make({}, mt_live=True)
         dropped = seg(9)

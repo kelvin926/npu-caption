@@ -24,7 +24,8 @@ class SettingsDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("설정 — NPU 실시간 자막")
         self.setStyleSheet(STYLE + "QDialog { background: #12151b; } QComboBox, QSpinBox, QDoubleSpinBox "
-                           "{ background: #1f2430; border: 1px solid #2c3342; border-radius: 4px; padding: 3px 6px; }")
+                           "{ background: #1f2430; border: 1px solid #2c3342; border-radius: 4px; padding: 3px 6px; } "
+                           "QComboBox::drop-down { border: none; background: transparent; width: 20px; }")
         self.resize(580, 640)
         self.cfg = copy.deepcopy(cfg)
         self.glossary = glossary

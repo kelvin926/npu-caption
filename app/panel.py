@@ -479,7 +479,7 @@ class NotePanel(QWidget):
     def _render_summary(self) -> None:
         sb = self.summary_view.verticalScrollBar()
         old = sb.value()
-        if self.mode != "review" and not self._summary_on and not self._summary_loading:
+        if self.mode in ("live", "idle") and not self._summary_on and not self._summary_loading:
             msg = ("실시간 요약이 꺼져 있습니다. 요약 모델을 내려 두어 내장 그래픽을 쓰지 않습니다.<br>"
                    "'요약 켜기' 를 누르면 다시 켭니다 (켜면 그때까지의 내용부터 요약합니다).")
             self.summary_view.setHtml(f"<p style='color:#6b7385'>{msg}</p>")

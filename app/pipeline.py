@@ -152,6 +152,7 @@ class _MTJob:
     append_to: int | None = None
     # 끝나지 않은 말을 기다리는 동안 먼저 보여 줄 임시 번역 (확정하지 않고, 맥락·기록에도 넣지 않는다)
     draft: bool = False
+    retried: bool = False  # 엔진이 죽어 실패한 뒤 새 엔진으로 다시 하는 번역
     # 말하는 도중의 중간 결과를 미리 번역 (번역이 빠른 외장 GPU 일 때만). draft 와 함께 참
     partial: bool = False
     person: int = 0  # 말한 사람 (다른 사람 말과는 합쳐 번역하지 않는다)
@@ -199,6 +200,7 @@ class Pipeline:
         self._mt_using = None  # 번역 스레드가 지금 쓰는 번역기 (엔진을 바꿀 때 다 쓸 때까지 기다린다)
         self.mt_fell_back = False  # 외장 GPU 를 못 써서 NPU 로 대신 번역하는 중 (설정은 그대로 둠)
         self._mt_fails = 0
+        self._retry_jobs: list[_MTJob] = []  # 외장 GPU 엔진이 죽어 못 한 확정 번역 (새 엔진으로 다시)
         self.stt = None
         self.translator = None
         self.diarizer = None  # speakers.Diarizer (사람 구분)
@@ -257,6 +259,7 @@ class Pipeline:
         """번역 엔진을 바꾼다 (기록 중에도). 진행 중이던 번역은 예전 엔진으로 끝난다."""
         old, self.translator = self.translator, translator
         self._mt_fails = 0
+        self._requeue_failed()  # 예전 엔진이 죽어 못 한 확정 번역을 새 엔진으로 먼저
         if old is not None and old is not translator:
             end = time.monotonic() + 30.0  # 번역 스레드가 예전 엔진으로 하던 번역(다시 번역 포함)을 마칠 때까지
             while self._mt_using is old and time.monotonic() < end:
@@ -265,6 +268,16 @@ class Pipeline:
                 old.close()
             except Exception as e:  # noqa: BLE001
                 self.ev.error(f"예전 번역 엔진을 내리지 못했습니다: {e}")
+
+    def _requeue_failed(self) -> None:
+        """엔진이 죽어 못 한 확정 번역을 줄 맨 앞에 다시 넣는다 (한 번만 다시 한다)."""
+        with self._mt_q.mutex:
+            for job in reversed(self._retry_jobs):
+                job.retried = True
+                self._mt_q.queue.appendleft(job)
+            if self._retry_jobs:
+                self._mt_q.not_empty.notify()
+            self._retry_jobs = []
 
     def _mt_fast(self) -> bool:
         t = self.translator
@@ -805,6 +818,8 @@ class Pipeline:
                 )
                 self._last_mt = dt
                 self._mt_fails = 0
+                if self._retry_jobs:  # 엔진이 되살아났다: 못 한 문장도 다시
+                    self._requeue_failed()
                 if text:
                     self._context.append((job.text, text))
                     self._context = self._context[-20:]
@@ -815,14 +830,19 @@ class Pipeline:
                 self.ev.translation(target_id, full, True)
                 self.ev.stats(self._stt_q.qsize(), self._mt_q.qsize(), self._last_stt, self._last_mt)
             except Exception as e:  # noqa: BLE001
+                fast = getattr(self._mt_using, "fast", False)
+                if job.draft:
+                    continue  # 임시·미리 번역 실패는 조용히 넘긴다 (확정 번역이 뒤따른다)
                 self.ev.error(f"번역 오류: {e}")
-                if target_id is not None and not job.draft:
-                    # 회색 임시 번역이 그대로 남지 않게 마무리한다 (꼬리였으면 앞 번역은 살린다)
-                    self.ev.translation(target_id, prefix, True)
-                if getattr(self._mt_using, "fast", False):
+                if fast and not job.retried and target_id is not None:
+                    # 외장 GPU 엔진이 죽었다: 이 문장은 엔진을 바꾸면(NPU) 다시 번역한다 (임시 번역은 그대로 둔다)
+                    self._retry_jobs.append(job)
                     self._mt_fails += 1
                     if self._mt_fails == _MT_FAILS_BEFORE_FALLBACK:
                         self.ev.mt_failed(str(e))
+                elif target_id is not None:
+                    # 회색 임시 번역이 그대로 남지 않게 마무리한다 (꼬리였으면 앞 번역은 살린다)
+                    self.ev.translation(target_id, prefix, True)
             finally:
                 self._busy_mt = False
                 self._busy_draft = False

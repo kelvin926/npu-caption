@@ -329,7 +329,10 @@ class App:
                     self.pipe.recorder = None
                     self.recorder = None
                 if worker is not None:
-                    worker.stop(abort=not final_summary or self._quitting)
+                    # 돌고 있던 주기 요약은 끊는다 (마지막 요약이 처음부터 다시 정리하므로 기다리면 1분 가까이 늦어진다)
+                    worker.stop(abort=True)
+                    if not self._quitting:
+                        worker._abort = False
                     if final_summary and not self._quitting and not worker._abort and (s.entries or s.memo_lines()):
                         worker.session = s
                         worker.run_once(final=True, at=duration)
@@ -578,7 +581,10 @@ class App:
 
     def _on_file_done(self) -> None:
         self.panel.set_status("파일 재생이 끝났습니다. 남은 처리 후 기록을 마무리합니다…")
-        QTimer.singleShot(int(self.cfg.min_silence_ms + 1500), lambda: self.end_session(final_summary=True))
+        s = self.session
+        # 그사이 직접 끝냈거나 새 기록을 시작했으면 그 기록은 건드리지 않는다
+        QTimer.singleShot(int(self.cfg.min_silence_ms + 1500),
+                          lambda: self.end_session(final_summary=True) if s is not None and self.session is s else None)
 
     # ================================================================== 요약 켜기/끄기 · 번역 장치
     def _set_summary_enabled(self, on: bool, announce: bool = True, save: bool = True) -> None:
@@ -601,6 +607,8 @@ class App:
                 self._summary_loading = True
                 self.panel.set_summary_enabled(True, loading=True)
                 threading.Thread(target=self._load_summary, name="summary-load", daemon=True).start()
+            elif self._summary_loading:  # 끄고 바로 다시 켰다: 올리던 것이 끝나면 그대로 쓴다
+                self.panel.set_summary_enabled(True, loading=True)
         else:
             w, summ = self.summary, self.summarizer
             self.summary = self.summarizer = None
@@ -658,6 +666,7 @@ class App:
             self.summary.start()
         self.panel.set_summary_enabled(True)
         self.panel.set_status(f"실시간 요약을 켰습니다 ({self._device_name(self.cfg.summary_device)}).")
+        QTimer.singleShot(3000, self._set_live_status)  # 기록 중이면 다시 '듣는 중' 줄로
         self._refresh_engines()
 
     def _mt_is_nvidia(self) -> bool:
@@ -706,7 +715,7 @@ class App:
         stt_dev = getattr(self.pipe.stt, "device", None) or self.cfg.stt_device
         self.panel.set_engines(f"인식 Whisper · {where(stt_dev)}   │   번역 {mt}   │   요약 {sm}")
 
-    def _set_mt_device(self, dev: str, couple_summary: bool = True) -> None:
+    def _set_mt_device(self, dev: str, couple_summary: bool = True, fallback: bool = False) -> None:
         """번역 장치를 바꾼다 (기록 중에도). couple_summary 면 외장 GPU 로 번역할 때만 내장 GPU 로 요약을 켠다
         (메뉴에서 고를 때. 설정 창에서 요약 켜기/끄기를 함께 정했으면 그것을 따른다)."""
         from .gpu_llm import is_nvidia, missing
@@ -719,18 +728,23 @@ class App:
                                     f"{missing(self.cfg)}.\n설치 폴더에서 setup.ps1 -DGpu 를 실행하면 준비됩니다.")
             self._sync_mt_menu()
             return
-        self.cfg.mt_device = dev
-        self.cfg.save()
+        if not fallback:  # 고장으로 잠시 NPU 로 대신할 때는 사용자가 고른 장치(설정)를 그대로 둔다
+            self.cfg.mt_device = dev
+            self.cfg.save()
         cur = self.pipe.translator
         cur_dev = (getattr(cur, "device", "") or "").upper() if cur is not None else ""
         if not self.loaded or not self.cfg.mt_enabled or cur is None or cur_dev == dev.upper():
             self._sync_mt_menu()  # 모델을 올리기 전이면 준비할 때 이 장치로 올린다
             return
         self._mt_switching = True
-        self._couple_summary = couple_summary
+        self._couple_summary = couple_summary and not fallback
+        self._switch_fallback = fallback
         self._sync_mt_menu()
         what = self._device_name(dev)
-        self.overlay.toast(f"번역 장치를 {what} 로 바꾸는 중… (그동안 번역은 예전 장치로)", 5)
+        if fallback:
+            self.overlay.toast(f"외장 GPU 번역이 멈춰 {what} 로 바꾸는 중… (못 한 문장은 다시 번역)", 6)
+        else:
+            self.overlay.toast(f"번역 장치를 {what} 로 바꾸는 중… (그동안 번역은 예전 장치로)", 5)
         self.panel.set_status(f"번역 장치를 {what} 로 바꾸는 중…")
         threading.Thread(target=self._switch_mt, args=(dev,), name="mt-switch", daemon=True).start()
 
@@ -753,7 +767,7 @@ class App:
             self._sync_mt_menu()
             self._on_error(f"번역 장치를 바꾸지 못했습니다: {err}")
             return
-        self.pipe.mt_fell_back = False
+        self.pipe.mt_fell_back = bool(getattr(self, "_switch_fallback", False))
         self._sync_mt_menu()
         nv = self._mt_is_nvidia()
         sm = ""
@@ -778,7 +792,7 @@ class App:
         if self._mt_is_nvidia() and not self._mt_switching:
             self.tray.showMessage("NPU 실시간 자막", f"외장 GPU 번역이 멈춰 NPU 로 바꿉니다.\n{err}",
                                   QSystemTrayIcon.MessageIcon.Warning, 5000)
-            self._set_mt_device("NPU")
+            self._set_mt_device("NPU", couple_summary=False, fallback=True)
 
     def _set_mt_live(self, on: bool) -> None:
         self.cfg.mt_live = on

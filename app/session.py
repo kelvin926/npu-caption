@@ -306,9 +306,9 @@ class Session:
                 out += [f"- {person_label(n, self.speaker_names)}: {c}문장" for n, c in people]
             out += ["", "## 전체 기록", ""]
             multi = self.multi_people()
-            for e in self.ordered_entries():
+            for t0, text, e in self.display_rows():  # 뒤 문장과 합쳐 번역한 조각은 그 문장과 한 줄로
                 who = self.who(e, multi)
-                out.append(f"**[{fmt_ts(e.t0)}] {who}** {e.text}  ")
+                out.append(f"**[{fmt_ts(t0)}] {who}** {text}  ")
                 if e.ko:
                     out.append(f"→ {e.ko}")
                 out.append("")
