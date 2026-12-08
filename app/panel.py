@@ -310,6 +310,7 @@ class NotePanel(QWidget):
         self.btn_star.setVisible(live)
         has_sum = bool(self._summary_text.strip())
         self.btn_summary.setText("지금 요약" if live else ("요약 다시 만들기" if has_sum else "요약 만들기"))
+        self.btn_summary.updateGeometry()  # 글이 길어져도 잘리지 않게 자리를 다시 잡는다
         self.btn_play0.setVisible(mode in ("review", "ended") and self.session is not None
                                   and self.session.audio_path.exists())
         self.btn_summary.setVisible(mode != "idle")
@@ -545,6 +546,7 @@ class NotePanel(QWidget):
         return "".join(out)
 
     next_summary_in: Callable[[], float | None] = staticmethod(lambda: None)
+    summary_interval_s = 60  # 요약 갱신 간격 (설정 값을 화면에 맞춰 보여 준다)
 
     def _update_summary_info(self) -> None:
         if self._summary_loading:
@@ -560,7 +562,8 @@ class NotePanel(QWidget):
         if self._summary_at:
             parts.append(f"{self._summary_at} 기준")
         if self.mode == "live":  # 초를 세는 글은 회의 중 눈을 끌어서 고정된 말로
-            parts.append("1분쯤마다 자동 갱신")
+            n = int(self.summary_interval_s)
+            parts.append(f"{n}초마다 자동 갱신" if n < 60 else f"약 {round(n / 60)}분마다 자동 갱신")
         self.summary_info.setText(" · ".join(parts))
 
     # ------------------------------------------------------------------ 재생

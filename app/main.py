@@ -32,6 +32,8 @@ def parse_args(argv=None):
 
 def build_config(args) -> Config:
     cfg = Config.load()
+    if getattr(cfg, "migrated", False):
+        cfg.save()  # 새 판의 설정 바꾸기(이전)를 파일에도 (명령줄 값을 넣기 전에)
     before = cfg.to_dict()
     if args.no_mt:
         cfg.mt_enabled = False
@@ -46,7 +48,7 @@ def build_config(args) -> Config:
     if args.lang:
         cfg.source_language = args.lang
     # 명령줄로 이번 실행에만 바꾼 값은 설정 파일에 저장하지 않는다 (화면에서 다른 것을 바꿔 저장할 때도)
-    cfg.keep_on_save = {k: v for k, v in before.items() if getattr(cfg, k) != v}
+    cfg.keep_on_save = {k: (v, getattr(cfg, k)) for k, v in before.items() if getattr(cfg, k) != v}
     return cfg
 
 

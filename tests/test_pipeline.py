@@ -646,6 +646,7 @@ class ConfigMigrationTest(unittest.TestCase):
                 cfg = C.Config.load()
                 self.assertFalse(cfg.auto_start)
                 self.assertFalse(cfg.overlay_show_stats)
+                self.assertTrue(cfg.migrated)  # 파일에도 써 두게 (build_config 가 저장)
                 # 명령줄로 이번 실행에만 바꾼 값은 저장하지 않는다
                 path.write_text(json.dumps({"mt_enabled": True, "mt_device": "NVIDIA",
                                             "config_version": C.CONFIG_VERSION}), encoding="utf-8")
@@ -660,6 +661,9 @@ class ConfigMigrationTest(unittest.TestCase):
                 self.assertTrue(saved["mt_enabled"])
                 self.assertEqual(saved["mt_device"], "NVIDIA")
                 self.assertEqual(saved["overlay_opacity"], 0.5)
+                cfg.mt_device = "GPU.0"  # 그 뒤 메뉴에서 직접 바꾼 장치는 저장한다
+                cfg.save()
+                self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["mt_device"], "GPU.0")
             finally:
                 C.CONFIG_PATH, C.PROJECT_CONFIG, C.DATA_DIR = old
 
@@ -888,6 +892,13 @@ class SummaryCleanTest(unittest.TestCase):
         self.assertIn("- 다 [01:11]\n- 라 [01:13]\n- 마 [01:43]", out)
         self.assertIn("- 우리 차량도 같은지 (메모) [00:33]", out)  # 메모 시각은 그대로
         self.assertEqual(out.count("데이터 팀에 요청"), 1)
+
+    def test_time_inside_an_utterance_snaps_to_its_start(self):
+        from app.summarizer import _fix_times
+
+        known = [0.0, 8.1, 29.7, 55.4, 67.1, 77.2, 89.2, 110.9]
+        out = _fix_times(["- **협력 주행**: x. [01:00]", "- **지도**: y. [01:56]"], known)
+        self.assertEqual(out, ["- **협력 주행**: x. [00:55]", "- **지도**: y. [01:50]"])  # 예전에는 [00:55] 로 되돌아갔다
 
     def test_repeated_and_empty_bullets(self):
         from app.summarizer import count_main_items, ensure_sections

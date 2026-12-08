@@ -380,12 +380,20 @@ def _fix_times(lines: list[str], known: Sequence[float]) -> list[str]:
             continue
         sec = _ts_sec(m)
         if not any(abs(sec - t) <= 2.5 for t in known):
-            ss = int(m.group(2))
-            cands = [t for t in known if abs(int(t) % 60 - ss) <= 1 or abs(int(t) % 60 - ss) >= 59]
-            if cands:
-                best = min(cands, key=lambda t: (t < prev - 2.5, abs(t - prev)))
-                sec = int(best)
+            before = [t for t in known if t <= sec + 2.5]
+            host = max(before) if before else None  # 그 시각을 품은 발언 (바로 앞에 시작한 발언)
+            if host is not None and sec - host <= 15 and sec >= prev - 2.5:
+                # 발언 도중의 시각을 적었다 (차례도 맞다): 분을 고치지 말고 그 발언이 시작한 시각으로
+                # (예전에는 초만 같은 엉뚱한 앞 발언으로 바꿔 [01:56] → [00:55] 가 되었다)
+                sec = int(host)
                 line = line[:m.start()] + f"[{sec // 60:02d}:{sec % 60:02d}]" + line[m.end():]
+            else:
+                ss = int(m.group(2))
+                cands = [t for t in known if abs(int(t) % 60 - ss) <= 1 or abs(int(t) % 60 - ss) >= 59]
+                if cands:  # 차례가 어긋났거나 녹음보다 뒤: 분만 틀린 것으로 보고 같은 초의 발언에 맞춘다
+                    best = min(cands, key=lambda t: (t < prev - 2.5, abs(t - prev)))
+                    sec = int(best)
+                    line = line[:m.start()] + f"[{sec // 60:02d}:{sec % 60:02d}]" + line[m.end():]
         prev = float(sec)
         out.append(line)
     return out

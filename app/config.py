@@ -192,6 +192,8 @@ class Config:
                     data["auto_start"] = False  # 실행하자마자 녹음하지 않는다 (2026-12-09 요청)
                 if version < 5 and path == CONFIG_PATH:
                     data["overlay_show_stats"] = False  # 지연 시간은 밀릴 때만 (늘 보이면 회의 중 눈을 끈다)
+                if version < CONFIG_VERSION and path == CONFIG_PATH:
+                    cfg.migrated = True  # 바뀐 설정을 파일에도 써 두게 (main.build_config)
                 data["config_version"] = CONFIG_VERSION
                 for key, value in data.items():
                     if key in known:
@@ -203,7 +205,10 @@ class Config:
     def save(self) -> None:
         DATA_DIR.mkdir(parents=True, exist_ok=True)
         data = asdict(self)
-        data.update(getattr(self, "keep_on_save", None) or {})  # 명령줄로 이번에만 바꾼 값은 원래대로 저장
+        # 명령줄로 이번에만 바꾼 값은 원래대로 저장 (그 뒤 화면에서 직접 바꿨으면 바꾼 값을 저장)
+        for key, (original, cli_value) in (getattr(self, "keep_on_save", None) or {}).items():
+            if data.get(key) == cli_value:
+                data[key] = original
         CONFIG_PATH.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
 
     def to_dict(self) -> dict:

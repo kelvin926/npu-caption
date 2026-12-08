@@ -116,6 +116,7 @@ class App:
         self.panel.btn_new.setEnabled(False)  # 모델 준비가 끝나면
         self.panel.set_summary_enabled(cfg.summary_enabled, loading=cfg.summary_enabled)
         self.panel.next_summary_in = self._next_summary_in
+        self.panel.summary_interval_s = cfg.summary_interval_s
         if cfg.panel_always_on_top:
             self.panel.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
         self._connect()
@@ -341,7 +342,8 @@ class App:
                         t_sum.join(60)
                     if not self._quitting:
                         worker._abort = False
-                    if final_summary and not self._quitting and not worker._abort and (s.entries or s.memo_lines()):
+                    spoken = any(e.text for e in s.entries.values())  # 받아 적은 말이 없으면 요약·제목을 만들지 않는다
+                    if final_summary and not self._quitting and not worker._abort and spoken:
                         worker.session = s
                         worker.run_once(final=True, at=duration)
                         if not self._quitting:
@@ -690,6 +692,8 @@ class App:
             resume, self._summary_resume = self._summary_resume, None
             if resume is not None and resume[0] is self.session:
                 self.summary.cursor, self.summary.memo_seen = resume[1], resume[2]
+            # 켜면 1분을 다 기다리지 않고 곧(15초 뒤) 첫 요약 (껐다 켰다 하다 기록 내내 요약이 한 번도 안 도는 일이 없게)
+            self.summary.last_run = self.pipe.clock() - max(0, self.cfg.summary_interval_s - 15)
             self.summary.start()
         self.panel.set_summary_enabled(True)
         self.panel.set_status(f"실시간 요약을 켰습니다 ({self._device_name(self.cfg.summary_device)}).")
@@ -1190,6 +1194,8 @@ class App:
         self.a_pause.setEnabled(live)
         self.a_star.setEnabled(live)
         self.panel.btn_sum_onoff.setEnabled(not self.finishing and not self._summary_loading)
+        self.panel.btn_summary.setEnabled(not self.finishing and self.summary is not None
+                                          and not self.panel._summary_busy)
     def _toggle_panel(self) -> None:
         if self.panel.isVisible() and self.panel.isActiveWindow():
             self.panel.hide()
@@ -1433,6 +1439,7 @@ class App:
             setattr(self.cfg, f.name, getattr(new, f.name))
         self.cfg.save()
         self.overlay.apply_config()
+        self.panel.summary_interval_s = self.cfg.summary_interval_s
         self.a_mt.setEnabled(self.cfg.mt_enabled)
         if old.source_language != self.cfg.source_language:
             self.pipe.set_language(self.cfg.source_language)
@@ -1615,7 +1622,8 @@ class App:
             found = self.review_windows[-1] if self.review_windows else self.panel
             QTimer.singleShot(400, lambda: found.grab().save(os.path.join(snap_dir, "history_opened.png")))
         self.history_win.close()
-        folders = sorted([p for p in SESSIONS_DIR.iterdir() if p.is_dir()], reverse=True)
+        folders = sorted([p for p in SESSIONS_DIR.iterdir() if p.is_dir()], reverse=True) \
+            if SESSIONS_DIR.exists() else []
         target = self.panel.session.folder if self.panel.session else (folders[0] if folders else None)
         if target is None:
             return
