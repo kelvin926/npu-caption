@@ -98,6 +98,7 @@ class NotePanel(QWidget):
     stop_requested = Signal()
     summarize_requested = Signal()
     summary_toggled = Signal(bool)  # 실시간 요약 켜기(True)/끄기(False) — 끄면 요약 모델을 내린다
+    history_requested = Signal()  # '지난 기록' 단추
     pause_toggled = Signal(bool)
     end_requested = Signal()
     new_requested = Signal()
@@ -152,6 +153,9 @@ class NotePanel(QWidget):
         self.btn_new = QPushButton("새 기록 시작")
         self.btn_new.setObjectName("Primary")
         self.btn_new.clicked.connect(self.new_requested.emit)
+        self.btn_history = QPushButton("지난 기록")
+        self.btn_history.setToolTip("기록 목록 · 열기 · 이름 바꾸기 · 삭제 · 내용 검색")
+        self.btn_history.clicked.connect(self.history_requested.emit)
         self.btn_play0 = QPushButton("▶ 처음부터 듣기")
         self.btn_play0.setToolTip("녹음을 처음부터 재생합니다 (기록의 시각을 누르면 그 자리부터)")
         self.btn_play0.clicked.connect(lambda: self.play_requested.emit(0.0))
@@ -162,7 +166,7 @@ class NotePanel(QWidget):
         self.btn_menu.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         if menu is not None:
             self.btn_menu.setMenu(menu)
-        for w in (self.btn_play0, self.btn_pause, self.btn_end, self.btn_new, self.btn_menu):
+        for w in (self.btn_history, self.btn_play0, self.btn_pause, self.btn_end, self.btn_new, self.btn_menu):
             head.addWidget(w)
         root.addLayout(head)
 
@@ -314,7 +318,8 @@ class NotePanel(QWidget):
         self.btn_play0.setVisible(mode in ("review", "ended") and self.session is not None
                                   and self.session.audio_path.exists())
         self.btn_summary.setVisible(mode != "idle")
-        self.btn_sum_onoff.setVisible(mode in ("live", "idle"))
+        self.btn_history.setVisible(mode in ("idle", "ended"))
+        self._update_sum_onoff_visible()
         if mode == "review" and self.session is not None:
             s = self.session
             self.setWindowTitle(f"NPU 노트 — {s.title} (지난 기록)")
@@ -362,6 +367,11 @@ class NotePanel(QWidget):
         self.transcript.setHtml("")
         self.set_mode("idle")
 
+    def _update_sum_onoff_visible(self) -> None:
+        # 기록 중·대기 중에는 늘, 끝난 기록에서는 요약이 꺼져 있을 때만 ('요약 켜기' 를 눌러야 '요약 만들기' 가 된다)
+        self.btn_sum_onoff.setVisible(self.mode in ("live", "idle")
+                                      or (self.mode == "ended" and not self._summary_on))
+
     def set_summary_enabled(self, on: bool, loading: bool = False) -> None:
         """실시간 요약이 켜졌는지(요약 모델이 올라가 있는지) 보여 준다."""
         self._summary_on = on
@@ -370,6 +380,7 @@ class NotePanel(QWidget):
         self.btn_sum_onoff.setEnabled(not loading)
         self.btn_summary.setEnabled(on and not loading and not self._summary_busy)
         self.tabs.setTabText(0, "요약" if on or loading else "요약 (꺼짐)")
+        self._update_sum_onoff_visible()
         self._render_summary()
         self._update_summary_info()
 

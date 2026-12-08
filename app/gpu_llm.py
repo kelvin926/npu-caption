@@ -264,7 +264,8 @@ class GpuLLM:
 
     def _generate(self, body: str, on_partial, should_stop) -> str:
         acc: list[str] = []
-        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=60)
+        # 한 문장 번역은 1초도 안 걸린다: 엔진이 멈춰(죽지 않고) 있으면 오래 붙잡지 말고 실패로 보고 NPU 로 넘어가게
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=15)
         try:
             conn.request("POST", "/completion", body, {"Content-Type": "application/json"})
             resp = conn.getresponse()

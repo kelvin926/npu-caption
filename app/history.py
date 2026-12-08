@@ -213,7 +213,8 @@ class HistoryWindow(QWidget):
             title = s.title
             if s.default_title and s.preview:  # 날짜만 되풀이하는 제목 대신 첫 번역 문장을 흐리게
                 title = f"“{s.preview}…”"
-            cells = (_when(s.started), title + ("  · 기록 중" if keep else ""),
+            tag = ("  · 정리 중" if "정리" in keep else "  · 기록 중") if keep else ""
+            cells = (_when(s.started), title + tag,
                      fmt_ts(s.duration), str(s.sentences), _size(audio), "✓" if s.has_summary else "")
             for col, val in enumerate(cells):
                 item = QTableWidgetItem(val)

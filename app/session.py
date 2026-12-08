@@ -14,6 +14,7 @@ import json
 import os
 import sys
 import threading
+import time
 import wave
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
@@ -163,9 +164,17 @@ class Session:
             meta = {"title": self.title, "started": self.started.isoformat(timespec="seconds"), "source": self.source,
                     "ended": self.ended, "duration": round(self.duration, 1), "summary_at": round(self.summary_at, 1),
                     "speakers": self.speaker_names}
+            text = json.dumps(meta, ensure_ascii=False, indent=2)
             tmp = self.folder / "meta.json.tmp"
-            tmp.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
-            os.replace(tmp, self.folder / "meta.json")
+            tmp.write_text(text, encoding="utf-8")
+            for attempt in range(5):  # 다른 프로그램(목록 창·백신)이 잠깐 열고 있으면 바꿔 끼우기가 실패한다
+                try:
+                    os.replace(tmp, self.folder / "meta.json")
+                    return
+                except PermissionError:
+                    time.sleep(0.05 * (attempt + 1))
+            (self.folder / "meta.json").write_text(text, encoding="utf-8")  # 그래도 안 되면 바로 쓴다
+            tmp.unlink(missing_ok=True)
 
     # ------------------------------------------------------------------ 인식·번역
     def add_final(self, seg_id: int, text: str, lang: str, t0: float, t1: float, speaker: str = "other",

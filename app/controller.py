@@ -339,7 +339,7 @@ class App:
                     worker.stop(abort=True)
                     t_sum = worker._t
                     if t_sum is not None:
-                        t_sum.join(60)
+                        t_sum.join(3 if self._quitting else 60)  # 끌 때는 오래 기다리지 않는다 (저장이 먼저)
                     if not self._quitting:
                         worker._abort = False
                     spoken = any(e.text for e in s.entries.values())  # 받아 적은 말이 없으면 요약·제목을 만들지 않는다
@@ -390,6 +390,8 @@ class App:
         self.panel.btn_new.setEnabled(True)
         if self.panel.session is not None:
             self.panel.title.setText(self.panel.session.title)  # 요약으로 붙인 제목
+        if self.history_win is not None and self.history_win.isVisible():
+            self.history_win.refresh()  # 열려 있는 지난 기록 목록에도 새 제목·길이를
         self.panel.set_saved(path)
         self.overlay.set_status(f"저장했습니다 · 노트 창 {fmt_hotkey(self.cfg.hotkey_panel)}", "idle")
         self.overlay.set_idle(True)
@@ -515,6 +517,7 @@ class App:
         p.end_requested.connect(self._confirm_end)
         p.new_requested.connect(self.start_session)
         p.summary_toggled.connect(self._set_summary_enabled)
+        p.history_requested.connect(lambda: self.open_history(0))
         p.names_changed.connect(lambda: self.overlay.set_names(p.session.speaker_names) if p.session else None)
         p.names_changed.connect(lambda: p.session.export_markdown() if p.session and p.mode != "live" else None)
 
@@ -1302,9 +1305,10 @@ class App:
 
     def _why_keep(self, folder) -> str:
         """이 기록을 지우면 안 되는 이유 ("" 이면 지워도 된다)."""
-        live = self.session or self.closing
-        if live is not None and live.folder == folder:
-            return "지금 기록 중(또는 정리 중)인 기록은 지울 수 없습니다. 기록을 끝낸 뒤 지워 주세요."
+        if self.session is not None and self.session.folder == folder:
+            return "지금 기록 중인 기록은 지울 수 없습니다. 기록을 끝낸 뒤 지워 주세요."
+        if self.closing is not None and self.closing.folder == folder:
+            return "기록을 정리하는 중입니다 (마지막 요약). 끝난 뒤 지워 주세요."
         return ""
 
     def _release_sessions(self, folders: list) -> None:
@@ -1494,6 +1498,8 @@ class App:
         # 2) 20초 뒤 스스로 끝내는 타이머, 18초 뒤 멈춘 위치(스택)를 logs/last_exit.txt 에 남김
         exit_step("quit: start")
         self._quitting = True  # 정리 중인 기록은 마지막 요약 없이 바로 저장하게
+        for rw in list(self._resum_workers):  # 돌고 있던 '요약 다시 만들기' 도 멈춘다
+            rw._abort = True
         start_exit_watchdog(30.0)
         try:
             log = exit_log()
