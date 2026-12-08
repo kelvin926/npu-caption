@@ -56,7 +56,10 @@ _LIVE_HOLD_WAIT_S = 1.2
 # NPU(느린 번역)에서 즉시 번역: 끊긴 말의 임시 번역은 이만큼 이어지지 않을 때만 (NPU 를 임시 번역이 붙잡아
 # 확정 번역이 늦어지지 않게). 빠른 외장 GPU 는 바로.
 _LIVE_DRAFT_AFTER_SLOW_S = 1.2
-_MT_FAILS_BEFORE_FALLBACK = 2  # 외장 GPU 번역이 연달아 이만큼 실패하면 NPU 로 바꾸자고 알린다
+_MT_FAILS_BEFORE_FALLBACK = 2
+# NPU 에서도 말하는 도중 미리 번역 (번역이 놀 때만, 6단어 이상, 2.5초에 한 번까지)
+_SLOW_PREVIEW_MIN_WORDS = 6
+_SLOW_PREVIEW_GAP_S = 2.5  # 외장 GPU 번역이 연달아 이만큼 실패하면 NPU 로 바꾸자고 알린다
 DIARIZE_SOURCES = ("other", "room")  # 여러 사람이 섞여 들리는 입력 (내 마이크 'me' 는 한 사람)
 _SR = 16000
 
@@ -201,6 +204,7 @@ class Pipeline:
         self.mt_fell_back = False  # 외장 GPU 를 못 써서 NPU 로 대신 번역하는 중 (설정은 그대로 둠)
         self._mt_fails = 0
         self._retry_jobs: list[_MTJob] = []  # 외장 GPU 엔진이 죽어 못 한 확정 번역 (새 엔진으로 다시)
+        self._last_slow_preview = 0.0
         self.stt = None
         self.translator = None
         self.diarizer = None  # speakers.Diarizer (사람 구분)
@@ -586,12 +590,20 @@ class Pipeline:
     def _translate_partial(self, seg: Segment, r) -> None:
         """말하는 도중의 중간 결과도 미리 번역해 띄운다 (번역이 빠른 외장 GPU 이고 즉시 번역이 켜졌을 때).
         문장이 끝나면 확정 번역으로 바뀐다."""
-        if not (self.cfg.mt_live and self._mt_fast()) or self.mt_paused or looks_korean(r.text, r.language):
+        if not self.cfg.mt_live or self.mt_paused or looks_korean(r.text, r.language):
             return
         if seg.speaker == "me" and not (self.cfg.mic_translate and self.cfg.show_mic_in_overlay):
             return
         if len(r.text.split()) < 3 or filler_only(r.text):
             return
+        if not self._mt_fast():
+            # NPU(느린 번역): 번역이 완전히 놀고 있고, 말이 어느 정도 쌓였고, 너무 자주가 아닐 때만 미리 번역
+            # (확정 번역을 늦추지 않게. 생성은 확정 번역이 오면 바로 멈춘다)
+            now = time.monotonic()
+            if (self.translation_busy() or self._pending or len(r.text.split()) < _SLOW_PREVIEW_MIN_WORDS
+                    or now - self._last_slow_preview < _SLOW_PREVIEW_GAP_S):
+                return
+            self._last_slow_preview = now
         self._live_partial[seg.speaker] = (seg.seg_id, r.text)
         self._mt_q.put(_MTJob([seg.seg_id], mark_cut(r.text), seg.speaker, draft=True, partial=True))
 

@@ -1280,12 +1280,22 @@ class LiveTranslationTest(PipelineFlowTest.__base__):
         p.wait_idle(3)
         self.assertIn((7, "KO(So what we found is that the latency…)"), self.shown)
         self.assertNotIn(7, self.translations)  # 미리 번역은 확정이 아니다
-        p.translator.fast = False  # NPU 처럼 느린 번역이면 중간 결과는 번역하지 않는다
+        p.translator.fast = False  # NPU 처럼 느린 번역: 번역이 놀 때만, 6단어 이상, 2.5초에 한 번까지
         n = len(p.translator.jobs)
-        p._translate_partial(seg(8, final=False), STTResult("and then the planner takes over", "en", 0.01))
+        p._translate_partial(seg(8, final=False), STTResult("and then the planner", "en", 0.01))
+        time.sleep(0.3)
+        self.assertEqual(len(p.translator.jobs), n)  # 너무 짧다
+        p._busy_mt = True
+        p._translate_partial(seg(8, final=False), STTResult("and then the planner takes over the car", "en", 0.01))
+        p._busy_mt = False
+        time.sleep(0.3)
+        self.assertEqual(len(p.translator.jobs), n)  # 번역이 바쁘면 하지 않는다
+        p._translate_partial(seg(8, final=False), STTResult("and then the planner takes over the car", "en", 0.01))
+        time.sleep(0.3)
+        p._translate_partial(seg(8, final=False), STTResult("and then the planner takes over the car now", "en", 0.01))
         time.sleep(0.3)
         p.stop()
-        self.assertEqual(len(p.translator.jobs), n)
+        self.assertEqual(len(p.translator.jobs), n + 1)  # 놀 때 한 번, 바로 뒤(2.5초 안)는 건너뜀
 
     def test_preview_is_dropped_once_the_sentence_is_final(self):
         p = self.make({}, mt_live=True)
