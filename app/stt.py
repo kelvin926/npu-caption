@@ -85,6 +85,42 @@ def mostly_prompt_terms(text: str, prompt: str) -> bool:
 
 _LABEL = re.compile(r"(?:^|(?<=[.?!]\s))[A-Z][\w.'’-]*(?:[ ,]+[A-Z][\w.'’-]*){0,4}:\s+")
 
+# Whisper 가 자막 데이터에서 배운 '화자 이름표' 를 지어낸다: "VLADIMIR GORGESEN, MD, Thank you.",
+# "VLADIMIR GORGESON, Ph.D.: That's what…" (회의에 없는 이름이 대문자로 문장 앞에 붙고 번역에도 따라갔다).
+_TITLE = r"(?:M\.?\s?D\.?|PH\.?\s?D\.?|Ph\.?\s?D\.?|DR\.?|Dr\.?|PROF\.?|Prof\.?|MR\.?|MRS\.?|MS\.?|JR\.?|SR\.?)"
+_CAPS = r"[A-Z][A-Z'’\-]+\.?"
+_SPEAKER_TAG = re.compile(rf"^\s*(?P<name>{_CAPS}(?:\s+{_CAPS}){{0,4}})(?P<title>\s*,\s*{_TITLE})?\s*[,:]\s*")
+_NAME_ONLY = re.compile(rf"^\s*{_CAPS}(?:[\s,]+{_CAPS}){{1,8}}\s*[.,:!?]*\s*$")
+
+
+def strip_speaker_tag(text: str) -> str:
+    """문장 앞의 지어낸 화자 이름표를 뗀다. 이름표만 있으면 "" (대문자 두 단어 이상이거나 직함이 붙은 것만:
+    'VLA, the model …' 같은 약어 하나는 그대로)."""
+    if _NAME_ONLY.match(text):
+        return ""
+    m = _SPEAKER_TAG.match(text)
+    if m and (len(m.group("name").split()) >= 2 or m.group("title")):
+        return text[m.end():].strip()
+    return text
+
+
+def caps_gibberish(text: str, known: set[str] = frozenset()) -> bool:
+    """대문자 이름만 줄줄이 늘어놓은 말 ("VLADIMIR GLAZERJANI, PROSECKER, RANGANI, PROSECKER, …")."""
+    words = re.findall(r"[A-Za-z'’]+", text)
+    caps = [w for w in words if len(w) >= 4 and w.isupper() and w.upper() not in known]
+    return len(caps) >= 3 and len(caps) >= 0.5 * len(words)
+
+
+def seeded_by_hint(text: str, terms: str) -> bool:
+    """용어 힌트의 대문자 약어에 끌려 지어낸 이름: 'VLA' → 'VLADIMIR'. 힌트 없이 다시 받아 적는다."""
+    acronyms = {w for w in re.findall(r"[A-Za-z0-9]+", terms) if len(w) >= 2 and w.isupper()}
+    if not acronyms:
+        return False
+    for w in re.findall(r"[A-Za-z]+", text):
+        if len(w) >= 5 and w.isupper() and w not in acronyms and any(w.startswith(a) for a in acronyms):
+            return True
+    return False
+
 
 def clean_context(text: str, max_words: int = 25) -> str:
     """프롬프트로 넘길 앞말: 끝의 몇 단어만, "David Pérez, M.D.:" 같은 화자 이름표는 빼고."""
@@ -180,7 +216,7 @@ class SpeechRecognizer:
         text = (res.texts[0] if res.texts else "").strip()
         if prompt and hint and self.glossary:
             terms = self.glossary.whisper_prompt()
-            if mostly_prompt_terms(text, terms):
+            if mostly_prompt_terms(text, terms) or seeded_by_hint(text, terms):
                 # 말 대신 힌트의 용어 나열만 받아 적었다 ("Glossary, SimLingo, LinkVLA,"): 12초 말이 통째로
                 # 사라진 적이 있다. 힌트 없이 다시 받아 적는다.
                 return self._run(audio, language, context, hint=False)
@@ -223,7 +259,10 @@ class SpeechRecognizer:
         else:
             out_lang = {"latin": "en"}.get(script, script)
         dt = time.perf_counter() - t0
-        if self._is_hallucination(text, audio):
+        text = strip_speaker_tag(text)
+        glossary = getattr(self, "glossary", None)
+        known = {t.source.upper() for t in glossary.terms} if glossary else set()
+        if self._is_hallucination(text, audio) or caps_gibberish(text, known):
             text = ""
         return STTResult(text=text, language=out_lang, seconds=dt)
 

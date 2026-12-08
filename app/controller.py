@@ -119,6 +119,10 @@ class App:
         self.panel.summary_interval_s = cfg.summary_interval_s
         if cfg.panel_always_on_top:
             self.panel.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
+        from .speaker_relay import SpeakerRelay
+
+        # 회의 소리 듣기: 가상 케이블로 받은 소리를 이어폰·스피커로 (끄면 소리 없이 자막만)
+        self.relay = SpeakerRelay(on_status=self.b.capture_status.emit)
         self._connect()
         # 들어오는 소리 크기 (자막 창 막대) + 오래 조용하면 알림 (입력을 잘못 골랐는지 확인하게)
         self._last_sound = 0.0
@@ -152,8 +156,10 @@ class App:
             if self.cfg.summary_enabled:
                 from .summarizer import Summarizer
 
-                self.b.status.emit(f"요약 모델 준비 중… ({self.cfg.summary_device})")
-                self.summarizer = Summarizer(self.cfg, self.glossary)
+                dev = self._summary_device()
+                self.b.status.emit(f"요약 모델 준비 중… ({self._device_name(dev)})")
+                self.summarizer = Summarizer(self.cfg, self.glossary, device=dev)
+                self.pipe.summary_device = dev
                 self.summary = self._new_summary_worker(self.summarizer)
         except Exception as e:  # noqa: BLE001  요약이 안 돼도 자막·번역은 쓸 수 있게
             self.summarizer = self.summary = None
@@ -179,6 +185,10 @@ class App:
         self.panel.set_summary_enabled(self.summary is not None)
         self._sync_mt_menu()
         self._refresh_session_action()
+        if self.cfg.speaker_monitor:  # 지난번에 소리를 켜 두었으면 켠다 (회의 소리를 놓치지 않게)
+            self._set_speaker(True, announce=False)
+        else:
+            self._sync_sound(False)
         # 준비하는 동안 바꾼 것 맞추기: 요약 켜기/끄기, 번역 장치
         # (요약 모델이 실패했거나, 외장 GPU 를 못 써서 NPU 로 대신한 때는 다시 시도하지 않는다)
         want_summary = self.cfg.summary_enabled and not self._summary_load_failed
@@ -508,6 +518,7 @@ class App:
         self.overlay.device_requested.connect(lambda: self.m_mt.exec(QCursor.pos()))
         self.overlay.pause_requested.connect(lambda: self.a_pause.toggle() if self.session is not None else None)
         self.overlay.end_requested.connect(self._confirm_end)
+        self.overlay.sound_requested.connect(lambda: self.a_sound.toggle())
 
         p = self.panel
         p.play_requested.connect(self.play_at)
@@ -653,8 +664,9 @@ class App:
             if t is not None and t.is_alive():
                 t.join(60)  # 내리던 모델이 메모리에서 빠진 뒤에 올린다 (8B 모델 두 개가 함께 올라가지 않게)
 
-            self.b.status.emit(f"요약 모델 준비 중… ({self.cfg.summary_device})")
-            self.b.summary_loaded.emit(Summarizer(self.cfg, self.glossary))
+            dev = self._summary_device()
+            self.b.status.emit(f"요약 모델 준비 중… ({self._device_name(dev)}, 처음에는 1분 안팎)")
+            self.b.summary_loaded.emit(Summarizer(self.cfg, self.glossary, device=dev))
         except Exception as e:  # noqa: BLE001
             self.b.summary_loaded.emit(e)
 
@@ -689,6 +701,7 @@ class App:
             self._unload_thread.start()
             return
         self.summarizer = obj
+        self.pipe.summary_device = getattr(obj, "device", None)
         self.summary = self._new_summary_worker(obj)
         if self.session is not None:  # 기록 중이면 요약을 이어 간다 (껐던 자리부터)
             self.summary.attach(self.session)
@@ -699,9 +712,15 @@ class App:
             self.summary.last_run = self.pipe.clock() - max(0, self.cfg.summary_interval_s - 15)
             self.summary.start()
         self.panel.set_summary_enabled(True)
-        self.panel.set_status(f"실시간 요약을 켰습니다 ({self._device_name(self.cfg.summary_device)}).")
+        self.panel.set_status(f"실시간 요약을 켰습니다 ({self._device_name(getattr(obj, 'device', ''))}).")
         QTimer.singleShot(3000, self._set_live_status)  # 기록 중이면 다시 '듣는 중' 줄로
         self._refresh_engines()
+
+    def _summary_device(self) -> str:
+        """요약을 돌릴 장치: 외장 GPU 로 번역하면 NPU (내장 GPU 는 인식만), 아니면 설정의 요약 장치."""
+        if self._mt_is_nvidia() and (self.cfg.summary_device_fast or "").strip():
+            return self.cfg.summary_device_fast.strip()
+        return self.cfg.summary_device
 
     def _mt_is_nvidia(self) -> bool:
         from .gpu_llm import is_nvidia
@@ -813,8 +832,11 @@ class App:
         nv = self._mt_is_nvidia()
         sm = ""
         if getattr(self, "_couple_summary", True):
+            want = self._summary_device()
+            if nv and self.summarizer is not None and getattr(self.summarizer, "device", want) != want:
+                self._set_summary_enabled(False, announce=False, save=False)  # 요약을 NPU 로 옮긴다
             self._set_summary_enabled(nv, announce=False)
-            sm = " · 요약: 내장 GPU" if nv else " · 요약 끔"
+            sm = f" · 요약: {self._device_name(want)}" if nv else " · 요약 끔"
         self.overlay.toast(f"번역: {self._device_name(t.device)}{' (빠름)' if nv else ''}{sm}", 3.5)
         if self.session is not None:
             self._set_live_status()
@@ -834,6 +856,37 @@ class App:
             self.tray.showMessage("NPU 실시간 자막", f"외장 GPU 번역이 멈춰 NPU 로 바꿉니다.\n{err}",
                                   QSystemTrayIcon.MessageIcon.Warning, 5000)
             self._set_mt_device("NPU", couple_summary=False, fallback=True)
+
+    def _set_speaker(self, on: bool, announce: bool = True) -> None:
+        """회의 소리 듣기 켜기/끄기. 끄면 회의 소리는 스피커로 나가지 않고 자막만 (Teams·Zoom 스피커가 CABLE 일 때)."""
+        from .speaker_relay import cable_installed
+
+        if on and not cable_installed():
+            self._sync_sound(False)
+            QMessageBox.information(
+                self.panel if self.panel.isVisible() else None, "회의 소리",
+                "가상 오디오 장치(VB-CABLE)가 없어 소리를 켜고 끌 수 없습니다.\n\n"
+                "소리 없이 자막만 보려면 vb-audio.com/Cable 에서 VB-CABLE 을 설치한 뒤, Teams·Zoom 의 스피커를 "
+                "'CABLE Input' 으로 한 번 정해 두세요. 그 뒤로는 여기서 소리를 켜고 끕니다.")
+            return
+        self.cfg.speaker_monitor = on
+        self.cfg.save()
+        if on:
+            self.relay.start()
+        else:
+            self.relay.stop()
+        self._sync_sound(on)
+        if announce:
+            self.overlay.toast("회의 소리 켬 · 이어폰·스피커로 듣습니다" if on else "회의 소리 끔 · 소리 없이 자막만", 2.5)
+
+    def _sync_sound(self, on: bool) -> None:
+        self.a_sound.blockSignals(True)
+        self.a_sound.setChecked(on)
+        self.a_sound.blockSignals(False)
+        self.overlay.sound_on = on
+        self.overlay.update()
+        if hasattr(self.panel, "set_sound"):
+            self.panel.set_sound(on)
 
     def _set_mt_live(self, on: bool) -> None:
         self.cfg.mt_live = on
@@ -975,6 +1028,9 @@ class App:
         self.m_mt.addAction(self.a_live)
         self.a_summary = self._act("실시간 요약 (노트 창)", self._set_summary_enabled, True, cfg.summary_enabled)
         m.addAction(self.a_summary)
+        self.a_sound = self._act("회의 소리 듣기 (끄면 소리 없이 자막만)", self._set_speaker, True, cfg.speaker_monitor)
+        self.a_sound.setToolTip("Teams·Zoom 스피커를 'CABLE Input' 으로 정해 두면, 여기서 소리를 켜고 끕니다")
+        m.addAction(self.a_sound)
         m.addSeparator()
 
         self.m_input = m.addMenu("소리 입력")
@@ -1541,6 +1597,7 @@ class App:
                     pass
         exit_step("quit: session saved")
         self.pipe.stop()
+        self.relay.stop()
         try:  # 외장 GPU 번역 엔진을 바로 끝낸다 (작업 개체 덕에 어차피 같이 끝나지만 빨리 GPU 를 놓아 주게)
             proc = getattr(getattr(self.pipe.translator, "llm", None), "proc", None)
             if proc is not None and proc.poll() is None:

@@ -84,6 +84,7 @@ class CaptionOverlay(QWidget):
     device_requested = Signal()  # 머리줄 '번역 장치' 단추 (번역이 밀릴 때 빠른 장치로 바꾸기)
     pause_requested = Signal()  # 머리줄 '일시정지 / 계속'
     end_requested = Signal()  # 머리줄 '■ 종료'
+    sound_requested = Signal()  # 머리줄 '소리 켬/끔' (회의 소리를 이어폰·스피커로)
     style_changed = Signal()  # 글자 크기·배경·표시 내용을 바꿈 → 설정 저장
 
     def __init__(self, cfg: Config):
@@ -100,6 +101,7 @@ class CaptionOverlay(QWidget):
         self.level_db = -90.0  # 들어오는 소리 크기 (머리줄 막대)
         self.device_label = ""  # 머리줄 '번역 장치' 단추 글 (예: "NPU", "5070")
         self.clock = None  # 기록 중이면 세션 시계 (머리줄 'REC 12:34')
+        self.sound_on = False  # 회의 소리를 이어폰·스피커로 듣는 중
         self.paused = False
         self._last_sec = -1
         # 마우스를 잠깐 지나가기만 해도 단추가 번쩍이지 않게 0.4초 머물렀을 때만 단추를 보인다
@@ -458,6 +460,8 @@ class CaptionOverlay(QWidget):
             self.start_requested.emit()
         elif key == "device":
             self.device_requested.emit()
+        elif key == "sound":
+            self.sound_requested.emit()
         elif key == "pause":
             self.pause_requested.emit()
         elif key == "end":
@@ -754,6 +758,8 @@ class CaptionOverlay(QWidget):
             items += [("end", "■ 기록 종료", "기록을 끝내고 회의록을 저장합니다"),
                       ("pause", "▶ 계속" if self.paused else "❚❚ 일시정지",
                        f"듣기를 잠시 멈춥니다 ({fmt_hotkey(self.cfg.hotkey_pause)})")]
+        items.append(("sound", "소리 켬" if self.sound_on else "소리 끔",
+                      "회의 소리를 이어폰·스피커로 듣기 / 소리 없이 자막만 (Teams·Zoom 스피커가 'CABLE Input' 일 때)"))
         if self.device_label:
             warn = " · 번역이 밀립니다" if self.lag else ""
             items.append(("device", f"번역 {self.device_label}",

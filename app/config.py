@@ -62,7 +62,7 @@ def model_dir(repo_id: str) -> Path:
 
 MT_MODEL = "local/A.X-4.0-Light-int4-cw-ov"
 OLD_MT_MODEL = "OpenVINO/Qwen3-8B-int4-cw-ov"  # 설정 버전 1 의 기본 번역 모델
-CONFIG_VERSION = 5
+CONFIG_VERSION = 6
 
 
 def _integrated_only(device: str) -> str:
@@ -105,6 +105,9 @@ class Config:
     # NPU 는 번역이 계속 쓰고 있으므로, 가끔 길게 도는 요약은 내장 GPU 에서 돌린다
     # (번역·인식이 도는 동안에는 잠깐씩 멈춰 양보한다: SummaryWorker.yield_to).
     summary_device: str = "GPU.0"
+    # 외장 GPU(RTX)로 번역할 때 요약 장치: NPU 가 놀고 있으므로 요약을 NPU 로 보내 내장 GPU 는 인식만 한다
+    # (인식 = 내장 GPU, 번역 = RTX, 요약 = NPU: 세 장치가 서로 기다리지 않는다). 빈 값이면 summary_device 그대로
+    summary_device_fast: str = "NPU"
     summary_interval_s: int = 60  # 이 간격마다 새 내용이 있으면 요약 갱신
     summary_min_new_chars: int = 250  # 새로 인식된 글자가 이보다 적으면 갱신을 미룬다
 
@@ -114,7 +117,7 @@ class Config:
     min_speech_ms: int = 250  # 이보다 짧은 소리는 버린다 (기침, 클릭음)
     max_segment_s: float = 12.0  # 이보다 길게 말이 이어지면 강제로 자른다
     pre_roll_ms: int = 300  # 말 시작 직전 소리를 이만큼 붙인다
-    partial_interval_s: float = 1.2  # 말하는 도중 중간 결과 간격 (0 이면 끔)
+    partial_interval_s: float = 0.6  # 말하는 도중 중간 결과 간격 (0 이면 끔). 번역이 NPU 를 쓰는 동안은 3초로 늦춘다
 
     # --- 소리 입력 ---
     # "system" = PC 전체 소리(이 앱 제외), "app" = 특정 앱만,
@@ -125,6 +128,9 @@ class Config:
     mic_translate: bool = True
     show_mic_in_overlay: bool = True
     record_audio: bool = True  # 타임스탬프 재생을 위해 녹음 저장
+    # 소리 켬: 가상 오디오 장치(VB-CABLE)로 받은 회의 소리를 이어폰·스피커로도 내보낸다 (app/speaker_relay.py).
+    # Teams·Zoom 스피커를 'CABLE Input' 으로 정해 두면, 끔 = 소리 없이 자막만, 켬 = 들으면서 자막
+    speaker_monitor: bool = False
     # 마이크만(대면) 모드: 지금 대화보다 이만큼(dB) 넘게 작은 문장은 주변 소리(옆자리 말소리·음악)로 보고 버린다. 0 = 끔
     room_gate_db: float = 12.0
     # 마이크만(대면) 모드: Windows 소리 보정(잡음 제거·목소리 집중·자동 음량) 없이 마이크 원음으로 받는다.
@@ -192,6 +198,8 @@ class Config:
                     data["auto_start"] = False  # 실행하자마자 녹음하지 않는다 (2026-12-09 요청)
                 if version < 5 and path == CONFIG_PATH:
                     data["overlay_show_stats"] = False  # 지연 시간은 밀릴 때만 (늘 보이면 회의 중 눈을 끈다)
+                if version < 6 and data.get("partial_interval_s") == 1.2:
+                    data["partial_interval_s"] = 0.6  # 말하는 도중 자막·미리 번역을 더 자주 (예전 기본값만)
                 if version < CONFIG_VERSION and path == CONFIG_PATH:
                     cfg.migrated = True  # 바뀐 설정을 파일에도 써 두게 (main.build_config)
                 data["config_version"] = CONFIG_VERSION

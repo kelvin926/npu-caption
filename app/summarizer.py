@@ -618,10 +618,11 @@ def clean_title(text: str) -> str:
 
 
 class Summarizer:
-    def __init__(self, cfg: Config, glossary=None):
+    def __init__(self, cfg: Config, glossary=None, device: str | None = None):
         self.cfg = cfg
         self.glossary = glossary
-        self.llm = get_llm(cfg.summary_model, cfg.summary_device, 4096)
+        self.device = device or cfg.summary_device
+        self.llm = get_llm(cfg.summary_model, self.device, 4096)
 
     def summarize(
         self,

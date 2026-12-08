@@ -203,6 +203,7 @@ class Pipeline:
         self._closed: dict[str, int] = {}  # 입력별 마지막으로 끝난(확정·버림) 문장 id — 늦게 온 중간 결과 무시
         self._mt_using = None  # 번역 스레드가 지금 쓰는 번역기 (엔진을 바꿀 때 다 쓸 때까지 기다린다)
         self.mt_fell_back = False  # 외장 GPU 를 못 써서 NPU 로 대신 번역하는 중 (설정은 그대로 둠)
+        self.summary_device: str | None = None  # 지금 요약이 도는 장치 (화면이 정한다. 없으면 설정 값)
         self._mt_fails = 0
         self._retry_jobs: list[_MTJob] = []  # 외장 GPU 엔진이 죽어 못 한 확정 번역 (새 엔진으로 다시)
         self._last_slow_preview = 0.0
@@ -717,7 +718,7 @@ class Pipeline:
         """요약(SummaryWorker)이 잠시 멈춰야 하는가: 번역 중이거나, 같은 장치에서 음성 인식 중일 때."""
         if self.translation_busy() and self._mt_shares_memory():
             return True  # 외장 GPU 번역은 요약과 메모리를 다투지 않으므로 기다리지 않는다
-        same_device = self.cfg.stt_device.upper() == self.cfg.summary_device.upper()
+        same_device = self.cfg.stt_device.upper() == (self.summary_device or self.cfg.summary_device).upper()
         return same_device and (self._busy_stt or not self._stt_q.empty())
 
     def _take_backlog(self, job: _MTJob) -> _MTJob:

@@ -1461,6 +1461,30 @@ class AppCaptureChoiceTest(unittest.TestCase):
 
 
 
+class SpeakerTagHallucinationTest(unittest.TestCase):
+    """12-08 Teams 회의에서 나온 지어낸 화자 이름표 ('VLADIMIR …', 번역에 '블라디미르 …' 로 따라감)."""
+
+    def test_made_up_speaker_tags_are_removed(self):
+        from app.stt import caps_gibberish, seeded_by_hint, strip_speaker_tag
+
+        self.assertEqual(strip_speaker_tag("VLADIMIR GORGESEN, MD, Thank you."), "Thank you.")
+        self.assertEqual(strip_speaker_tag("VLADIMIR GORGESON, Ph.D.: That's what I got from the comments."),
+                         "That's what I got from the comments.")
+        self.assertEqual(strip_speaker_tag("VLADIMIR GARCIA, You mean recently?"), "You mean recently?")
+        self.assertEqual(strip_speaker_tag("VLADIMIR GLAZERWALTZOVIC."), "")
+        # 진짜 말은 그대로: 약어 하나, 보통 문장, 고유명사가 든 문장
+        self.assertEqual(strip_speaker_tag("VLA, the model we use, runs at 10 Hz."),
+                         "VLA, the model we use, runs at 10 Hz.")
+        self.assertEqual(strip_speaker_tag("OK, so let's start."), "OK, so let's start.")
+        self.assertEqual(strip_speaker_tag("We tested it on CARLA and Bench2Drive."),
+                         "We tested it on CARLA and Bench2Drive.")
+        self.assertTrue(caps_gibberish("VLADIMIR GLAZERJANI, PROSECKER, RANGANI, PROSECKER, RANGANI, PROSECKER"))
+        self.assertFalse(caps_gibberish("We compared CARLA, LIDAR and NUSCENES results today with the team", 
+                                        {"CARLA", "LIDAR"}))
+        self.assertTrue(seeded_by_hint("VLADIMIR said so", "Glossary: VLA, SimLingo, LinkVLA, CARLA"))
+        self.assertFalse(seeded_by_hint("The VLA model works", "Glossary: VLA, SimLingo, LinkVLA, CARLA"))
+
+
 class SummaryTimestampTest(unittest.TestCase):
     def test_parenthesised_times_become_clickable(self):
         from app.summarizer import clean_summary
