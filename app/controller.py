@@ -699,14 +699,18 @@ class App:
 
     def _sync_mt_menu(self) -> None:
         nv = self._mt_is_nvidia()
-        for a, want in ((self.a_mt_npu, not nv), (self.a_mt_nv, nv)):
+        t = self.pipe.translator
+        dev = (getattr(t, "device", None) or self.cfg.mt_device or "").upper()
+        if self.a_mt_npu.actionGroup() is not None:
+            self.a_mt_npu.actionGroup().setExclusionPolicy(QActionGroup.ExclusionPolicy.ExclusiveOptional)
+        for a, want in ((self.a_mt_npu, dev == "NPU"), (self.a_mt_nv, nv)):  # 내장 GPU·CPU 면 둘 다 안 고름
             a.blockSignals(True)
             a.setChecked(want)
             a.blockSignals(False)
         self.a_mt_npu.setEnabled(self.cfg.mt_enabled and not self._mt_switching)
         self.a_mt_nv.setEnabled(self.cfg.mt_enabled and not self._mt_switching)
-        self.overlay.device_label = ("" if not self.cfg.mt_enabled else
-                                     "바꾸는 중…" if self._mt_switching else "5070" if nv else "NPU")
+        short = "5070" if nv else {"NPU": "NPU", "CPU": "CPU"}.get(dev, "내장 GPU" if dev.startswith("GPU") else dev)
+        self.overlay.device_label = ("" if not self.cfg.mt_enabled else "바꾸는 중…" if self._mt_switching else short)
         self.overlay.update()
         self._refresh_engines()
 
@@ -740,8 +744,11 @@ class App:
             self._sync_mt_menu()
             return
         if is_nvidia(dev) and missing(self.cfg):
-            QMessageBox.information(self.panel if self.panel.isVisible() else None, "번역 장치",
-                                    f"{missing(self.cfg)}.\n설치 폴더에서 setup.ps1 -DGpu 를 실행하면 준비됩니다.")
+            QMessageBox.information(
+                self.panel if self.panel.isVisible() else None, "번역 장치",
+                f"{missing(self.cfg)}.\n\nNVIDIA 그래픽카드가 있는 PC 에서만 쓸 수 있습니다. 프로그램 폴더에서 PowerShell 로\n"
+                "    powershell -ExecutionPolicy Bypass -File setup.ps1 -DGpu\n"
+                "를 실행하면 준비됩니다 (엔진 약 36MB + 번역 모델 변환, 디스크 20~35GB, 30분 안팎).")
             self._sync_mt_menu()
             return
         if not fallback:  # 고장으로 잠시 NPU 로 대신할 때는 사용자가 고른 장치(설정)를 그대로 둔다
