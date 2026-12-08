@@ -315,6 +315,22 @@ class Session:
             self.notes_path.write_text("\n".join(out), encoding="utf-8")
             return self.notes_path
 
+    def display_rows(self) -> list[tuple[float, str, "Entry"]]:
+        """화면용 줄: (시작 시각, 원문, 대표 문장). 뒤 문장과 합쳐 번역한 앞 조각들은 그 문장 줄에 원문을 이어 붙인다
+        (따로 보이면 앞 조각에 번역이 없어 보인다). 번역·화자는 대표(합쳐진 뒤) 문장 것."""
+        rows: list[tuple[float, str, Entry]] = []
+        pending: dict[int, list[Entry]] = {}
+        for e in self.ordered_entries():
+            if e.merged_into is not None and e.merged_into in self.entries:
+                pending.setdefault(e.merged_into, []).append(e)
+                continue
+            parts = pending.pop(e.id, []) + [e]
+            rows.append((parts[0].t0, " ".join(p.text for p in parts if p.text).strip(), e))
+        for parts in pending.values():  # 합칠 대상이 아직 오지 않은 조각 (기록 중)
+            rows.extend((p.t0, p.text, p) for p in parts)
+        rows.sort(key=lambda r: (r[0], r[2].id))
+        return rows
+
     def lines_for_export(self) -> list[dict]:
         """내보내기용 줄: 합쳐 번역한 조각들은 한 줄로 (시작은 첫 조각, 원문은 이어 붙임)."""
         rows: list[dict] = []

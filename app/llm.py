@@ -111,6 +111,13 @@ def get_llm(model: str, device: str, max_prompt_len: int = 1024, extra_props: di
         return _registry[key]
 
 
+def forget_llm(llm) -> None:
+    """다음 get_llm 이 이 모델을 다시 주지 않게 목록에서만 뺀다 (곧 내릴 모델: 바로 다시 켜도 새로 올리게)."""
+    with _registry_lock:
+        for key in [k for k, v in _registry.items() if v is llm]:
+            del _registry[key]
+
+
 def release_llm(llm: LLM) -> None:
     """모델을 내린다 (메모리·장치를 놓아 준다). 진행 중인 생성이 있으면 끝날 때까지 기다린다.
     다른 곳(예: 같은 모델·장치를 함께 쓰는 번역과 요약)이 아직 붙잡고 있으면 그쪽이 놓을 때 사라진다."""

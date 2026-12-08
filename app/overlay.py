@@ -696,12 +696,15 @@ class CaptionOverlay(QWidget):
         p.drawText(QRect(rect.right() + 10, rect.top(), 200, h), Qt.AlignmentFlag.AlignVCenter, hint)
         self._buttons.append(("start", rect, "녹음과 받아 적기를 시작합니다"))
 
-    def _draw_buttons(self, p: QPainter, right: int, top: int, h: int, font: QFont) -> int:
+    def _draw_buttons(self, p: QPainter, right: int, top: int, h: int, font: QFont,
+                      only: tuple[str, ...] | None = None) -> int:
         """머리줄 오른쪽에 조절 단추들을 그리고, 가장 왼쪽 단추의 x 를 돌려준다."""
         fm = QFontMetrics(font)
         items = [
             ("menu", "⋯", "메뉴 (오른쪽 클릭과 같음)"),
         ]
+        if self.idle:
+            items.insert(0, ("start", "● 기록 시작", "녹음과 받아 적기를 시작합니다"))
         if self.device_label:
             warn = " · 번역이 밀립니다" if self.lag else ""
             items.append(("device", f"번역 {self.device_label}",
@@ -714,6 +717,8 @@ class CaptionOverlay(QWidget):
             ("bigger", "가+", "글자 크게 (Ctrl+휠)"),
             ("smaller", "가−", "글자 작게 (Ctrl+휠)"),
         ]
+        if only is not None:
+            items = [it for it in items if it[0] in only]
         self._buttons = []
         x = right
         mouse = self.mapFromGlobal(QCursor.pos())
@@ -724,6 +729,8 @@ class CaptionOverlay(QWidget):
             hot = rect.contains(mouse)
             p.setPen(Qt.PenStyle.NoPen)
             bg = QColor(70, 76, 92, 225) if hot else QColor(28, 31, 38, 190)
+            if key == "start":
+                bg = QColor(59, 116, 240, 245) if hot else QColor(37, 99, 235, 225)
             if key == "device" and self.lag:
                 bg = LAG_COLORS[self.lag].darker(160 if not hot else 120)
             p.setBrush(bg)
@@ -779,6 +786,10 @@ class CaptionOverlay(QWidget):
             status += f"   ·   클릭 통과 중 ({self.cfg.hotkey_click_through.upper()} 로 해제)"
         if self._hover and not self.click_through:
             right_end = self._draw_buttons(p, inner.right(), inner.top(), hh, hfont)
+        elif self.idle and not self.click_through and self.rows:
+            # 기록이 끝난 뒤(자막이 남아 있을 때)에도 머리줄 오른쪽에서 바로 새 기록을 시작할 수 있게
+            self._buttons = []
+            right_end = self._draw_buttons(p, inner.right(), inner.top(), hh, hfont, only=("start",))
         else:
             self._buttons = []
             stats = self.stats_text if self.cfg.overlay_show_stats else ""

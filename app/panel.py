@@ -270,7 +270,7 @@ class NotePanel(QWidget):
         self.btn_pause.setVisible(live)
         self.btn_end.setVisible(live)
         self.btn_new.setVisible(mode in ("ended", "idle"))
-        self.btn_new.setText("● 기록 시작" if mode == "idle" else "새 기록 시작")
+        self.btn_new.setText("● 기록 시작")  # 자막 창·메뉴와 같은 말
         self.btn_star.setVisible(live)
         self.btn_summary.setText("지금 요약" if live else "요약 다시 만들기")
         self.btn_summary.setVisible(mode != "idle")
@@ -393,8 +393,8 @@ class NotePanel(QWidget):
         hits = 0
         multi = self.session.multi_people()
         names = self.session.speaker_names
-        for e in self.session.ordered_entries():
-            if pat is not None and not (pat.search(e.text) or pat.search(e.ko or "")):
+        for t0, text, e in self.session.display_rows():
+            if pat is not None and not (pat.search(text) or pat.search(e.ko or "")):
                 continue
             hits += 1
             who = html.escape(self.session.who(e, multi))
@@ -408,9 +408,9 @@ class NotePanel(QWidget):
                 who_html = f"<span style='color:#8a93a3;font-size:12px'>{who}</span>"
             parts.append(
                 f"<p style='margin:0 0 9px 0'>"
-                f"<a href='t:{e.t0}' style='color:#7aa2f7;text-decoration:none'>{fmt_ts(e.t0)}</a>"
+                f"<a href='t:{t0}' style='color:#7aa2f7;text-decoration:none'>{fmt_ts(t0)}</a>"
                 f"&nbsp;{who_html}<br>"
-                f"<span style='color:#c5ccd6'>{mark(e.text)}</span>"
+                f"<span style='color:#c5ccd6'>{mark(text)}</span>"
                 + (f"<br><span style='color:#ffffff;font-size:14px'>{mark(e.ko)}</span>" if e.ko else "")
                 + "</p>"
             )
@@ -468,13 +468,13 @@ class NotePanel(QWidget):
     def _recent_html(self, n: int) -> str:
         if self.session is None:
             return ""
-        entries = [e for e in self.session.ordered_entries() if e.text][-n:]
-        if not entries:
+        rows = [r for r in self.session.display_rows() if r[1]][-n:]
+        if not rows:
             return ""
         out = ["<p style='color:#6b7385;font-size:12px;margin-top:10px'>최근 받아 적은 내용</p>"]
-        for e in entries:
-            out.append(f"<p style='margin:0 0 7px 0'><a href='t:{e.t0}' style='color:#7aa2f7;text-decoration:none'>"
-                       f"{fmt_ts(e.t0)}</a>&nbsp;<span style='color:#aeb7c6'>{html.escape(e.text)}</span>"
+        for t0, text, e in rows:
+            out.append(f"<p style='margin:0 0 7px 0'><a href='t:{t0}' style='color:#7aa2f7;text-decoration:none'>"
+                       f"{fmt_ts(t0)}</a>&nbsp;<span style='color:#aeb7c6'>{html.escape(text)}</span>"
                        + (f"<br><span style='color:#e6e9ef'>{html.escape(e.ko)}</span>" if e.ko else "") + "</p>")
         return "".join(out)
 

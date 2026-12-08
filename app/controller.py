@@ -87,7 +87,13 @@ class App:
         self.history_win = None  # 기록 검색 창
         self.mt_paused = False
         self._summary_loading = False  # 요약 모델을 올리는 중 (요약 켜기)
+        self._summary_load_failed = False  # 시작할 때 요약 모델을 올리지 못함
+        self._summary_deferred: bool | None = None  # 기록 정리 중에 바꾼 요약 켜기/끄기 (정리가 끝나면 적용)
+        self._unload_thread: threading.Thread | None = None
         self._mt_switching = False  # 번역 장치를 바꾸는 중
+        self._quitting = False
+        self._closing_duration = 0.0
+        self._bridges: list = []  # 요약 다시 만들기용 통로 (끝날 때까지 붙잡아 둔다)
 
         self.pipe = Pipeline(cfg, Events(
             status=self.b.status.emit, error=self.b.error.emit, partial=self.b.partial.emit,
@@ -106,6 +112,7 @@ class App:
         self._build_menu()
         self.panel = NotePanel(None, "idle", clock=self._memo_clock, menu=self.menu)
         self.panel.btn_new.setEnabled(False)  # 모델 준비가 끝나면
+        self.panel.set_summary_enabled(cfg.summary_enabled, loading=cfg.summary_enabled)
         self.panel.next_summary_in = self._next_summary_in
         if cfg.panel_always_on_top:
             self.panel.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
@@ -132,18 +139,24 @@ class App:
     def _load(self) -> None:
         try:
             self.pipe.load_models()
+        except Exception as e:  # noqa: BLE001
+            import traceback
+
+            traceback.print_exc()
+            self.b.load_failed.emit(f"시작 실패: {e}")
+            return
+        try:
             if self.cfg.summary_enabled:
                 from .summarizer import Summarizer
 
                 self.b.status.emit(f"요약 모델 준비 중… ({self.cfg.summary_device})")
                 self.summarizer = Summarizer(self.cfg, self.glossary)
                 self.summary = self._new_summary_worker(self.summarizer)
-            self.b.loaded.emit()
-        except Exception as e:  # noqa: BLE001
-            import traceback
-
-            traceback.print_exc()
-            self.b.load_failed.emit(f"시작 실패: {e}")
+        except Exception as e:  # noqa: BLE001  요약이 안 돼도 자막·번역은 쓸 수 있게
+            self.summarizer = self.summary = None
+            self._summary_load_failed = True
+            self.b.error.emit(f"요약 모델을 올리지 못해 요약 없이 시작합니다: {e}")
+        self.b.loaded.emit()
 
     def _new_summary_worker(self, summarizer):
         from .summarizer import SummaryWorker
@@ -162,6 +175,16 @@ class App:
         self.panel.btn_new.setEnabled(True)
         self.panel.set_summary_enabled(self.summary is not None)
         self._sync_mt_menu()
+        self._sync_actions()
+        # 준비하는 동안 바꾼 것 맞추기: 요약 켜기/끄기, 번역 장치
+        # (요약 모델이 실패했거나, 외장 GPU 를 못 써서 NPU 로 대신한 때는 다시 시도하지 않는다)
+        want_summary = self.cfg.summary_enabled and not self._summary_load_failed
+        if want_summary != (self.summary is not None):
+            self._set_summary_enabled(want_summary, announce=False, save=False)
+        t = self.pipe.translator
+        dev_now = (getattr(t, "device", "") or "").upper() if t is not None else ""
+        if t is not None and not self.pipe.mt_fell_back and dev_now != (self.cfg.mt_device or "").upper():
+            self._set_mt_device(self.cfg.mt_device, couple_summary=False)
         if self.cfg.auto_start or self.args.file:
             self.start_session()
         else:
@@ -270,38 +293,56 @@ class App:
         self.closing = s
         self.panel.set_mode("ended")
         self.panel.set_status("기록을 정리하는 중입니다 (남은 인식·번역과 마지막 요약)…")
-        self.overlay.set_status("기록 종료 · 정리 중…", "paused")
+        self.overlay.set_status("기록 종료 · 정리 중… (남은 번역과 마지막 요약)", "paused")
         for sp in list(self.pipe.sources):
             self.pipe.detach_source(sp)
         self.system_source = None
         self._refresh_session_action()
         self._refresh_tray()
         duration = self.pipe.clock()
+        self._closing_duration = duration
         self.finishing = True
         self.panel.btn_new.setEnabled(False)
+        self._sync_actions()
+        self._refresh_tray()
+        # 정리하는 동안 쓸 요약기는 지금 것으로 고정 (그사이 요약을 꺼도 정리가 끝난 뒤에 내린다)
+        worker, summarizer = self.summary, self.summarizer
+        self._finishing_worker = worker
 
         def finish():
-            self.pipe.wait_idle(30 if final_summary else 3)
-            # 파이프라인이 마지막으로 보낸 결과(번역 등)가 화면 스레드에서 세션에 반영될 때까지 기다린다
-            if threading.current_thread() is threading.main_thread():
-                self.qapp.processEvents()
-            else:
-                ev = threading.Event()
-                self.b.sync.emit(ev)
-                ev.wait(5.0)
-            if self.recorder is not None:
-                self.recorder.close()
-                self.pipe.recorder = None
-                self.recorder = None
-            if self.summary is not None:
-                self.summary.stop(abort=not final_summary)
-                if final_summary and (s.entries or s.memo_lines()):
-                    self.summary.session = s
-                    self.summary.run_once(final=True, at=duration)
-                    self._auto_title(s)
-            s.finish(duration)
-            path = s.export_markdown()
-            self.b.session_closed.emit(str(path))
+            path = None
+            try:
+                self.pipe.wait_idle(30 if final_summary else 3)
+                # 파이프라인이 마지막으로 보낸 결과(번역 등)가 화면 스레드에서 세션에 반영될 때까지 기다린다
+                if threading.current_thread() is threading.main_thread():
+                    self.qapp.processEvents()
+                elif not self._quitting:
+                    ev = threading.Event()
+                    self.b.sync.emit(ev)
+                    ev.wait(5.0)
+                if self.recorder is not None:
+                    self.recorder.close()
+                    self.pipe.recorder = None
+                    self.recorder = None
+                if worker is not None:
+                    worker.stop(abort=not final_summary or self._quitting)
+                    if final_summary and not self._quitting and not worker._abort and (s.entries or s.memo_lines()):
+                        worker.session = s
+                        worker.run_once(final=True, at=duration)
+                        if not self._quitting:
+                            self._auto_title(s, summarizer)
+            except Exception as e:  # noqa: BLE001  무엇이 실패해도 기록은 저장하고 '정리 중' 을 끝낸다
+                import traceback
+
+                traceback.print_exc()
+                self.b.error.emit(f"기록을 정리하다 오류가 났습니다 (기록은 저장합니다): {e}")
+            finally:
+                try:
+                    s.finish(duration)
+                    path = s.export_markdown()
+                except Exception as e:  # noqa: BLE001
+                    self.b.error.emit(f"기록을 저장하지 못했습니다: {e}")
+                self.b.session_closed.emit(str(path or s.folder))
 
         if final_summary:
             self._finish_thread = threading.Thread(target=finish, name="finish-session", daemon=True)
@@ -309,9 +350,8 @@ class App:
         else:
             finish()
 
-    def _auto_title(self, s: Session) -> None:
+    def _auto_title(self, s: Session, summ=None) -> None:
         """기록 제목이 기본값(날짜 회의)이면 마지막 요약으로 주제 제목을 붙인다 (지난 기록 목록에서 찾기 쉽게)."""
-        summ = self.summarizer
         if summ is None or not s.summary.strip() or s.title != f"{s.started:%Y-%m-%d %H:%M} 회의":
             return
         try:
@@ -326,6 +366,10 @@ class App:
     def _on_session_closed(self, path: str) -> None:
         self.finishing = False
         self.closing = None
+        self._sync_actions()
+        if self._summary_deferred is not None:  # 정리 중에 누른 요약 켜기/끄기
+            want, self._summary_deferred = self._summary_deferred, None
+            self._set_summary_enabled(want, announce=False)
         self.panel.btn_new.setEnabled(True)
         if self.panel.session is not None:
             self.panel.title.setText(self.panel.session.title)  # 요약으로 붙인 제목
@@ -337,6 +381,8 @@ class App:
                               QSystemTrayIcon.MessageIcon.Information, 4000)
 
     def _set_live_status(self) -> None:
+        if self.session is None:  # 늦게 도착한 타이머: 기록이 끝났으면 '듣는 중' 으로 되돌리지 않는다
+            return
         name = self._source_desc()
         mic = " + 마이크" if "me" in self.pipe.sources else ""
         lang = LANGUAGES.get(self.cfg.source_language, self.cfg.source_language).split(" ")[0]
@@ -398,13 +444,15 @@ class App:
         if self.session is not None:
             state = "paused" if self.paused else "rec"
         else:
-            state = "idle"
+            state = "finishing" if self.finishing else "idle"
         mt = self._mt_label() if self.loaded else "준비 중"
-        tip = {"rec": "기록 중", "paused": "일시정지", "idle": "대기 (녹음하지 않음)"}[state]
+        tip = {"rec": "기록 중", "paused": "일시정지", "finishing": "기록 정리 중 (녹음은 멈춤)",
+               "idle": "대기 (녹음하지 않음)"}[state]
         self.tray.setToolTip(f"NPU 실시간 자막 · {tip} · 번역 {mt}")
         if state != self._tray_state:
             self._tray_state = state
-            icon = {"rec": self.icon_rec, "paused": self.icon_paused}.get(state, self.icon)
+            icon = {"rec": self.icon_rec, "paused": self.icon_paused, "finishing": self.icon_paused}.get(state,
+                                                                                                        self.icon)
             self.tray.setIcon(icon)
             self.panel.setWindowIcon(icon)
 
@@ -468,7 +516,18 @@ class App:
         print(f"[오류] {msg}", file=sys.stderr, flush=True)
         self.overlay.set_status(msg, "error")
         self.panel.set_status(msg)
-        QTimer.singleShot(6000, lambda: self._set_live_status() if self.session and self.overlay.state == "error" else None)
+        QTimer.singleShot(6000, self._restore_status_after_error)
+
+    def _restore_status_after_error(self) -> None:
+        """오류 문구를 6초 뒤 원래 상태 문구로 (기록 중 / 대기 / 정리 중)."""
+        if self.overlay.state != "error":
+            return
+        if self.session is not None:
+            self._set_live_status()
+        elif self.finishing:
+            self.overlay.set_status("기록 종료 · 정리 중…", "paused")
+        elif self.loaded:
+            self._show_idle()
 
     def _on_capture_status(self, msg: str) -> None:
         self.panel.set_status(msg)
@@ -512,15 +571,20 @@ class App:
         QTimer.singleShot(int(self.cfg.min_silence_ms + 1500), lambda: self.end_session(final_summary=True))
 
     # ================================================================== 요약 켜기/끄기 · 번역 장치
-    def _set_summary_enabled(self, on: bool, announce: bool = True) -> None:
+    def _set_summary_enabled(self, on: bool, announce: bool = True, save: bool = True) -> None:
         """실시간 요약을 켜거나 끈다. 끄면 요약 모델을 내려 내장 GPU·메모리를 비운다 (기록 중에도)."""
-        self.cfg.summary_enabled = on
-        self.cfg.save()
+        if save:
+            self.cfg.summary_enabled = on
+            self.cfg.save()
         self.a_summary.blockSignals(True)
         self.a_summary.setChecked(on)
         self.a_summary.blockSignals(False)
         if not self.loaded:
-            self.panel.set_summary_enabled(on)
+            self.panel.set_summary_enabled(on, loading=on)  # 준비가 끝나면 맞춘다 (_on_loaded)
+            return
+        if self.finishing:  # 마지막 요약을 정리하는 중: 끝난 뒤에 적용 (정리 중인 요약을 끊지 않게)
+            self._summary_deferred = on
+            self.panel.set_status("기록을 정리한 뒤 요약을 " + ("켭니다." if on else "끕니다."))
             return
         if on:
             if self.summary is None and not self._summary_loading:
@@ -530,13 +594,18 @@ class App:
         else:
             w, summ = self.summary, self.summarizer
             self.summary = self.summarizer = None
+            if summ is not None:
+                from .llm import forget_llm
+
+                forget_llm(summ.llm)  # 바로 다시 켜면 내리는 중인 모델이 아니라 새로 올리게
             self.panel.set_summary_enabled(False)
             self.panel.set_summary_busy(False)
             if self.panel.tabs.currentIndex() == 0:
                 self.panel.tabs.setCurrentIndex(1)  # 요약 대신 전체 기록을 보여 준다
             if w is not None or summ is not None:
-                threading.Thread(target=self._unload_summary, args=(w, summ), name="summary-unload",
-                                 daemon=True).start()
+                self._unload_thread = threading.Thread(target=self._unload_summary, args=(w, summ),
+                                                       name="summary-unload", daemon=True)
+                self._unload_thread.start()
         self._refresh_engines()
         if announce:
             self.overlay.toast("실시간 요약 켜는 중…" if on else "실시간 요약 끔 (요약 모델을 내렸습니다)", 2.5)
@@ -544,6 +613,10 @@ class App:
     def _load_summary(self) -> None:
         try:
             from .summarizer import Summarizer
+
+            t = self._unload_thread
+            if t is not None and t.is_alive():
+                t.join(60)  # 내리던 모델이 메모리에서 빠진 뒤에 올린다 (8B 모델 두 개가 함께 올라가지 않게)
 
             self.b.status.emit(f"요약 모델 준비 중… ({self.cfg.summary_device})")
             self.b.summary_loaded.emit(Summarizer(self.cfg, self.glossary))
@@ -586,7 +659,8 @@ class App:
     def _mt_label(self) -> str:
         if not self.cfg.mt_enabled:
             return "꺼짐"
-        return "RTX 5070 (외장 GPU)" if self._mt_is_nvidia() else "NPU"
+        t = self.pipe.translator
+        return self._device_name(getattr(t, "device", None) or self.cfg.mt_device)
 
     def _sync_mt_menu(self) -> None:
         nv = self._mt_is_nvidia()
@@ -610,16 +684,21 @@ class App:
         if not self.loaded:
             self.panel.set_engines("")
             return
+        # 설정 값이 아니라 지금 실제로 올라가 있는 장치 (설정을 바꾸고 다시 시작하기 전에도 맞게)
         t = self.pipe.translator
         mt = "꺼짐" if t is None else f"A.X 4.0 Light · {where(getattr(t, 'device', self.cfg.mt_device))}"
         if self._mt_switching:
             mt += " (바꾸는 중)"
+        summ = self.summarizer
         sm = ("올리는 중" if self._summary_loading else
-              f"Qwen3-8B · {where(self.cfg.summary_device)}" if self.summary is not None else "꺼짐")
-        self.panel.set_engines(f"인식 Whisper · {where(self.cfg.stt_device)}   │   번역 {mt}   │   요약 {sm}")
+              f"Qwen3-8B · {where(getattr(summ.llm, 'device', self.cfg.summary_device))}" if summ is not None
+              else "꺼짐")
+        stt_dev = getattr(self.pipe.stt, "device", None) or self.cfg.stt_device
+        self.panel.set_engines(f"인식 Whisper · {where(stt_dev)}   │   번역 {mt}   │   요약 {sm}")
 
-    def _set_mt_device(self, dev: str) -> None:
-        """번역 장치를 바꾼다 (기록 중에도). 외장 GPU 로 번역할 때만 내장 GPU 로 실시간 요약을 켠다."""
+    def _set_mt_device(self, dev: str, couple_summary: bool = True) -> None:
+        """번역 장치를 바꾼다 (기록 중에도). couple_summary 면 외장 GPU 로 번역할 때만 내장 GPU 로 요약을 켠다
+        (메뉴에서 고를 때. 설정 창에서 요약 켜기/끄기를 함께 정했으면 그것을 따른다)."""
         from .gpu_llm import is_nvidia, missing
 
         if self._mt_switching:
@@ -633,13 +712,14 @@ class App:
         self.cfg.mt_device = dev
         self.cfg.save()
         cur = self.pipe.translator
-        if not self.loaded or not self.cfg.mt_enabled or cur is None or \
-                is_nvidia(getattr(cur, "device", "NPU")) == is_nvidia(dev):
+        cur_dev = (getattr(cur, "device", "") or "").upper() if cur is not None else ""
+        if not self.loaded or not self.cfg.mt_enabled or cur is None or cur_dev == dev.upper():
             self._sync_mt_menu()  # 모델을 올리기 전이면 준비할 때 이 장치로 올린다
             return
         self._mt_switching = True
+        self._couple_summary = couple_summary
         self._sync_mt_menu()
-        what = "외장 GPU(RTX 5070)" if is_nvidia(dev) else "NPU"
+        what = self._device_name(dev)
         self.overlay.toast(f"번역 장치를 {what} 로 바꾸는 중… (그동안 번역은 예전 장치로)", 5)
         self.panel.set_status(f"번역 장치를 {what} 로 바꾸는 중…")
         threading.Thread(target=self._switch_mt, args=(dev,), name="mt-switch", daemon=True).start()
@@ -663,14 +743,25 @@ class App:
             self._sync_mt_menu()
             self._on_error(f"번역 장치를 바꾸지 못했습니다: {err}")
             return
+        self.pipe.mt_fell_back = False
         self._sync_mt_menu()
         nv = self._mt_is_nvidia()
-        self.overlay.toast("번역: RTX 5070 (빠름) · 요약: 내장 GPU" if nv else "번역: NPU (절전) · 요약 끔", 3.5)
-        self._set_summary_enabled(nv, announce=False)
+        sm = ""
+        if getattr(self, "_couple_summary", True):
+            self._set_summary_enabled(nv, announce=False)
+            sm = " · 요약: 내장 GPU" if nv else " · 요약 끔"
+        self.overlay.toast(f"번역: {self._device_name(t.device)}{' (빠름)' if nv else ''}{sm}", 3.5)
         if self.session is not None:
             self._set_live_status()
         elif self.loaded and not self.finishing:
             self._show_idle()
+
+    @staticmethod
+    def _device_name(dev: str) -> str:
+        d = (dev or "").upper()
+        if d in ("NVIDIA", "CUDA", "DGPU"):
+            return "RTX 5070 (외장 GPU)"
+        return {"NPU": "NPU", "CPU": "CPU"}.get(d, "내장 GPU" if d.startswith("GPU") else dev)
 
     def _on_mt_failed(self, err: str) -> None:
         """외장 GPU 번역 엔진이 되살려도 계속 실패하면 (그래픽 드라이버 문제 등) NPU 로 바꿔 자막을 이어 간다."""
@@ -696,9 +787,21 @@ class App:
             return
         if self.session is not None:
             self.summary.request_now()
+        elif self.finishing:
+            self.panel.set_status("마지막 요약을 정리하는 중입니다. 끝난 뒤에 다시 만들 수 있습니다.")
         elif self.panel.session is not None and not self.summary.busy:
             s = self.panel.session
-            threading.Thread(target=self._resummarize, args=(s, self.b), daemon=True).start()
+            # 이 기록 전용 통로: 그사이 새 기록을 시작하거나 이 기록을 지우면 노트 창에 섞이지 않게
+            rb = Bridge()
+            mine = (lambda: self.panel.session is s)
+            rb.summary_partial.connect(lambda t: self.panel.set_summary(t) if mine() else None)
+            rb.summary_done.connect(lambda t, dt: (self.panel.set_summary(t, at=s.summary_at) if mine() else None,
+                                                   s.export_markdown()))
+            rb.summary_state.connect(lambda b: self.panel.set_summary_busy(b) if mine() else None)
+            rb.summary_state.connect(lambda b: self._bridges.remove(rb) if not b and rb in self._bridges else None)
+            rb.error.connect(self._on_error)
+            self._bridges.append(rb)
+            threading.Thread(target=self._resummarize, args=(s, rb), daemon=True).start()
 
     def _resummarize(self, s: Session, bridge: Bridge) -> None:
         """끝난 세션이나 지난 기록의 요약을 처음부터 다시 만든다."""
@@ -905,7 +1008,8 @@ class App:
         if apps:
             m.addSeparator()
         for app in apps:
-            label = f"{app['name']} 소리만" + ("  (꺼져 있음 · 켜지면 연결)" if app.get("off") else "") +                 ("  ♪" if app["active"] else "")
+            label = (f"{app['name']} 소리만" + ("  (꺼져 있음 · 켜지면 연결)" if app.get("off") else "")
+                     + ("  ♪" if app["active"] else ""))
             a = QAction(label, m, checkable=True)
             a.setChecked(self.cfg.capture_mode == "app" and self.cfg.capture_app == app["exe"])
             a.triggered.connect(lambda _=False, exe=app["exe"]: self._set_capture("app", exe))
@@ -998,8 +1102,18 @@ class App:
             self.end_session(final_summary=True)
 
     def _refresh_session_action(self) -> None:
-        self.a_session.setText("기록 종료" if self.session is not None else "새 기록 시작")
+        self.a_session.setText("기록 종료" if self.session is not None else "● 기록 시작")
+        self._sync_actions()
 
+    def _sync_actions(self) -> None:
+        """지금 상태에서 할 수 없는 메뉴는 흐리게 (기록 전 ★·일시정지, 정리 중 새 기록 등)."""
+        if not hasattr(self, "a_star"):
+            return
+        live = self.session is not None
+        self.a_session.setEnabled(self.loaded and not self.finishing)
+        self.a_pause.setEnabled(live)
+        self.a_star.setEnabled(live)
+        self.panel.btn_sum_onoff.setEnabled(not self.finishing and not self._summary_loading)
     def _toggle_panel(self) -> None:
         if self.panel.isVisible() and self.panel.isActiveWindow():
             self.panel.hide()
@@ -1164,15 +1278,20 @@ class App:
         win.stop_requested.connect(player.stop)
         rb.play_pos.connect(win.set_play_position)
         rb.play_state.connect(win.set_playing)
-        rb.summary_partial.connect(lambda t: win.set_summary(t))
-        rb.summary_done.connect(lambda t, dt: (win.set_summary(t), s.export_markdown()))
-        rb.summary_state.connect(win.set_summary_busy)
-        rb.error.connect(win.set_status)
+        import shiboken6
+
+        alive = (lambda: shiboken6.isValid(win))  # 요약 다시 만들기 중에 창을 닫아도 오류 없이 (저장은 마친다)
+        rb.summary_partial.connect(lambda t: win.set_summary(t) if alive() else None)
+        rb.summary_done.connect(lambda t, dt: (win.set_summary(t) if alive() else None, s.export_markdown()))
+        rb.summary_state.connect(lambda b: win.set_summary_busy(b) if alive() else None)
+        rb.error.connect(lambda m: win.set_status(m) if alive() else self._on_error(m))
 
         def resummarize():
             if self.summarizer is None:
-                win.set_status("요약 모델이 아직 준비되지 않았거나 꺼져 있습니다.")
+                win.set_status("요약 모델이 꺼져 있습니다. 노트 창의 '요약 켜기' 를 누른 뒤 다시 시도하세요.")
                 return
+            if rb not in self._bridges:  # 창을 닫아도 요약이 끝날 때까지 통로를 붙잡아 둔다
+                self._bridges.append(rb)
             threading.Thread(target=self._resummarize, args=(s, rb), daemon=True).start()
 
         win.summarize_requested.connect(resummarize)
@@ -1186,6 +1305,7 @@ class App:
         win.memo_saved.connect(s.export_markdown)
         win.names_changed.connect(s.export_markdown)
         win._keep = (rb, player)  # 창이 살아 있는 동안 참조 유지
+        rb.summary_state.connect(lambda b: self._bridges.remove(rb) if not b and rb in self._bridges else None)
         win.destroyed.connect(lambda: self.review_windows.remove(win) if win in self.review_windows else None)
         self.review_windows.append(win)
         win.show()
@@ -1254,13 +1374,16 @@ class App:
         self.a_live.blockSignals(True)
         self.a_live.setChecked(self.cfg.mt_live)
         self.a_live.blockSignals(False)
-        from .gpu_llm import is_nvidia
-
-        if old.summary_enabled != self.cfg.summary_enabled:  # 요약 켜기/끄기는 바로
+        summary_changed = old.summary_enabled != self.cfg.summary_enabled
+        if summary_changed:  # 요약 켜기/끄기는 바로
             self._set_summary_enabled(self.cfg.summary_enabled)
-        if is_nvidia(old.mt_device) != is_nvidia(self.cfg.mt_device) and old.mt_enabled and self.cfg.mt_enabled:
+        if (old.mt_device or "").upper() != (self.cfg.mt_device or "").upper() and old.mt_enabled and \
+                self.cfg.mt_enabled:
+            # 번역 장치도 바로 바꾼다. 실패하거나 거절되면 설정 파일도 예전 장치로 남도록 먼저 되돌려 저장
             new_dev, self.cfg.mt_device = self.cfg.mt_device, old.mt_device
-            self._set_mt_device(new_dev)  # 번역 장치(NPU ↔ 외장 GPU)도 바로
+            self.cfg.save()
+            # 이 창에서 요약 켜기/끄기도 정했으면 그것을 따른다 (장치에 맞춰 요약을 바꾸지 않음)
+            self._set_mt_device(new_dev, couple_summary=not summary_changed)
         changed_dev = (old.stt_device, old.summary_device, old.mt_enabled, old.diarize_device) != \
             (self.cfg.stt_device, self.cfg.summary_device, self.cfg.mt_enabled, self.cfg.diarize_device)
         if changed_dev:
@@ -1287,6 +1410,7 @@ class App:
         # 1) 바깥 감시 프로세스: 30초 안에 안 끝나면 끝낸다 (네이티브 코드가 GIL 을 쥐고 멈춰도 동작)
         # 2) 20초 뒤 스스로 끝내는 타이머, 18초 뒤 멈춘 위치(스택)를 logs/last_exit.txt 에 남김
         exit_step("quit: start")
+        self._quitting = True  # 정리 중인 기록은 마지막 요약 없이 바로 저장하게
         start_exit_watchdog(30.0)
         try:
             log = exit_log()
@@ -1315,9 +1439,17 @@ class App:
             self.summary.stop()
         t = self._finish_thread
         if t is not None and t.is_alive():  # 마지막 요약 중에 끄면 요약은 멈추고 저장은 마친다
-            if self.summary is not None:
-                self.summary._abort = True
+            for w in (getattr(self, "_finishing_worker", None), self.summary):
+                if w is not None:
+                    w._abort = True
             t.join(10.0)
+            c = self.closing
+            if t.is_alive() and c is not None:  # 그래도 안 끝났으면 여기서 저장 (요약은 그때까지의 것)
+                try:
+                    c.finish(self._closing_duration)
+                    c.export_markdown()
+                except Exception:
+                    pass
         exit_step("quit: session saved")
         self.pipe.stop()
         try:  # 외장 GPU 번역 엔진을 바로 끝낸다 (작업 개체 덕에 어차피 같이 끝나지만 빨리 GPU 를 놓아 주게)

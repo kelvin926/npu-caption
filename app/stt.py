@@ -118,6 +118,7 @@ class STTResult:
 
 class SpeechRecognizer:
     def __init__(self, cfg: Config, glossary=None):
+        self.device = cfg.stt_device
         self.cfg = cfg
         self.glossary = glossary
         path = model_dir(cfg.stt_model)

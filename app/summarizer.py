@@ -747,6 +747,7 @@ class SummaryWorker:
 
     def start(self) -> None:
         self._stop.clear()
+        self._abort = False
         self._t = threading.Thread(target=self._loop, name="summary", daemon=True)
         self._t.start()
 
@@ -760,7 +761,8 @@ class SummaryWorker:
         self._force.set()
         if self._t is not None:
             self._t.join(timeout=3.0 if abort else 120.0)
-        self._abort = False
+        # _abort 는 여기서 되돌리지 않는다: 기다리는 사이 프로그램을 끄면(_abort=True) 마지막 요약도 건너뛰게
+        # (다음 start() 에서 되돌린다)
 
     def pending_chars(self) -> int:
         if self.session is None:

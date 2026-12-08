@@ -197,6 +197,7 @@ class Pipeline:
         self._levels: dict[str, tuple[float, float]] = {}  # 입력별 (시각, 마지막 조각 소리 크기 dB)
         self._closed: dict[str, int] = {}  # 입력별 마지막으로 끝난(확정·버림) 문장 id — 늦게 온 중간 결과 무시
         self._mt_using = None  # 번역 스레드가 지금 쓰는 번역기 (엔진을 바꿀 때 다 쓸 때까지 기다린다)
+        self.mt_fell_back = False  # 외장 GPU 를 못 써서 NPU 로 대신 번역하는 중 (설정은 그대로 둠)
         self._mt_fails = 0
         self.stt = None
         self.translator = None
@@ -246,6 +247,7 @@ class Pipeline:
                 # 외장 GPU 를 못 쓰면 (엔진·모델이 없거나 그래픽카드가 꺼져 있으면) NPU 로 번역한다
                 self.ev.error(f"외장 GPU 로 번역할 수 없어 NPU 로 번역합니다: {e}")
                 self.translator = Translator(self.cfg, self.glossary, device="NPU", on_status=self.ev.status)
+                self.mt_fell_back = True
             if self.translator.fallback:
                 self.ev.status("번역 모델이 아직 없어 요약 모델로 대신 번역합니다 (setup.ps1 을 다시 실행하세요)")
             else:

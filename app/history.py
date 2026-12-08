@@ -8,8 +8,10 @@
 from __future__ import annotations
 
 import csv
+import json
 import os
 import re
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Callable
@@ -38,6 +40,48 @@ def _size(n: int) -> str:
     return f"{n / 1048576:.0f}MB" if n >= 1048576 else f"{max(1, n // 1024)}KB"
 
 
+@dataclass
+class SessionInfo:
+    """목록에 보일 것만 가볍게 읽은 기록 (전체 대화를 다 읽지 않는다: 기록이 많아도 창이 바로 뜨게)."""
+    folder: Path
+    title: str
+    started: datetime
+    duration: float
+    sentences: int
+    audio_bytes: int
+    has_summary: bool
+    source: str = ""
+
+
+def quick_info(folder: Path) -> SessionInfo | None:
+    try:
+        mp = folder / "meta.json"
+        meta = json.loads(mp.read_text(encoding="utf-8")) if mp.exists() else {}
+        if "started" in meta:
+            started = datetime.fromisoformat(meta["started"])
+        else:
+            started = datetime.fromtimestamp(folder.stat().st_ctime)
+        audio = folder / "audio.wav"
+        audio_bytes = audio.stat().st_size if audio.exists() else 0
+        duration = float(meta.get("duration", 0.0) or 0.0) or max(0.0, (audio_bytes - 44) / 2 / 16000)
+        n = merged = 0
+        tp = folder / "transcript.jsonl"
+        if tp.exists():
+            data = tp.read_bytes()
+            n = data.count(b'"type": "segment"')
+            for line in data.splitlines():
+                if b'"type": "merge"' in line:
+                    try:
+                        merged += len(json.loads(line).get("ids", []))
+                    except ValueError:
+                        pass
+        sp = folder / "summary.md"
+        return SessionInfo(folder, meta.get("title", folder.name), started, duration, max(0, n - merged),
+                           audio_bytes, sp.exists() and sp.stat().st_size > 20, meta.get("source", ""))
+    except (OSError, ValueError, KeyError):
+        return None
+
+
 def session_folders() -> list[Path]:
     if not SESSIONS_DIR.exists():
         return []
@@ -60,7 +104,7 @@ class HistoryWindow(QWidget):
         self.release: Callable[[list[Path]], None] = lambda folders: None
         self._cache: dict[Path, tuple[float, Session]] = {}
         self._rows: list[dict] = []  # 검색 결과
-        self._sessions: list[Session] = []  # 목록에 보이는 기록
+        self._sessions: list[SessionInfo] = []  # 목록에 보이는 기록
 
         root = QVBoxLayout(self)
         root.setContentsMargins(14, 12, 14, 12)
@@ -127,12 +171,7 @@ class HistoryWindow(QWidget):
 
     def refresh(self) -> None:
         """기록 폴더를 다시 읽어 목록을 채운다."""
-        sessions = []
-        for f in session_folders():
-            s = self._load(f)
-            if s is not None:
-                sessions.append(s)
-        self._sessions = sessions
+        self._sessions = [i for i in (quick_info(f) for f in session_folders()) if i is not None]
         self._fill_sessions()
 
     def _fill_sessions(self) -> None:
@@ -144,13 +183,12 @@ class HistoryWindow(QWidget):
         t.setRowCount(len(shown))
         total = 0
         for i, s in enumerate(shown):
-            audio = s.audio_path.stat().st_size if s.audio_path.exists() else 0
+            audio = s.audio_bytes
             total += audio
             keep = self.why_keep(s.folder)
             day = "월화수목금토일"[s.started.weekday()]
             cells = (f"{s.started:%Y-%m-%d} ({day}) {s.started:%H:%M}", s.title + ("  · 기록 중" if keep else ""),
-                     fmt_ts(s.duration), str(sum(1 for e in s.entries.values() if e.text and e.merged_into is None)),
-                     _size(audio), "있음" if s.summary.strip() else "")
+                     fmt_ts(s.duration), str(s.sentences), _size(audio), "있음" if s.has_summary else "")
             for col, val in enumerate(cells):
                 item = QTableWidgetItem(val)
                 item.setData(Qt.ItemDataRole.UserRole, str(s.folder))
@@ -224,9 +262,9 @@ class HistoryWindow(QWidget):
             QMessageBox.information(self, "삭제", blocked[0][1])
             return
         titles = []
+        names = {i.folder: i.title for i in self._sessions}
         for f in targets[:8]:
-            s = self._load(f)
-            titles.append(f"· {s.title if s else f.name}")
+            titles.append(f"· {names.get(f, f.name)}")
         if len(targets) > 8:
             titles.append(f"· … 외 {len(targets) - 8}개")
         extra = f"\n\n(기록 중인 {len(blocked)}개는 빼고 지웁니다)" if blocked else ""

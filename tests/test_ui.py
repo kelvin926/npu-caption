@@ -81,6 +81,23 @@ class HistoryWindowTest(unittest.TestCase):
         self.assertEqual(self.w._rows[0]["folder"], self.a.folder)
 
 
+class DisplayRowsTest(unittest.TestCase):
+    def test_merged_fragment_shown_with_its_sentence(self):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, True)
+        s = Session.new(root=root)
+        s.add_final(11, "Then by doing so, we get the global context of", "en", 47.0, 50.0)
+        s.add_final(13, "the region.", "en", 55.0, 56.0)
+        s.merge([11], 13)
+        s.add_translation(13, "그렇게 하면 지역의 전체 맥락을 얻습니다.")
+        rows = s.display_rows()
+        self.assertEqual(len(rows), 1)  # 앞 조각이 따로 (번역 없이) 보이지 않는다
+        t0, text, e = rows[0]
+        self.assertEqual(t0, 47.0)
+        self.assertEqual(text, "Then by doing so, we get the global context of the region.")
+        self.assertEqual(e.ko, "그렇게 하면 지역의 전체 맥락을 얻습니다.")
+
+
 class PanelIdleTest(unittest.TestCase):
     def test_idle_locks_memo_and_summary_toggle(self):
         from app.panel import NotePanel
