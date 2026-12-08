@@ -247,7 +247,10 @@ class SystemCapture:
 
     - mode "app"   : 지정한 앱(예: zoom.exe)과 그 하위 프로세스 소리만 (프로세스 루프백 INCLUDE)
                      앱이 꺼졌다 다시 켜지면 3초 안에 다시 붙는다.
+                     새 Teams 처럼 앱 단위로 소리가 잡히지 않는 앱(winaudio.NO_PROCESS_LOOPBACK)은 그 앱이 소리를 내는
+                     출력 장치를 통째로 받고, 앱이 장치를 바꾸면(예: 스피커 → 가상 케이블) 따라간다.
     - mode "system": PC 전체 소리, 단 이 프로그램이 내는 소리(녹음 재생)는 제외 (프로세스 루프백 EXCLUDE)
+                     단 새 Teams 가 켜져 있으면 EXCLUDE 에도 Teams 소리가 빠지므로 기본 출력 장치 루프백으로 받는다.
     - 위 방식이 안 되면: 기본 출력 장치 루프백 (LoopbackCapture)
     """
 
@@ -264,6 +267,7 @@ class SystemCapture:
         self._stop = threading.Event()
         self._watch: threading.Thread | None = None
         self._pid: int | None = None
+        self._device: str | None = None  # 장치 루프백으로 받는 중이면 그 장치 id
 
     @property
     def device_name(self) -> str:
@@ -285,11 +289,21 @@ class SystemCapture:
         from . import winaudio
 
         self.excludes_self = False
+        self._device = None
         if self.mode == "app" and self.app_exe and winaudio.is_supported():
-            pid = winaudio.find_app_pid(self.app_exe)
-            name = winaudio.KNOWN_APPS.get(self.app_exe.lower(), self.app_exe)
+            exe = self.app_exe.lower()
+            pid = winaudio.find_app_pid(exe)
+            name = winaudio.KNOWN_APPS.get(exe, self.app_exe)
             if pid is not None:
                 try:
+                    if exe in winaudio.NO_PROCESS_LOOPBACK:
+                        dev_id, dev_name = winaudio.app_output_device(pid)
+                        cap = winaudio.EndpointLoopbackCapture(dev_id, self.on_audio, self.clock,
+                                                               label=f"{name} 소리 ({dev_name})",
+                                                               on_status=self.on_status)
+                        cap.start()
+                        self.inner, self._pid, self._device = cap, pid, dev_id
+                        return
                     cap = winaudio.ProcessLoopbackCapture(pid, False, self.on_audio, self.clock,
                                                           label=f"{name} 소리만", on_status=self.on_status)
                     cap.start()
@@ -299,7 +313,9 @@ class SystemCapture:
                     self.on_status(f"{name} 소리 캡처 실패, 전체 소리로 전환: {e}")
             else:
                 self.on_status(f"{name} 이(가) 실행 중이 아닙니다. 켜지면 자동으로 연결합니다 (그동안 전체 소리)")
-        if winaudio.is_supported():
+        supported = winaudio.is_supported()
+        blind = supported and any(winaudio.find_app_pid(e) is not None for e in winaudio.NO_PROCESS_LOOPBACK)
+        if supported and not blind:
             try:
                 cap = winaudio.ProcessLoopbackCapture(os.getpid(), True, self.on_audio, self.clock,
                                                       label="PC 전체 소리", on_status=self.on_status)
@@ -320,28 +336,48 @@ class SystemCapture:
             self._watch = threading.Thread(target=self._watch_app, name="app-watch", daemon=True)
             self._watch.start()
 
+    def _switch(self) -> None:
+        old = self.inner
+        self._start_inner()
+        self.inner.paused = self._paused
+        if old is not None and old is not self.inner:
+            old.stop()
+        self.on_status(f"입력: {self.device_name}")
+
     def _watch_app(self) -> None:
         import psutil
 
         from . import winaudio
 
-        while not self._stop.wait(3.0):
-            try:
-                alive = self._pid is not None and psutil.pid_exists(self._pid)
-                if alive:
-                    continue
-                pid = winaudio.find_app_pid(self.app_exe)
-                if pid is None or pid == self._pid:
-                    continue
-                # 앱이 (다시) 켜졌다 → 그 앱 소리로 갈아탄다
-                old = self.inner
-                self._start_inner()
-                self.inner.paused = self._paused
-                if old is not None and old is not self.inner:
-                    old.stop()
-                self.on_status(f"입력: {self.device_name}")
-            except Exception as e:  # noqa: BLE001
-                self.on_status(f"앱 감시 오류: {e}")
+        com = False
+        try:
+            import comtypes
+
+            comtypes.CoInitializeEx(comtypes.COINIT_MULTITHREADED)  # 장치·세션 조회 (app_output_device)
+            com = True
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            while not self._stop.wait(3.0):
+                try:
+                    if self._pid is not None and psutil.pid_exists(self._pid):
+                        if self._device is None:
+                            continue
+                        # 앱이 소리 내는 장치를 바꿨으면 (예: 스피커 → CABLE Input) 그 장치로 갈아탄다
+                        now = winaudio.app_output_device(self._pid, active_only=True)
+                        if now is None or now[0] == self._device:
+                            continue
+                    else:
+                        pid = winaudio.find_app_pid(self.app_exe)
+                        if pid is None or pid == self._pid:
+                            continue
+                        # 앱이 (다시) 켜졌다 → 그 앱 소리로 갈아탄다
+                    self._switch()
+                except Exception as e:  # noqa: BLE001
+                    self.on_status(f"앱 감시 오류: {e}")
+        finally:
+            if com:
+                comtypes.CoUninitialize()
 
     def stop(self) -> None:
         self._stop.set()

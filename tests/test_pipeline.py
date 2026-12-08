@@ -1146,5 +1146,87 @@ wheel-legged robot = 휠-다리 로봇
         self.assertEqual(tr._glossary_block(many).count(","), 9)  # 많아도 10개까지
 
 
+class AppCaptureChoiceTest(unittest.TestCase):
+    """앱 소리 받기 방식 고르기 (실제 장치 없이 winaudio 를 가짜로 바꿔 확인)."""
+
+    def setUp(self):
+        from app import audio_io, winaudio
+
+        self.audio_io, self.w = audio_io, winaudio
+        self.saved = {k: getattr(winaudio, k) for k in (
+            "is_supported", "find_app_pid", "app_output_device", "EndpointLoopbackCapture", "ProcessLoopbackCapture")}
+        self.saved_loop = audio_io.LoopbackCapture
+        self.made = []
+        made = self.made
+
+        class Fake:
+            def __init__(self, *a, label="", **k):
+                self.args, self.device_name, self.paused = a, label or "기본 루프백", False
+                made.append(self)
+
+            def start(self):
+                pass
+
+            def stop(self):
+                pass
+
+        class FakeEndpoint(Fake):
+            kind = "장치"
+
+        class FakeProcess(Fake):
+            kind = "프로세스"
+
+        class FakeLoop(Fake):
+            kind = "기본 루프백"
+
+        self.running = {"ms-teams.exe": 500, "zoom.exe": 600}
+        winaudio.is_supported = lambda: True
+        winaudio.find_app_pid = lambda exe: self.running.get(exe.lower())
+        self.device = ("{cable}", "CABLE Input(VB-Audio Virtual Cable)")
+        winaudio.app_output_device = lambda pid, active_only=False: self.device
+        winaudio.EndpointLoopbackCapture = FakeEndpoint
+        winaudio.ProcessLoopbackCapture = FakeProcess
+        audio_io.LoopbackCapture = FakeLoop
+
+    def tearDown(self):
+        for k, v in self.saved.items():
+            setattr(self.w, k, v)
+        self.audio_io.LoopbackCapture = self.saved_loop
+
+    def _cap(self, mode, exe):
+        c = self.audio_io.SystemCapture(mode, exe, lambda y, t: None, lambda: 0.0)
+        c._start_inner()
+        return c
+
+    def test_new_teams_is_taken_from_its_output_device(self):
+        # 새 Teams 는 프로세스 루프백(INCLUDE·EXCLUDE)에 소리가 잡히지 않아 -90 dB 빈 소리만 왔다
+        c = self._cap("app", "ms-teams.exe")
+        self.assertEqual(c.inner.kind, "장치")
+        self.assertEqual(c.inner.args[0], "{cable}")
+        self.assertIn("CABLE Input", c.device_name)
+        self.assertFalse(c.excludes_self)  # 장치 소리 전체라 녹음 재생 소리도 들어온다 → 재생 때 잠시 막는다
+        self.assertEqual(c._device, "{cable}")
+
+    def test_other_apps_still_use_process_capture(self):
+        c = self._cap("app", "zoom.exe")
+        self.assertEqual(c.inner.kind, "프로세스")
+        self.assertTrue(c.excludes_self)
+
+    def test_whole_pc_mode_falls_back_to_device_loopback_while_teams_runs(self):
+        self.assertEqual(self._cap("system", "").inner.kind, "기본 루프백")
+        del self.running["ms-teams.exe"]
+        c = self._cap("system", "")
+        self.assertEqual(c.inner.kind, "프로세스")
+        self.assertTrue(c.excludes_self)
+
+    def test_follows_teams_to_another_device(self):
+        c = self._cap("app", "ms-teams.exe")
+        c._pid = 500
+        self.device = ("{speaker}", "스피커")
+        c._switch()
+        self.assertEqual(c._device, "{speaker}")
+        self.assertIn("스피커", c.device_name)
+
+
 if __name__ == "__main__":
     unittest.main()

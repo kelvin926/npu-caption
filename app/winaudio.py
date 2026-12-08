@@ -517,3 +517,87 @@ def find_app_pid(exe: str) -> int | None:
     if not roots:
         return None
     return max(roots.items(), key=lambda kv: kv[1])[0]
+
+
+# ---------------------------------------------------------------------- 장치 루프백
+# 앱 단위(프로세스 루프백)로는 소리가 잡히지 않는 앱. 새 Teams(26304 빌드, 2026-12 실측)는 회의 소리가
+# INCLUDE(팀즈 트리)·EXCLUDE(PC 전체) 어느 쪽에도 들어오지 않고 -90 dB(1비트) 빈 소리만 왔다.
+# 같은 순간 그 출력 장치의 일반 루프백에는 말소리가 -4 dB 로 들어왔다. 그래서 이 앱들은 '앱이 소리를 내는 장치'를 통째로 받는다.
+NO_PROCESS_LOOPBACK = {"ms-teams.exe"}
+
+
+class EndpointLoopbackCapture(_EventCapture):
+    """출력 장치 하나로 나가는 소리 전체 (일반 WASAPI 루프백). device_id 가 없으면 Windows 기본 출력 장치."""
+
+    _what = "장치 소리 캡처"
+
+    def __init__(self, device_id: str | None, on_audio: Callable[[np.ndarray, float], None],
+                 clock: Callable[[], float], label: str = "", on_status: Callable[[str], None] | None = None):
+        super().__init__(on_audio, clock, on_status)
+        self.device_id = device_id
+        self.device_name = label or "기본 출력 장치 소리"
+
+    def _open(self) -> tuple[IAudioClient, int, int]:
+        from pycaw.api.mmdeviceapi import IMMDeviceEnumerator
+
+        enum = comtypes.CoCreateInstance(CLSID_MMDeviceEnumerator, IMMDeviceEnumerator, comtypes.CLSCTX_INPROC_SERVER)
+        dev = enum.GetDevice(self.device_id) if self.device_id else enum.GetDefaultAudioEndpoint(0, E_CONSOLE)
+        return _initialize(lambda: dev.Activate(byref(IAudioClient._iid_), CLSCTX_ALL, None).QueryInterface(IAudioClient),
+                           AUDCLNT_STREAMFLAGS_LOOPBACK)
+
+
+def _app_session_state(dev, root_pid: int) -> int | None:
+    """출력 장치 dev 에 있는 root_pid 트리(예: ms-teams.exe 와 그 하위)의 오디오 세션 상태 (1 = 소리 내는 중). 없으면 None."""
+    import psutil
+    from pycaw.api.audiopolicy import IAudioSessionControl2, IAudioSessionManager2
+
+    mgr = dev.Activate(IAudioSessionManager2._iid_, CLSCTX_ALL, None).QueryInterface(IAudioSessionManager2)
+    sessions = mgr.GetSessionEnumerator()
+    best = None
+    for k in range(sessions.GetCount()):
+        ctl = sessions.GetSession(k).QueryInterface(IAudioSessionControl2)
+        pid = ctl.GetProcessId()
+        if not pid:
+            continue
+        try:
+            if pid != root_pid and root_process(pid).pid != root_pid:
+                continue
+        except psutil.Error:
+            continue
+        state = 1 if ctl.GetState() == 1 else 0  # 0 쉼, 1 소리 내는 중, 2 끝남
+        best = state if best is None else max(best, state)
+    return best
+
+
+def app_output_device(root_pid: int, active_only: bool = False):
+    """앱이 소리를 내고 있는 출력 장치 (id, 이름). 소리 내는 중인 세션이 있는 장치를 먼저, 없으면 기본 출력 장치.
+
+    active_only 면 소리 내는 중인 세션이 있는 장치만 보고, 없으면 None."""
+    from pycaw.pycaw import AudioUtilities
+
+    en = AudioUtilities.GetDeviceEnumerator()
+    coll = en.EnumAudioEndpoints(0, 1)  # eRender, DEVICE_STATE_ACTIVE
+    found: tuple[str | None, str] | None = None
+    for i in range(coll.GetCount()):
+        dev = coll.Item(i)
+        state = _app_session_state(dev, root_pid)
+        if state is None:
+            continue
+        item = (dev.GetId(), _prop(dev.OpenPropertyStore(0), PKEY_DEVICE_FRIENDLY_NAME) or "출력 장치")
+        if state == 1:
+            return item
+        found = found or item
+    if active_only:
+        return None
+    if found:
+        return found
+    dev = en.GetDefaultAudioEndpoint(0, E_CONSOLE)
+    return dev.GetId(), _prop(dev.OpenPropertyStore(0), PKEY_DEVICE_FRIENDLY_NAME) or "기본 출력 장치"
+
+
+def default_output_device() -> tuple[str, str]:
+    """Windows 기본 출력 장치 (id, 이름)."""
+    from pycaw.pycaw import AudioUtilities
+
+    dev = AudioUtilities.GetDeviceEnumerator().GetDefaultAudioEndpoint(0, E_CONSOLE)
+    return dev.GetId(), _prop(dev.OpenPropertyStore(0), PKEY_DEVICE_FRIENDLY_NAME) or "기본 출력 장치"
