@@ -61,6 +61,9 @@ class App:
         self.qapp = QApplication.instance() or QApplication(sys.argv)
         self.qapp.setQuitOnLastWindowClosed(False)
         self.qapp.setApplicationName("NPU 실시간 자막")
+        from .panel import MENU_STYLE
+
+        self.qapp.setStyleSheet(MENU_STYLE)  # 메뉴·말풍선은 노트 창과 같은 모양
         self.icon = make_icon(cfg.font_family)
         from .icon import PAUSED, REC
 
@@ -528,6 +531,8 @@ class App:
         p.end_requested.connect(self._confirm_end)
         p.new_requested.connect(self.start_session)
         p.summary_toggled.connect(self._set_summary_enabled)
+        p.sound_toggled.connect(lambda on: self.a_sound.setChecked(on))
+        p.set_console_menus(self.m_input, self.m_mt)
         p.history_requested.connect(lambda: self.open_history(0))
         p.names_changed.connect(lambda: self.overlay.set_names(p.session.speaker_names) if p.session else None)
         p.names_changed.connect(lambda: p.session.export_markdown() if p.session and p.mode != "live" else None)
@@ -645,8 +650,8 @@ class App:
                 forget_llm(summ.llm)  # 바로 다시 켜면 내리는 중인 모델이 아니라 새로 올리게
             self.panel.set_summary_enabled(False)
             self.panel.set_summary_busy(False)
-            if self.panel.tabs.currentIndex() == 0:
-                self.panel.tabs.setCurrentIndex(1)  # 요약 대신 전체 기록을 보여 준다
+            if self.panel.tabs.currentIndex() == NotePanel.TAB_SUMMARY:
+                self.panel.tabs.setCurrentIndex(NotePanel.TAB_LOG)  # 요약 대신 기록을 보여 준다
             if w is not None or summ is not None:
                 # 다시 켜면 처음부터가 아니라 끈 자리부터 이어서 (진도는 요약을 멈춘 뒤에 기억한다)
                 self._unload_thread = threading.Thread(target=self._unload_summary, args=(w, summ, self.session),
@@ -748,8 +753,36 @@ class App:
         self.a_mt_nv.setEnabled(self.cfg.mt_enabled and not self._mt_switching)
         short = "5070" if nv else {"NPU": "NPU", "CPU": "CPU"}.get(dev, "내장 GPU" if dev.startswith("GPU") else dev)
         self.overlay.device_label = ("" if not self.cfg.mt_enabled else "바꾸는 중…" if self._mt_switching else short)
+        self._refresh_console()
         self.overlay.update()
         self._refresh_engines()
+
+    def _refresh_console(self) -> None:
+        """노트 창 콘솔: 지금 입력과 번역 장치."""
+        if not hasattr(self, "a_mt_npu"):
+            return
+        nv = self._mt_is_nvidia()
+        if not self.cfg.mt_enabled:
+            device = "꺼짐"
+        elif self._mt_switching:
+            device = "바꾸는 중…"
+        else:
+            label = self._mt_label()
+            device = "RTX 5070 · 빠름" if nv else (f"{label} · 절전" if label == "NPU" else label)
+        self.panel.set_console(self._input_label(), device, fast=nv and not self._mt_switching)
+
+    def _input_label(self) -> str:
+        if self.args.file:
+            return "파일"
+        mode = self.cfg.capture_mode
+        if mode == "mic":
+            return "마이크 (대면)"
+        if mode == "app" and self.cfg.capture_app:
+            from .winaudio import KNOWN_APPS
+
+            exe = self.cfg.capture_app
+            return KNOWN_APPS.get(exe, exe.removesuffix(".exe")) + (" + 내 마이크" if self.cfg.mic_enabled else "")
+        return "PC 소리" + (" + 내 마이크" if self.cfg.mic_enabled else "")
 
     def _refresh_engines(self) -> None:
         """노트 창 한 줄: 어떤 모델이 어느 장치에서 도는지."""
@@ -1168,6 +1201,7 @@ class App:
     def _set_capture(self, mode: str, exe: str) -> None:
         self.cfg.capture_mode, self.cfg.capture_app = mode, exe
         self.cfg.save()
+        self._refresh_console()
         if self.session is not None and not self.args.file:
             self._apply_inputs()
             self.session.source = self._source_desc()
@@ -1177,6 +1211,7 @@ class App:
     def _set_mic(self, on: bool) -> None:
         self.cfg.mic_enabled = on
         self.cfg.save()
+        self._refresh_console()
         if self.session is not None and not self.args.file:
             self._apply_inputs()
             self._set_live_status()
@@ -1407,7 +1442,7 @@ class App:
             win.raise_()
             win.activateWindow()
         if query:
-            win.tabs.setCurrentIndex(1)
+            win.tabs.setCurrentIndex(NotePanel.TAB_LOG)
             win.find.setText(query)
 
     def _open_review_window(self, s: Session) -> NotePanel:
@@ -1694,7 +1729,7 @@ class App:
         win = self.review_windows[-1]
         self.qapp.processEvents()
         win.grab().save(os.path.join(snap_dir, "review_summary.png"))
-        win.tabs.setCurrentIndex(1)
+        win.tabs.setCurrentIndex(NotePanel.TAB_LOG)
         self.qapp.processEvents()
         QTimer.singleShot(500, lambda: win.grab().save(os.path.join(snap_dir, "review_transcript.png")))
 

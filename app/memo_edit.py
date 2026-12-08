@@ -14,10 +14,10 @@ from PySide6.QtWidgets import QPlainTextEdit, QWidget
 
 from .session import MemoLine, fmt_ts
 
-C_TS = QColor(122, 162, 247)
-C_TS_NONE = QColor(90, 96, 110)
-C_GUTTER_BG = QColor(23, 27, 34)  # 메모 칸과 같은 색 (#171b22)
-C_GUTTER_LINE = QColor(35, 42, 54)
+C_TS = QColor(133, 133, 139)  # 시각: 흐린 글자 (노트 창 기록의 시각과 같은 색)
+C_TS_NONE = QColor(74, 74, 78)
+C_GUTTER_BG = QColor(25, 25, 27)  # 메모 칸(카드)과 같은 색 #19191b
+C_GUTTER_LINE = QColor(237, 237, 237, 20)
 
 
 class _Gutter(QWidget):

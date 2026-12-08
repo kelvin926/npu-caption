@@ -24,15 +24,19 @@ from PySide6.QtWidgets import (
 )
 
 from .config import SESSIONS_DIR
-from .panel import STYLE
+from .panel import ACCENT, BG, CARD, LINE, MUTED, RAISED, STYLE, TEXT, TEXT2
 from .session import Session, fmt_ts, move_to_recycle_bin
 
 MAX_RESULTS = 3000
 PERIODS = {"전체 기간": None, "최근 7일": 7, "최근 30일": 30}
-_STYLE = STYLE + ("QTableWidget { background: #171b22; border: 1px solid #232a36; gridline-color: #232a36; } "
-                  "QHeaderView::section { background: #1b2029; color: #aeb7c6; border: none; padding: 4px; } "
-                  "QTableWidget::item:selected { background: #2b4a85; color: #ffffff; } "
-                  "QPushButton#Danger:disabled { background: #1f2430; border-color: #2c3342; color: #5b6372; }")
+_STYLE = STYLE + (
+    f"QTableWidget {{ background: {CARD}; border: 1px solid {LINE}; border-radius: 12px; gridline-color: {LINE}; }} "
+    f"QTableWidget::item {{ padding: 6px 8px; border-bottom: 1px solid {LINE}; }} "
+    f"QHeaderView::section {{ background: {CARD}; color: {MUTED}; border: none; border-bottom: 1px solid {LINE}; "
+    f"padding: 8px; font-weight: 400; }} "
+    f"QTableWidget::item:selected {{ background: {RAISED}; color: {TEXT}; }} "
+    f"QPushButton#Danger:disabled {{ background: {BG}; border-color: {LINE}; color: #5c5c61; }}")
+_ = (ACCENT, TEXT2)
 
 
 def _size(n: int) -> str:

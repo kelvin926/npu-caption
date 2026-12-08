@@ -110,7 +110,7 @@ class PanelIdleTest(unittest.TestCase):
         wanted = []
         p.summary_toggled.connect(wanted.append)
         p.set_summary_enabled(False)
-        self.assertEqual(p.tabs.tabText(0), "요약 (꺼짐)")
+        self.assertEqual(p.tabs.tabText(NotePanel.TAB_SUMMARY), "요약 (꺼짐)")
         self.assertEqual(p.btn_sum_onoff.text(), "요약 켜기")
         p.btn_sum_onoff.click()
         self.assertEqual(wanted, [True])

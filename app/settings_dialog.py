@@ -11,7 +11,7 @@ from PySide6.QtWidgets import (
 from .config import LANGUAGES, Config
 from .overlay import BG_COLORS, BOLD, MODES, OUTLINES, TEXT_COLORS
 from .glossary import Glossary
-from .panel import STYLE
+from .panel import ACCENT, BG, STYLE
 
 DEVICES = ["NPU", "GPU.0", "CPU"]
 MT_DEVICES = ["NPU", "NVIDIA", "GPU.0", "CPU"]  # NVIDIA = 외장 RTX (llama.cpp, app/gpu_llm.py)
@@ -23,9 +23,9 @@ class SettingsDialog(QDialog):
     def __init__(self, cfg: Config, glossary: Glossary, parent=None):
         super().__init__(parent)
         self.setWindowTitle("설정 — NPU 실시간 자막")
-        self.setStyleSheet(STYLE + "QDialog { background: #12151b; } "
-                           "QCheckBox::indicator:checked, QRadioButton::indicator:checked { background: #3b82f6; "
-                           "border: 1px solid #3b82f6; border-radius: 3px; }")
+        self.setStyleSheet(STYLE + f"QDialog {{ background: {BG}; }} "
+                           f"QCheckBox::indicator:checked, QRadioButton::indicator:checked {{ background: {ACCENT}; "
+                           f"border: 1px solid {ACCENT}; border-radius: 3px; }}")
         self.resize(580, 640)
         self.cfg = copy.deepcopy(cfg)
         self.glossary = glossary
