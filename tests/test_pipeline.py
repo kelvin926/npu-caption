@@ -62,6 +62,7 @@ class PipelineFlowTest(unittest.TestCase):
     def make(self, script, diarizer=None, **cfg_kw):
         cfg = Config()
         cfg.diarize = diarizer is not None  # 진짜 목소리 모델은 읽지 않는다 (가짜를 넣을 때만 켠다)
+        cfg.mt_live = False  # 아래 테스트들은 문장 끝을 기다려 묶는 방식 (즉시 번역은 LiveTranslationTest)
         for k, v in cfg_kw.items():
             setattr(cfg, k, v)
         self.finals, self.translations, self.merged, self.partials, self.shown = [], {}, [], [], []
@@ -1144,6 +1145,110 @@ wheel-legged robot = 휠-다리 로봇
         many = " ".join(f"term{i}" for i in range(40))
         tr.glossary = self._load("\n".join(f"term{i}" for i in range(40)))
         self.assertEqual(tr._glossary_block(many).count(","), 9)  # 많아도 10개까지
+
+
+class LiveTranslationTest(PipelineFlowTest.__base__):
+    """즉시 번역 (cfg.mt_live): 문장이 끝나기를 기다리지 않고 받아 적는 대로 번역을 띄운다."""
+
+    make = PipelineFlowTest.make
+
+    def test_sentence_translated_right_away_while_speaking(self):
+        import types
+
+        p = self.make({1: ("That would drive me crazy.", "en")}, mt_live=True)
+        p.segmenters["other"] = types.SimpleNamespace(triggered=True)  # 바로 다음 말을 하는 중이어도
+        p._on_segment(seg(1))
+        time.sleep(0.4)
+        p.wait_idle(3)
+        p.stop()
+        self.assertEqual([t for t, _ in p.translator.jobs], ["That would drive me crazy."])
+        self.assertIn(1, self.translations)
+
+    def test_unfinished_words_get_a_draft_at_once_then_the_full_sentence(self):
+        import types
+
+        p = self.make({
+            1: ("When I first read Animal Farm, I thought it was a", "en"),
+            2: ("book about talking animals.", "en"),
+        }, mt_live=True)
+        p.segmenters["other"] = types.SimpleNamespace(triggered=True)
+        p._on_segment(seg(1))
+        time.sleep(0.5)  # 2.5초를 기다리지 않고 바로 임시 번역
+        self.assertEqual([t for t, _ in p.translator.jobs], ["When I first read Animal Farm, I thought it was a…"])
+        self.assertIn((1, "KO(When I first read Animal Farm, I thought it was a…)"), self.shown)
+        self.assertNotIn(1, self.translations)
+        p.segmenters["other"].triggered = False
+        p._on_segment(seg(2))
+        time.sleep(0.3)
+        p.wait_idle(5)
+        p.stop()
+        self.assertEqual(p.translator.jobs[-1][0],
+                         "When I first read Animal Farm, I thought it was a book about talking animals.")
+        self.assertIn(2, self.translations)
+
+    def test_very_short_sentence_still_waits_a_moment(self):
+        import types
+
+        p = self.make({1: ("Sure.", "en"), 2: ("Let me share my screen now.", "en")}, mt_live=True)
+        p.segmenters["other"] = types.SimpleNamespace(triggered=True)
+        p._on_segment(seg(1))
+        time.sleep(0.3)
+        p.segmenters["other"].triggered = False
+        p._on_segment(seg(2))
+        time.sleep(0.3)
+        p.wait_idle(5)
+        p.stop()
+        self.assertEqual(p.translator.jobs[-1][0], "Sure. Let me share my screen now.")
+        self.assertEqual(self.merged, [([1], 2)])
+
+    def test_partial_results_are_previewed_with_a_fast_translator(self):
+        p = self.make({}, mt_live=True)
+        p.translator.fast = True
+        r = STTResult("So what we found is that the latency", "en", 0.01)
+        p._translate_partial(seg(7, final=False), r)
+        time.sleep(0.4)
+        p.wait_idle(3)
+        self.assertIn((7, "KO(So what we found is that the latency…)"), self.shown)
+        self.assertNotIn(7, self.translations)  # 미리 번역은 확정이 아니다
+        p.translator.fast = False  # NPU 처럼 느린 번역이면 중간 결과는 번역하지 않는다
+        n = len(p.translator.jobs)
+        p._translate_partial(seg(8, final=False), STTResult("and then the planner takes over", "en", 0.01))
+        time.sleep(0.3)
+        p.stop()
+        self.assertEqual(len(p.translator.jobs), n)
+
+    def test_preview_is_dropped_once_the_sentence_is_final(self):
+        p = self.make({}, mt_live=True)
+        p.translator.fast = True
+        p._live_partial["other"] = (7, "something newer")  # 그사이 더 새 중간 결과가 왔다
+        from app.pipeline import _MTJob
+
+        p._translate_draft(_MTJob([7], "So what we found…", "other", draft=True, partial=True))
+        p.stop()
+        self.assertEqual(p.translator.jobs, [])
+
+    def test_summary_does_not_wait_for_translation_on_the_external_gpu(self):
+        cfg = Config()
+        p = Pipeline(cfg, Events())
+        p._busy_mt = True
+        self.assertTrue(p.summary_should_wait())  # NPU 번역은 요약과 메모리를 나눠 쓴다
+        p.translator = types_ns(device="NVIDIA", fast=True)
+        self.assertFalse(p.summary_should_wait())
+
+    def test_switching_translator_closes_the_old_one(self):
+        p = Pipeline(Config(), Events())
+        closed = []
+        old = types_ns(device="NPU", close=lambda: closed.append("old"))
+        p.translator = old
+        p.set_translator(types_ns(device="NVIDIA", fast=True))
+        self.assertEqual(closed, ["old"])
+        self.assertEqual(p.translator.device, "NVIDIA")
+
+
+def types_ns(**kw):
+    import types
+
+    return types.SimpleNamespace(**kw)
 
 
 class AppCaptureChoiceTest(unittest.TestCase):

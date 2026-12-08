@@ -6,7 +6,8 @@ import time
 from typing import Callable, Sequence
 
 from .config import LANGUAGES, Config, model_dir
-from .llm import get_llm
+from .gpu_llm import is_nvidia
+from .llm import get_llm, release_llm
 
 # 지시문은 짧게, 사용자 차례에는 원문만 (A.X 4.0 모델 카드의 번역 예시와 같은 꼴).
 # 실제 강연 40문장으로 비교해 보니, 규칙을 길게 적고 앞 문장을 <context> 로 함께 넘기던 방식은
@@ -129,22 +130,39 @@ class Translator:
     # 앞 문장을 참고로 함께 넘길지. 넘기면 7~8B 모델이 앞 문장까지 다시 번역하는 일이 잦아 기본은 끈다.
     use_context = False
 
-    def __init__(self, cfg: Config, glossary=None):
+    def __init__(self, cfg: Config, glossary=None, device: str | None = None,
+                 on_status: Callable[[str], None] = lambda m: None):
         self.cfg = cfg
         self.glossary = glossary
         model = cfg.mt_model
         self.fallback = False
-        if not model_dir(model).exists() and model_dir(cfg.summary_model).exists():
-            # 번역 모델을 아직 변환하지 않았으면 (setup.ps1 이 끝나기 전 등) 요약 모델로 대신 번역한다
-            model, self.fallback = cfg.summary_model, True
-        self.llm = get_llm(model, cfg.mt_device, MAX_PROMPT_TOKENS, NPU_PROPS
-                           if cfg.mt_device.upper().startswith("NPU") else None)
+        self.device = device or cfg.mt_device
+        if is_nvidia(self.device):
+            # 외장 NVIDIA: 같은 모델의 GGUF 를 llama.cpp 로 (문장당 0.2초 안팎)
+            from .gpu_llm import GpuLLM
+
+            self.llm = GpuLLM(cfg, on_status=on_status)
+        else:
+            if not model_dir(model).exists() and model_dir(cfg.summary_model).exists():
+                # 번역 모델을 아직 변환하지 않았으면 (setup.ps1 이 끝나기 전 등) 요약 모델로 대신 번역한다
+                model, self.fallback = cfg.summary_model, True
+            self.llm = get_llm(model, self.device, MAX_PROMPT_TOKENS, NPU_PROPS
+                               if self.device.upper().startswith("NPU") else None)
+        # 번역이 충분히 빨라서 말하는 도중(중간 결과)에도 미리 번역해 보여 줄 수 있는가
+        self.fast = bool(getattr(self.llm, "fast", False))
         korean = cfg.target_language == "한국어"
         # 원문 언어 이름 ("영어", "일본어" …). 자동 감지면 "외국어".
         self.src_name = LANGUAGES.get(cfg.source_language, "외국어") if cfg.source_language not in ("auto", "ko") \
             else "외국어"
         self.system = (_SYSTEM_KO.replace("영어", self.src_name) if korean
                        else _SYSTEM.format(target=cfg.target_language))
+
+    def close(self) -> None:
+        """번역 엔진을 내린다 (장치를 바꿀 때): 외장 GPU 엔진은 끝내고, NPU 모델은 메모리에서 뺀다."""
+        if hasattr(self.llm, "close"):
+            self.llm.close()
+        else:
+            release_llm(self.llm)
 
     def _system(self) -> str:
         """지시문 + 설정의 '번역 지시 추가' (설정 창에서 바꾸면 다음 문장부터 바로 반영)."""

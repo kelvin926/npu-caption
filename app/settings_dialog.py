@@ -14,6 +14,7 @@ from .glossary import Glossary
 from .panel import STYLE
 
 DEVICES = ["NPU", "GPU.0", "CPU"]
+MT_DEVICES = ["NPU", "NVIDIA", "GPU.0", "CPU"]  # NVIDIA = 외장 RTX (llama.cpp, app/gpu_llm.py)
 
 
 class SettingsDialog(QDialog):
@@ -43,6 +44,10 @@ class SettingsDialog(QDialog):
                                          "예: 반말 대신 존댓말로. / 'agent' 는 '에이전트' 로 적기.")
         self.mt_extra.setFixedHeight(64)
         f.addRow("번역 지시 추가", self.mt_extra)
+        self.mt_live = QCheckBox("즉시 번역 (받아 적는 대로 바로 띄우고, 문장이 끝나면 고침)")
+        self.mt_live.setToolTip("끄면 짧은 문장·끊긴 말을 다음 말과 묶어 번역합니다 (조금 더 매끄럽지만 한두 문장 늦게 뜸)")
+        self.mt_live.setChecked(cfg.mt_live)
+        f.addRow("", self.mt_live)
         self.sum_on = QCheckBox("실시간 요약")
         self.sum_on.setChecked(cfg.summary_enabled)
         f.addRow("", self.sum_on)
@@ -218,16 +223,18 @@ class SettingsDialog(QDialog):
         w = QWidget()
         f = QFormLayout(w)
         self.dev_stt = self._dev_combo(cfg.stt_device)
-        self.dev_mt = self._dev_combo(cfg.mt_device)
+        self.dev_mt = self._dev_combo(cfg.mt_device, MT_DEVICES)
         self.dev_sum = self._dev_combo(cfg.summary_device)
         self.dev_dia = self._dev_combo(cfg.diarize_device)
         f.addRow("음성 인식", self.dev_stt)
         f.addRow("번역", self.dev_mt)
         f.addRow("요약", self.dev_sum)
         f.addRow("사람 구분", self.dev_dia)
-        note = QLabel("장치를 바꾸면 프로그램을 다시 시작해야 적용됩니다. NPU 는 처음 쓸 때 컴파일에 몇 분 걸립니다.\n"
+        note = QLabel("번역 장치(NPU ↔ NVIDIA)는 저장하면 바로 바뀝니다 (메뉴 '번역 장치' 와 같음). 나머지 장치는 "
+                      "프로그램을 다시 시작해야 적용됩니다. NPU 는 처음 쓸 때 컴파일에 몇 분 걸립니다.\n"
                       "기본값: 인식 = 내장 GPU (NPU 보다 6배 빠름), 번역 = NPU, 요약 = 내장 GPU,\n"
                       "사람 구분 = 내장 GPU (문장당 수십 ms).\n"
+                      "NVIDIA = 외장 RTX 5070 으로 번역 (문장당 약 0.2초, 전력을 더 씀). 이때만 요약을 켜 두기를 권합니다.\n"
                       "인식과 번역을 둘 다 NPU 에 두면 서로 NPU 를 다퉈 말이 빠를 때 번역이 크게 밀립니다.")
         note.setObjectName("Muted")
         note.setWordWrap(True)
@@ -269,10 +276,10 @@ class SettingsDialog(QDialog):
         c.setCurrentIndex(c.findData(value))
         return c
 
-    def _dev_combo(self, value: str) -> QComboBox:
+    def _dev_combo(self, value: str, devices: list[str] = DEVICES) -> QComboBox:
         c = QComboBox()
         c.setEditable(True)
-        for d in DEVICES:
+        for d in devices:
             c.addItem(d)
         c.setCurrentText(value)
         return c
@@ -299,6 +306,7 @@ class SettingsDialog(QDialog):
         c = self.cfg
         c.source_language = self.lang.currentData()
         c.mt_enabled = self.mt.isChecked()
+        c.mt_live = self.mt_live.isChecked()
         c.mt_extra_prompt = self.mt_extra.toPlainText().strip()
         c.summary_enabled = self.sum_on.isChecked()
         c.summary_interval_s = self.sum_interval.value()

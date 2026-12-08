@@ -1,0 +1,262 @@
+"""NVIDIA 외장 그래픽카드(RTX 5070 등)에서 번역 모델을 돌리는 엔진.
+
+OpenVINO 는 NVIDIA 를 OpenCL 로만 써서 문장당 13초가 걸렸다. 그래서 llama.cpp 의 llama-server(Vulkan 빌드)를
+따로 띄워 같은 번역 모델(A.X 4.0 Light, GGUF Q4_K_M)을 올리고 HTTP(127.0.0.1)로 주고받는다.
+llm.LLM 과 같은 chat() 을 제공하므로 번역기는 엔진을 몰라도 된다.
+
+- 엔진: DATA_DIR/llama/llama-server.exe (scripts/setup_dgpu.py 가 받는다)
+- 모델: MODELS_DIR/<cfg.mt_gguf>
+- 프로그램이 어떻게 끝나든 엔진도 같이 끝나도록 Windows 작업 개체(Job)에 넣는다 (외장 GPU 가 잠들 수 있게).
+"""
+from __future__ import annotations
+
+import http.client
+import json
+import os
+import socket
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Callable, Sequence
+
+from .config import DATA_DIR, LOG_DIR, MODELS_DIR, Config, model_dir
+from .llm import strip_think
+
+LLAMA_DIR = DATA_DIR / "llama"
+SERVER_EXE = LLAMA_DIR / "llama-server.exe"
+NVIDIA = "NVIDIA"  # 설정의 장치 이름 (번역만)
+_CTX = 4096
+_STOPS = ["<|im_end|>", "<|endoftext|>", "<|im_start|>"]
+
+
+def is_nvidia(device: str) -> bool:
+    return (device or "").strip().upper() in ("NVIDIA", "CUDA", "DGPU")
+
+
+def gguf_path(cfg: Config) -> Path:
+    return MODELS_DIR / cfg.mt_gguf
+
+
+def missing(cfg: Config) -> str:
+    """준비가 안 됐으면 이유, 다 있으면 ""."""
+    if not SERVER_EXE.exists():
+        return "외장 GPU 엔진(llama.cpp)이 설치되지 않았습니다 (scripts/setup_dgpu.py)"
+    if not gguf_path(cfg).exists():
+        return f"외장 GPU 용 번역 모델이 없습니다: {gguf_path(cfg).name} (scripts/setup_dgpu.py)"
+    return ""
+
+
+def _no_window() -> int:
+    return 0x08000000 if sys.platform == "win32" else 0  # CREATE_NO_WINDOW
+
+
+def find_nvidia_device() -> str | None:
+    """llama.cpp 가 보는 장치 중 NVIDIA 것의 이름 (예: 'Vulkan1')."""
+    try:
+        out = subprocess.run([str(SERVER_EXE), "--list-devices"], capture_output=True, text=True, timeout=60,
+                             creationflags=_no_window(), encoding="utf-8", errors="replace")
+    except (OSError, subprocess.SubprocessError):
+        return None
+    for line in (out.stdout + out.stderr).splitlines():
+        name, _, desc = line.strip().partition(":")
+        if name.startswith(("Vulkan", "CUDA")) and ("NVIDIA" in desc.upper() or "GEFORCE" in desc.upper()):
+            return name
+    return None
+
+
+def _free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+class _Job:
+    """이 프로세스가 끝나면(강제 종료 포함) 안에 넣은 자식 프로세스도 함께 끝나게 하는 Windows 작업 개체."""
+
+    def __init__(self):
+        self.handle = None
+        if sys.platform != "win32":
+            return
+        import ctypes
+        from ctypes import wintypes
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateJobObjectW.restype = wintypes.HANDLE
+        k32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+
+        class _Basic(ctypes.Structure):
+            _fields_ = [("a", ctypes.c_int64), ("b", ctypes.c_int64), ("LimitFlags", wintypes.DWORD),
+                        ("c", ctypes.c_size_t), ("d", ctypes.c_size_t), ("e", wintypes.DWORD),
+                        ("f", ctypes.c_size_t), ("g", wintypes.DWORD), ("h", wintypes.DWORD)]
+
+        class _Ext(ctypes.Structure):
+            _fields_ = [("Basic", _Basic), ("Io", ctypes.c_uint64 * 6), ("p", ctypes.c_size_t),
+                        ("q", ctypes.c_size_t), ("r", ctypes.c_size_t), ("s", ctypes.c_size_t)]
+
+        h = k32.CreateJobObjectW(None, None)
+        if not h:
+            return
+        info = _Ext()
+        info.Basic.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if k32.SetInformationJobObject(h, 9, ctypes.byref(info), ctypes.sizeof(info)):  # ExtendedLimitInformation
+            self.handle = h
+            self._k32 = k32
+
+    def add(self, proc: subprocess.Popen) -> None:
+        if self.handle is not None:
+            self._k32.AssignProcessToJobObject(self.handle, int(proc._handle))  # noqa: SLF001
+
+
+_job: _Job | None = None
+
+
+class GpuLLM:
+    """llama-server 하나를 띄워 두고 번역 요청을 차례로 보낸다 (llm.LLM.chat 과 같은 모양)."""
+
+    fast = True  # 번역이 빨라서 말하는 도중의 중간 결과도 번역해 보여 줄 수 있다
+
+    def __init__(self, cfg: Config, on_status: Callable[[str], None] = lambda m: None):
+        global _job
+        why = missing(cfg)
+        if why:
+            raise FileNotFoundError(why)
+        dev = find_nvidia_device()
+        if dev is None:
+            raise RuntimeError("NVIDIA 그래픽카드를 찾지 못했습니다 (드라이버·전원 설정을 확인하세요)")
+        self.device = NVIDIA
+        self.model = gguf_path(cfg)
+        self.port = _free_port()
+        self.lock = threading.Lock()
+        self.tok = None
+        try:  # 대화 형식은 NPU 쪽과 똑같이 (같은 모델의 OpenVINO 토크나이저가 있으면 그것으로)
+            import openvino_genai as ov_genai
+
+            if model_dir(cfg.mt_model).exists():
+                self.tok = ov_genai.Tokenizer(str(model_dir(cfg.mt_model)))
+        except Exception:  # noqa: BLE001
+            self.tok = None
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        self._log = open(LOG_DIR / "llama-server.log", "w", encoding="utf-8", errors="replace")
+        args = [str(SERVER_EXE), "-m", str(self.model), "--device", dev, "-ngl", "999", "-c", str(_CTX),
+                "-np", "1", "--host", "127.0.0.1", "--port", str(self.port), "--no-webui"]
+        on_status(f"외장 GPU 번역 엔진 시작 중… ({dev})")
+        self.proc = subprocess.Popen(args, cwd=str(LLAMA_DIR), stdin=subprocess.DEVNULL, stdout=self._log,
+                                     stderr=subprocess.STDOUT, creationflags=_no_window())
+        if _job is None:
+            _job = _Job()
+        _job.add(self.proc)
+        self._wait_ready(180.0)
+        try:  # 첫 생성은 그래픽 파이프라인을 만드느라 몇 초 걸린다: 첫 문장이 늦지 않게 미리 한 번
+            self.chat("Translate into Korean.", "Hello, everyone.", 8)
+        except Exception:  # noqa: BLE001
+            pass
+
+    # ------------------------------------------------------------------ 프로세스
+    def _wait_ready(self, timeout: float) -> None:
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            if self.proc.poll() is not None:
+                raise RuntimeError(f"외장 GPU 번역 엔진이 시작하자마자 끝났습니다 (logs/llama-server.log, "
+                                   f"코드 {self.proc.returncode})")
+            try:
+                c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=2)
+                c.request("GET", "/health")
+                ok = c.getresponse().status == 200
+                c.close()
+                if ok:
+                    return
+            except OSError:
+                pass
+            time.sleep(0.3)
+        self.close()
+        raise TimeoutError("외장 GPU 번역 엔진이 제때 준비되지 않았습니다 (logs/llama-server.log)")
+
+    def close(self) -> None:
+        """엔진을 끝낸다 (외장 GPU 를 놓아 준다). 진행 중인 번역이 있으면 끝날 때까지 기다린다."""
+        with self.lock:
+            p = getattr(self, "proc", None)
+            if p is not None and p.poll() is None:
+                p.terminate()
+                try:
+                    p.wait(5)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+            try:
+                self._log.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    # ------------------------------------------------------------------ 생성
+    def _prompt(self, system: str, user: str, history: Sequence[tuple[str, str]]) -> str:
+        messages = [{"role": "system", "content": system}]
+        for u, a in history:
+            messages += [{"role": "user", "content": u}, {"role": "assistant", "content": a}]
+        messages.append({"role": "user", "content": user})
+        if self.tok is not None:
+            return self.tok.apply_chat_template(messages, add_generation_prompt=True,
+                                                extra_context={"enable_thinking": False})
+        # A.X 4.0 의 대화 형식
+        role = {"system": "<|system|>", "user": "<|user|>", "assistant": "<|assistant|>"}
+        out = "".join(f"<|im_start|>{role[m['role']]}{m['content']}<|im_end|>" for m in messages)
+        return out + "<|im_start|><|assistant|>"
+
+    def chat(
+        self,
+        system: str,
+        user: str,
+        max_new_tokens: int = 256,
+        on_partial: Callable[[str], None] | None = None,
+        should_stop: Callable[[], bool] | None = None,
+        history: Sequence[tuple[str, str]] = (),
+    ) -> str:
+        body = json.dumps({
+            "prompt": self._prompt(system, user, history), "n_predict": max_new_tokens, "temperature": 0.0,
+            "top_k": 1, "stream": True, "cache_prompt": True, "stop": _STOPS,
+        })
+        acc: list[str] = []
+        with self.lock:
+            if self.proc.poll() is not None:
+                raise RuntimeError("외장 GPU 번역 엔진이 꺼졌습니다 (logs/llama-server.log)")
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=60)
+            try:
+                conn.request("POST", "/completion", body, {"Content-Type": "application/json"})
+                resp = conn.getresponse()
+                if resp.status != 200:
+                    raise RuntimeError(f"외장 GPU 번역 엔진 오류 {resp.status}: {resp.read()[:200]!r}")
+                for raw in resp:  # 서버가 보내는 'data: {...}' 줄 (토큰마다)
+                    line = raw.strip()
+                    if not line.startswith(b"data:"):
+                        continue
+                    data = json.loads(line[5:])
+                    acc.append(data.get("content", ""))
+                    if on_partial:
+                        partial = strip_think("".join(acc))
+                        if partial:
+                            on_partial(partial)
+                    if data.get("stop"):
+                        break
+                    if should_stop and should_stop():
+                        break  # 연결을 끊으면 서버도 생성을 멈춘다
+            finally:
+                conn.close()
+        return strip_think("".join(acc))
+
+
+def wanted(cfg: Config) -> bool:
+    return is_nvidia(cfg.mt_device)
+
+
+if __name__ == "__main__":  # 간단 확인: python -m app.gpu_llm
+    c = Config.load()
+    t0 = time.perf_counter()
+    g = GpuLLM(c, on_status=print)
+    print(f"준비 {time.perf_counter() - t0:.1f}s")
+    for s in ("Okay, so let's get started with the weekly sync.", "Can you share your screen?"):
+        t0 = time.perf_counter()
+        print(g.chat("Translate to Korean.", s, 64), f"{time.perf_counter() - t0:.2f}s")
+    g.close()
+    sys.stdout.flush()
+    os._exit(0)

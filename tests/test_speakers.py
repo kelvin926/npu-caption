@@ -204,6 +204,7 @@ class PipelinePersonTest(unittest.TestCase):
     def make(self, script, plan):
         cfg = Config()
         cfg.diarize = True
+        cfg.mt_live = False  # 문장 끝을 기다려 묶는 방식에서 사람별로 나뉘는지
         self.finals, self.translations, self.merged = {}, {}, []
         lock = threading.Lock()
 

@@ -1,48 +1,262 @@
-"""기록 검색: 저장된 모든 기록(세션)의 원문·번역에서 낱말을 찾아 표로 보여 준다.
+"""지난 기록 창: 저장된 기록(세션) 목록 보기·열기·이름 바꾸기·삭제, 그리고 모든 기록의 내용 검색.
 
-- 줄을 더블클릭하면 그 기록을 열고 '전체 기록' 탭에서 찾은 낱말을 표시한다 (시각을 누르면 그 자리부터 재생).
-- 찾은 결과를 CSV(엑셀에서 바로 열림)로 내보낼 수 있다.
+- '기록 목록' 탭: 날짜·제목·길이·문장 수·녹음 크기. 더블클릭하면 그 기록을 연다. 여러 개를 골라 휴지통으로
+  보낼 수 있다 (Windows 휴지통에서 되살릴 수 있음). 지금 기록 중인 것은 지울 수 없다.
+- '내용 검색' 탭: 원문·번역에서 낱말을 찾아 표로 보여 준다. 줄을 더블클릭하면 그 기록을 열고 '전체 기록' 탭에서
+  찾은 낱말을 표시한다. 찾은 결과를 CSV(엑셀에서 바로 열림)로 내보낼 수 있다.
 """
 from __future__ import annotations
 
 import csv
+import os
 import re
 from datetime import datetime
 from pathlib import Path
+from typing import Callable
 
 from PySide6.QtCore import QSettings, Qt, Signal
 from PySide6.QtWidgets import (
-    QAbstractItemView, QComboBox, QFileDialog, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QPushButton,
-    QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
+    QAbstractItemView, QComboBox, QFileDialog, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit,
+    QMessageBox, QPushButton, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
 )
 
 from .config import SESSIONS_DIR
 from .panel import STYLE
-from .session import Session, fmt_ts
+from .session import Session, fmt_ts, move_to_recycle_bin
 
 MAX_RESULTS = 3000
 PERIODS = {"전체 기간": None, "최근 7일": 7, "최근 30일": 30}
+_STYLE = STYLE + ("QTableWidget { background: #171b22; border: 1px solid #232a36; gridline-color: #232a36; } "
+                  "QHeaderView::section { background: #1b2029; color: #aeb7c6; border: none; padding: 4px; } "
+                  "QComboBox { background: #1f2430; border: 1px solid #2c3342; border-radius: 4px; padding: 3px 6px; } "
+                  "QLineEdit { background: #1f2430; border: 1px solid #2c3342; border-radius: 4px; padding: 4px 6px; }")
 
 
-class HistorySearch(QWidget):
-    open_requested = Signal(object, str)  # (세션 폴더 Path, 찾은 낱말)
+def _size(n: int) -> str:
+    if n <= 0:
+        return "—"
+    return f"{n / 1048576:.0f}MB" if n >= 1048576 else f"{max(1, n // 1024)}KB"
 
-    def __init__(self, parent=None, exclude: Path | None = None):
+
+def session_folders() -> list[Path]:
+    if not SESSIONS_DIR.exists():
+        return []
+    return sorted([p for p in SESSIONS_DIR.iterdir() if p.is_dir()], reverse=True)
+
+
+class HistoryWindow(QWidget):
+    open_requested = Signal(object, str)  # (세션 폴더 Path, 찾은 낱말 — 목록에서 열면 "")
+    deleted = Signal(list)  # 휴지통으로 옮긴 폴더들
+    renamed = Signal(object, str)  # (폴더, 새 제목)
+
+    def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("NotePanel")
-        self.setStyleSheet(STYLE + "QTableWidget { background: #171b22; border: 1px solid #232a36; "
-                           "gridline-color: #232a36; } QHeaderView::section { background: #1b2029; color: #aeb7c6; "
-                           "border: none; padding: 4px; } QComboBox { background: #1f2430; border: 1px solid #2c3342; "
-                           "border-radius: 4px; padding: 3px 6px; } QLineEdit { background: #1f2430; "
-                           "border: 1px solid #2c3342; border-radius: 4px; padding: 4px 6px; }")
-        self.setWindowTitle("기록 검색 — NPU 실시간 자막")
+        self.setStyleSheet(_STYLE)
+        self.setWindowTitle("지난 기록 — NPU 실시간 자막")
         self.settings = QSettings("NpuCaption", "History")
-        self.exclude = exclude
+        # 바깥(컨트롤러)이 정해 주는 것: 지울 수 없는 이유("" 이면 지워도 됨), 지우기 전에 열린 창·재생 정리
+        self.why_keep: Callable[[Path], str] = lambda f: ""
+        self.release: Callable[[list[Path]], None] = lambda folders: None
         self._cache: dict[Path, tuple[float, Session]] = {}
-        self._rows: list[dict] = []
+        self._rows: list[dict] = []  # 검색 결과
+        self._sessions: list[Session] = []  # 목록에 보이는 기록
 
         root = QVBoxLayout(self)
         root.setContentsMargins(14, 12, 14, 12)
+        self.tabs = QTabWidget()
+        root.addWidget(self.tabs, 1)
+        self._build_list_tab()
+        self._build_search_tab()
+        self.tabs.currentChanged.connect(lambda i: self.query.setFocus() if i == 1 else None)
+
+        geo = self.settings.value("geometry")
+        if geo is None or not self.restoreGeometry(geo):
+            self.resize(980, 620)
+
+    # ================================================================== 기록 목록
+    def _build_list_tab(self) -> None:
+        w = QWidget()
+        v = QVBoxLayout(w)
+        v.setContentsMargins(0, 8, 0, 0)
+        top = QHBoxLayout()
+        self.filter = QLineEdit()
+        self.filter.setPlaceholderText("제목·날짜로 거르기 (예: 12-08, 연구실)")
+        self.filter.setClearButtonEnabled(True)
+        self.filter.textChanged.connect(lambda _: self._fill_sessions())
+        btn = QPushButton("새로 고침")
+        btn.clicked.connect(self.refresh)
+        top.addWidget(self.filter, 1)
+        top.addWidget(btn)
+        v.addLayout(top)
+
+        t = self.list_table = QTableWidget(0, 6)
+        t.setHorizontalHeaderLabels(["날짜", "제목", "길이", "문장", "녹음", "요약"])
+        t.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        t.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        t.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        t.verticalHeader().setVisible(False)
+        h = t.horizontalHeader()
+        fm = t.fontMetrics()
+        for col, sample in ((0, "2026-12-08 (화) 23:26"), (2, "00:00:00"), (3, "0000"), (4, "0000MB"), (5, "있음")):
+            h.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
+            t.setColumnWidth(col, fm.horizontalAdvance(sample) + 24)
+        h.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        t.cellDoubleClicked.connect(lambda r, c: self._open_selected())
+        t.itemSelectionChanged.connect(self._update_buttons)
+        v.addWidget(t, 1)
+
+        bottom = QHBoxLayout()
+        self.list_info = QLabel("")
+        self.list_info.setObjectName("Muted")
+        self.btn_open_s = QPushButton("열기")
+        self.btn_open_s.setObjectName("Primary")
+        self.btn_open_s.clicked.connect(self._open_selected)
+        self.btn_rename = QPushButton("이름 바꾸기")
+        self.btn_rename.clicked.connect(self._rename_selected)
+        self.btn_folder = QPushButton("폴더 열기")
+        self.btn_folder.clicked.connect(self._folder_selected)
+        self.btn_delete = QPushButton("휴지통으로 삭제")
+        self.btn_delete.setObjectName("Danger")
+        self.btn_delete.clicked.connect(self._delete_selected)
+        bottom.addWidget(self.list_info, 1)
+        for b in (self.btn_open_s, self.btn_rename, self.btn_folder, self.btn_delete):
+            bottom.addWidget(b)
+        v.addLayout(bottom)
+        self.tabs.addTab(w, "기록 목록")
+
+    def refresh(self) -> None:
+        """기록 폴더를 다시 읽어 목록을 채운다."""
+        sessions = []
+        for f in session_folders():
+            s = self._load(f)
+            if s is not None:
+                sessions.append(s)
+        self._sessions = sessions
+        self._fill_sessions()
+
+    def _fill_sessions(self) -> None:
+        q = self.filter.text().strip().lower()
+        t = self.list_table
+        t.setRowCount(0)
+        shown = [s for s in self._sessions
+                 if not q or q in s.title.lower() or q in f"{s.started:%Y-%m-%d %H:%M}"]
+        t.setRowCount(len(shown))
+        total = 0
+        for i, s in enumerate(shown):
+            audio = s.audio_path.stat().st_size if s.audio_path.exists() else 0
+            total += audio
+            keep = self.why_keep(s.folder)
+            day = "월화수목금토일"[s.started.weekday()]
+            cells = (f"{s.started:%Y-%m-%d} ({day}) {s.started:%H:%M}", s.title + ("  · 기록 중" if keep else ""),
+                     fmt_ts(s.duration), str(sum(1 for e in s.entries.values() if e.text and e.merged_into is None)),
+                     _size(audio), "있음" if s.summary.strip() else "")
+            for col, val in enumerate(cells):
+                item = QTableWidgetItem(val)
+                item.setData(Qt.ItemDataRole.UserRole, str(s.folder))
+                if col != 1:
+                    item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                if col == 1 and s.source:
+                    item.setToolTip(f"입력: {s.source}")
+                t.setItem(i, col, item)
+        more = f" · '{self.filter.text().strip()}' 로 거름" if q else ""
+        self.list_info.setText(f"기록 {len(shown)}개 · 녹음 {_size(total)}{more}. 여러 개를 고르려면 Ctrl·Shift+클릭.")
+        if shown and not t.selectedItems():
+            t.selectRow(0)  # 맨 위(가장 최근) 기록을 골라 둔다
+        self._update_buttons()
+
+    def _selected(self) -> list[Path]:
+        rows = sorted({i.row() for i in self.list_table.selectedItems()})
+        out = []
+        for r in rows:
+            item = self.list_table.item(r, 0)
+            if item is not None:
+                out.append(Path(item.data(Qt.ItemDataRole.UserRole)))
+        return out
+
+    def _update_buttons(self) -> None:
+        n = len(self._selected())
+        self.btn_open_s.setEnabled(n == 1)
+        self.btn_rename.setEnabled(n == 1)
+        self.btn_folder.setEnabled(n == 1)
+        self.btn_delete.setEnabled(n >= 1)
+        self.btn_delete.setText(f"휴지통으로 삭제 ({n}개)" if n > 1 else "휴지통으로 삭제")
+
+    def _open_selected(self) -> None:
+        sel = self._selected()
+        if sel:
+            self.open_requested.emit(sel[0], "")
+
+    def _folder_selected(self) -> None:
+        sel = self._selected()
+        if sel:
+            os.startfile(sel[0])
+
+    def _rename_selected(self) -> None:
+        sel = self._selected()
+        if not sel:
+            return
+        s = self._load(sel[0])
+        if s is None:
+            return
+        name, ok = QInputDialog.getText(self, "기록 이름 바꾸기", "새 제목:", text=s.title)
+        name = name.strip()
+        if not ok or not name or name == s.title:
+            return
+        s.title = name
+        s.save_meta()
+        try:
+            s.export_markdown()
+        except OSError:
+            pass
+        self._cache.pop(s.folder, None)
+        self.renamed.emit(s.folder, name)
+        self.refresh()
+
+    def _delete_selected(self) -> None:
+        sel = self._selected()
+        if not sel:
+            return
+        keep = [(f, self.why_keep(f)) for f in sel]
+        blocked = [(f, why) for f, why in keep if why]
+        targets = [f for f, why in keep if not why]
+        if blocked and not targets:
+            QMessageBox.information(self, "삭제", blocked[0][1])
+            return
+        titles = []
+        for f in targets[:8]:
+            s = self._load(f)
+            titles.append(f"· {s.title if s else f.name}")
+        if len(targets) > 8:
+            titles.append(f"· … 외 {len(targets) - 8}개")
+        extra = f"\n\n(기록 중인 {len(blocked)}개는 빼고 지웁니다)" if blocked else ""
+        r = QMessageBox.question(
+            self, "기록 삭제",
+            f"기록 {len(targets)}개를 휴지통으로 옮길까요? (녹음·메모·요약 포함)\n\n" + "\n".join(titles)
+            + "\n\nWindows 휴지통에서 되살릴 수 있습니다." + extra)
+        if r != QMessageBox.StandardButton.Yes:
+            return
+        self.release(targets)
+        failed = move_to_recycle_bin(targets)
+        done = [f for f in targets if f not in {x for x, _ in failed}]
+        for f in done:
+            self._cache.pop(f, None)
+        self.refresh()
+        self._rows = [r for r in self._rows if r["folder"] not in done]
+        self._fill(self.query.text().strip())
+        if done:
+            self.deleted.emit(done)
+        if failed:
+            QMessageBox.warning(self, "삭제", "지우지 못한 기록이 있습니다:\n" +
+                                "\n".join(f"· {f.name}: {why}" for f, why in failed))
+        else:
+            self.list_info.setText(f"기록 {len(done)}개를 휴지통으로 옮겼습니다.")
+
+    # ================================================================== 내용 검색
+    def _build_search_tab(self) -> None:
+        w = QWidget()
+        root = QVBoxLayout(w)
+        root.setContentsMargins(0, 8, 0, 0)
         top = QHBoxLayout()
         self.query = QLineEdit()
         self.query.setPlaceholderText("찾을 낱말 (원문·번역, 비우면 최근 기록 전체)")
@@ -84,16 +298,12 @@ class HistorySearch(QWidget):
         bottom.addWidget(self.btn_open)
         bottom.addWidget(self.btn_csv)
         root.addLayout(bottom)
-
-        geo = self.settings.value("geometry")
-        if geo is None or not self.restoreGeometry(geo):
-            self.resize(980, 620)
+        self.tabs.addTab(w, "내용 검색")
 
     def closeEvent(self, e) -> None:  # noqa: N802
         self.settings.setValue("geometry", self.saveGeometry())
         super().closeEvent(e)
 
-    # ------------------------------------------------------------------ 찾기
     def _load(self, folder: Path) -> Session | None:
         try:
             mtime = max((f.stat().st_mtime for f in folder.iterdir() if f.is_file()), default=0.0)
@@ -115,12 +325,8 @@ class HistorySearch(QWidget):
         days = PERIODS[self.period.currentText()]
         now = datetime.now()
         rows: list[dict] = []
-        folders = sorted([p for p in SESSIONS_DIR.iterdir() if p.is_dir()], reverse=True) if SESSIONS_DIR.exists() \
-            else []
         n_sessions = 0
-        for f in folders:
-            if self.exclude is not None and f == self.exclude:
-                continue
+        for f in session_folders():
             s = self._load(f)
             if s is None:
                 continue
@@ -159,7 +365,6 @@ class HistorySearch(QWidget):
         if 0 <= row < len(self._rows):
             self.open_requested.emit(self._rows[row]["folder"], self.query.text().strip())
 
-    # ------------------------------------------------------------------ 내보내기
     def export_csv(self) -> None:
         if not self._rows:
             self.info.setText("내보낼 결과가 없습니다. 먼저 찾기를 누르세요.")
@@ -179,3 +384,6 @@ class HistorySearch(QWidget):
             self.info.setText(f"저장하지 못했습니다: {e}")
             return
         self.info.setText(f"저장했습니다: {path}")
+
+
+HistorySearch = HistoryWindow  # 예전 이름

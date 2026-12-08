@@ -23,7 +23,7 @@ def parse_args(argv=None):
     ap.add_argument("--no-mt", action="store_true", help="번역 끄기 (원문만)")
     ap.add_argument("--no-summary", action="store_true", help="요약 끄기")
     ap.add_argument("--stt-device", help="음성 인식 장치 (NPU, GPU.0, CPU)")
-    ap.add_argument("--mt-device", help="번역 장치 (NPU, GPU.0, CPU)")
+    ap.add_argument("--mt-device", help="번역 장치 (NPU, NVIDIA, GPU.0, CPU)")
     ap.add_argument("--summary-device", help="요약 장치 (GPU.0, NPU, CPU)")
     ap.add_argument("--lang", help="원문 언어 (en, ja, zh, ko, auto …)")
     ap.add_argument("--quit", action="store_true", help="실행 중인 프로그램을 종료 (기록은 저장)")

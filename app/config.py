@@ -57,7 +57,7 @@ def model_dir(repo_id: str) -> Path:
 
 MT_MODEL = "local/A.X-4.0-Light-int4-cw-ov"
 OLD_MT_MODEL = "OpenVINO/Qwen3-8B-int4-cw-ov"  # 설정 버전 1 의 기본 번역 모델
-CONFIG_VERSION = 3
+CONFIG_VERSION = 4
 
 
 def _integrated_only(device: str) -> str:
@@ -82,7 +82,13 @@ class Config:
     # 자연스럽고("다섯 년" 같은 실수가 없다), 한국어 토큰 효율이 좋아 출력 토큰이 40% 적어 더 빠르다.
     # 미리 변환된 것이 없어 setup 때 원본을 받아 NPU 용 int4 로 직접 변환한다 (scripts/convert_model.py).
     mt_model: str = MT_MODEL
+    # "NPU" (기본, 전력 적게) 또는 "NVIDIA" (외장 RTX: llama.cpp 로 돌려 문장당 0.3초 안팎, 전력은 더 씀).
+    # 메뉴 '번역 장치' 에서 기록 중에도 바꿀 수 있다 (app/gpu_llm.py).
     mt_device: str = "NPU"
+    mt_gguf: str = "A.X-4.0-Light-Q4_K_M.gguf"  # NVIDIA 로 번역할 때 쓰는 같은 모델의 GGUF (MODELS_DIR 안)
+    # 즉시 번역: 문장이 끝나기를 기다리지 않고 받아 적는 대로 바로 (임시) 번역을 띄우고, 문장이 끝나면 고친다.
+    # 끄면 짧은 문장·끊긴 말을 다음 말과 묶어 번역해 조금 더 정확하지만 한두 문장 늦게 뜬다.
+    mt_live: bool = True
     target_language: str = "한국어"
     mt_context_segments: int = 3  # 번역 시 넘길 직전 문장 수 (지금 번역기는 앞 문장을 넘기지 않는다)
     # 번역 지시문 끝에 덧붙일 말 (예: "자율주행 연구실 회의입니다. 논문 이름은 영어 그대로 두세요.")
@@ -148,7 +154,7 @@ class Config:
     # --- 노트 창 ---
     panel_enabled: bool = True
     panel_always_on_top: bool = False
-    auto_start: bool = True  # 실행하면 바로 기록 시작
+    auto_start: bool = False  # 실행하면 바로 기록 시작 (끄면 '기록 시작' 을 눌러야 녹음·받아 적기를 시작)
 
     # --- 단축키 ---
     hotkey_click_through: str = "ctrl+alt+c"
@@ -176,6 +182,8 @@ class Config:
                     data["mt_model"] = MT_MODEL
                 if version < 3 and data.get("overlay_lines") == 3:
                     data["overlay_lines"] = 0  # 예전 기본값(3문장만) → 창 높이만큼
+                if version < 4:
+                    data["auto_start"] = False  # 실행하자마자 녹음하지 않는다 (2026-12-09 요청)
                 data["config_version"] = CONFIG_VERSION
                 for key, value in data.items():
                     if key in known:

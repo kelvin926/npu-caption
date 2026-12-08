@@ -72,6 +72,7 @@ class Row:
 
 class CaptionOverlay(QWidget):
     toggled_click_through = Signal(bool)
+    start_requested = Signal()  # 기록을 시작하지 않았을 때 가운데 '● 기록 시작' 단추
     style_changed = Signal()  # 글자 크기·배경·표시 내용을 바꿈 → 설정 저장
 
     def __init__(self, cfg: Config):
@@ -83,6 +84,7 @@ class CaptionOverlay(QWidget):
         self.status_text = "준비 중…"
         self.stats_text = ""
         self.click_through = False
+        self.idle = False  # 기록 전 (가운데에 '● 기록 시작' 단추)
         self.font_scale = float(self.settings.value("font_scale", 1.0))
         self._migrate_qsettings()
         self.menu: QMenu | None = None
@@ -209,6 +211,8 @@ class CaptionOverlay(QWidget):
             self._people.add(person)
             self._lines_cache.clear()  # 두 번째 사람이 나오면 앞 문장들에도 이름표가 붙는다
         row.translating = will_translate
+        if not will_translate:
+            row.target = ""  # 말하는 도중 띄운 미리 번역이 남지 않게 (번역 멈춤·한국어 문장)
         row.korean = not will_translate and _korean(text, lang)
         row.no_mt = not will_translate and not row.korean
         self.update()
@@ -417,6 +421,8 @@ class CaptionOverlay(QWidget):
             self.copy_latest()
         elif key == "lock":
             self.set_click_through(True)
+        elif key == "start":
+            self.start_requested.emit()
         elif key == "menu" and self.menu is not None:
             self.menu.exec(QCursor.pos())
 
@@ -648,6 +654,31 @@ class CaptionOverlay(QWidget):
             p.setPen(col)
             p.drawText(QPointF(px, py), text)
 
+    def set_idle(self, idle: bool) -> None:
+        self.idle = idle
+        self.update()
+
+    def _draw_start_button(self, p: QPainter, body: QRect, font: QFont) -> None:
+        """기록 전: 자막 자리 가운데에 '● 기록 시작' 단추 (마우스를 올리지 않아도 보인다)."""
+        f = self._font(font.pixelSize() * 1.25, QFont.Weight.DemiBold)
+        fm = QFontMetrics(f)
+        label = "●  기록 시작"
+        hint = f"{self.cfg.hotkey_pause.upper()}"
+        w = fm.horizontalAdvance(label) + 40
+        h = fm.height() + 16
+        rect = QRect(body.center().x() - w // 2, body.center().y() - h // 2, w, h)
+        hot = rect.contains(self.mapFromGlobal(QCursor.pos()))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(59, 116, 240, 245) if hot else QColor(37, 99, 235, 225))
+        p.drawRoundedRect(rect, 8, 8)
+        p.setFont(f)
+        p.setPen(QColor(255, 255, 255))
+        p.drawText(rect, Qt.AlignmentFlag.AlignCenter, label)
+        p.setFont(font)
+        p.setPen(QColor(255, 255, 255, 120))
+        p.drawText(QRect(rect.right() + 10, rect.top(), 200, h), Qt.AlignmentFlag.AlignVCenter, hint)
+        self._buttons.append(("start", rect, "녹음과 받아 적기를 시작합니다"))
+
     def _draw_buttons(self, p: QPainter, right: int, top: int, h: int, font: QFont) -> int:
         """머리줄 오른쪽에 조절 단추들을 그리고, 가장 왼쪽 단추의 x 를 돌려준다."""
         fm = QFontMetrics(font)
@@ -742,6 +773,8 @@ class CaptionOverlay(QWidget):
         if not ids and self.state == "live":
             lines, h = self._lines(fonts["src_i"], "소리를 기다리는 중…", body.width())
             self._draw_lines(p, fonts["src_i"], lines, body.left(), body.bottom() - h, colors["src_partial"], 0.8)
+        if not ids and self.idle and not self.click_through:
+            self._draw_start_button(p, body, hfont)
         following = self._anchor is None
         if ids:
             bi = len(ids) - 1 if following else max(0, bisect_right(ids, self._anchor) - 1)

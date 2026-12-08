@@ -44,6 +44,8 @@ class Bridge(QObject):
     capture_status = Signal(str)
     file_done = Signal()
     session_closed = Signal(str)  # notes.md 경로
+    summary_loaded = Signal(object)  # Summarizer, 또는 올리다 난 예외
+    mt_switched = Signal(object, str)  # 새 Translator (실패하면 None), 오류 내용
     sync = Signal(object)  # threading.Event — 앞서 보낸 신호가 모두 처리됐는지 확인용
 
 
@@ -77,6 +79,8 @@ class App:
         self.review_windows: list = []
         self.history_win = None  # 기록 검색 창
         self.mt_paused = False
+        self._summary_loading = False  # 요약 모델을 올리는 중 (요약 켜기)
+        self._mt_switching = False  # 번역 장치를 바꾸는 중
 
         self.pipe = Pipeline(cfg, Events(
             status=self.b.status.emit, error=self.b.error.emit, partial=self.b.partial.emit,
@@ -93,7 +97,8 @@ class App:
         self._style_save.timeout.connect(self._save_style)
         self.overlay.style_changed.connect(self._style_save.start)
         self._build_menu()
-        self.panel = NotePanel(None, "live", clock=self._memo_clock, menu=self.menu)
+        self.panel = NotePanel(None, "idle", clock=self._memo_clock, menu=self.menu)
+        self.panel.btn_new.setEnabled(False)  # 모델 준비가 끝나면
         self.panel.next_summary_in = self._next_summary_in
         if cfg.panel_always_on_top:
             self.panel.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
@@ -115,16 +120,11 @@ class App:
         try:
             self.pipe.load_models()
             if self.cfg.summary_enabled:
-                from .summarizer import Summarizer, SummaryWorker
+                from .summarizer import Summarizer
 
                 self.b.status.emit(f"요약 모델 준비 중… ({self.cfg.summary_device})")
                 self.summarizer = Summarizer(self.cfg, self.glossary)
-                self.summary = SummaryWorker(
-                    self.cfg, self.summarizer, self.pipe.clock,
-                    on_partial=self.b.summary_partial.emit, on_done=self.b.summary_done.emit,
-                    on_state=self.b.summary_state.emit, on_error=self.b.error.emit,
-                    yield_to=self.pipe.summary_should_wait,  # 번역·인식이 도는 동안 요약은 잠시 멈춘다
-                )
+                self.summary = self._new_summary_worker(self.summarizer)
             self.b.loaded.emit()
         except Exception as e:  # noqa: BLE001
             import traceback
@@ -132,16 +132,36 @@ class App:
             traceback.print_exc()
             self.b.load_failed.emit(f"시작 실패: {e}")
 
+    def _new_summary_worker(self, summarizer):
+        from .summarizer import SummaryWorker
+
+        return SummaryWorker(
+            self.cfg, summarizer, self.pipe.clock,
+            on_partial=self.b.summary_partial.emit, on_done=self.b.summary_done.emit,
+            on_state=self.b.summary_state.emit, on_error=self.b.error.emit,
+            yield_to=self.pipe.summary_should_wait,  # 번역·인식이 도는 동안 요약은 잠시 멈춘다
+        )
+
     def _on_loaded(self) -> None:
         self.loaded = True
         self.pipe.start_workers()
         self.a_session.setEnabled(True)
+        self.panel.btn_new.setEnabled(True)
+        self.panel.set_summary_enabled(self.summary is not None)
+        self._sync_mt_menu()
         if self.cfg.auto_start or self.args.file:
             self.start_session()
         else:
-            self.overlay.set_status("준비 완료 · 메뉴에서 '기록 시작'", "paused")
-            self.panel.set_status("준비 완료. '새 기록 시작' 을 누르세요.")
-            self.panel.set_mode("ended")
+            self._show_idle()
+
+    def _show_idle(self) -> None:
+        """기록 전: 녹음·받아 적기를 하지 않고 '● 기록 시작' 을 기다린다."""
+        dev = self._mt_label()
+        self.overlay.set_idle(True)
+        self.overlay.set_status(f"준비 완료 · 아직 녹음하지 않습니다 · 번역 {dev}", "paused")
+        if self.panel.session is None:
+            self.panel.set_mode("idle")
+        self.panel.set_status(f"준비 완료 (번역: {dev}). '● 기록 시작' 을 누르면 녹음과 받아 적기를 시작합니다.")
 
     # ================================================================== 세션
     def _room_mode(self) -> bool:
@@ -161,6 +181,7 @@ class App:
         if not self.loaded or self.session is not None or self.finishing:
             return
         self.player.stop()
+        self.overlay.set_idle(False)
         self.first_id = self.pipe.reset_session()
         self.pipe.reset_clock()
         self.session = Session.new()
@@ -277,7 +298,8 @@ class App:
         self.closing = None
         self.panel.btn_new.setEnabled(True)
         self.panel.set_status(f"저장했습니다: {path}")
-        self.overlay.set_status("기록 종료됨 · 메뉴에서 새 기록 시작", "paused")
+        self.overlay.set_status("기록 종료됨 · 새 기록을 시작하려면 '● 기록 시작'", "paused")
+        self.overlay.set_idle(True)
         self.tray.showMessage("NPU 실시간 자막", "회의 기록을 저장했습니다. 노트 창에서 요약·메모·녹음을 볼 수 있습니다.",
                               QSystemTrayIcon.MessageIcon.Information, 4000)
 
@@ -285,7 +307,8 @@ class App:
         name = self._source_desc()
         mic = " + 마이크" if "me" in self.pipe.sources else ""
         lang = LANGUAGES.get(self.cfg.source_language, self.cfg.source_language).split(" ")[0]
-        text = f"듣는 중 · {name}{mic} · {lang}" + (" · 번역 멈춤" if self.mt_paused else "")
+        mt = " · 번역 멈춤" if self.mt_paused else (" · 번역 5070" if self._mt_is_nvidia() else "")
+        text = f"듣는 중 · {name}{mic} · {lang}{mt}"
         self.overlay.set_status("일시정지됨" if self.paused else text, "paused" if self.paused else "live")
         self.panel.set_status(text)
 
@@ -311,6 +334,9 @@ class App:
         b.file_done.connect(self._on_file_done)
         b.session_closed.connect(self._on_session_closed)
         b.sync.connect(lambda ev: ev.set())
+        b.summary_loaded.connect(self._on_summary_loaded)
+        b.mt_switched.connect(self._on_mt_switched)
+        self.overlay.start_requested.connect(self.start_session)
 
         p = self.panel
         p.play_requested.connect(self.play_at)
@@ -319,6 +345,7 @@ class App:
         p.pause_toggled.connect(lambda v: self.a_pause.setChecked(v))
         p.end_requested.connect(self._confirm_end)
         p.new_requested.connect(self.start_session)
+        p.summary_toggled.connect(self._set_summary_enabled)
         p.names_changed.connect(lambda: self.overlay.set_names(p.session.speaker_names) if p.session else None)
         p.names_changed.connect(lambda: p.session.export_markdown() if p.session and p.mode != "live" else None)
 
@@ -386,6 +413,149 @@ class App:
         self.panel.set_status("파일 재생이 끝났습니다. 남은 처리 후 기록을 마무리합니다…")
         QTimer.singleShot(int(self.cfg.min_silence_ms + 1500), lambda: self.end_session(final_summary=True))
 
+    # ================================================================== 요약 켜기/끄기 · 번역 장치
+    def _set_summary_enabled(self, on: bool, announce: bool = True) -> None:
+        """실시간 요약을 켜거나 끈다. 끄면 요약 모델을 내려 내장 GPU·메모리를 비운다 (기록 중에도)."""
+        self.cfg.summary_enabled = on
+        self.cfg.save()
+        self.a_summary.blockSignals(True)
+        self.a_summary.setChecked(on)
+        self.a_summary.blockSignals(False)
+        if not self.loaded:
+            self.panel.set_summary_enabled(on)
+            return
+        if on:
+            if self.summary is None and not self._summary_loading:
+                self._summary_loading = True
+                self.panel.set_summary_enabled(True, loading=True)
+                threading.Thread(target=self._load_summary, name="summary-load", daemon=True).start()
+        else:
+            w, summ = self.summary, self.summarizer
+            self.summary = self.summarizer = None
+            self.panel.set_summary_enabled(False)
+            self.panel.set_summary_busy(False)
+            if self.panel.tabs.currentIndex() == 0:
+                self.panel.tabs.setCurrentIndex(1)  # 요약 대신 전체 기록을 보여 준다
+            if w is not None or summ is not None:
+                threading.Thread(target=self._unload_summary, args=(w, summ), name="summary-unload",
+                                 daemon=True).start()
+        if announce:
+            self.overlay.toast("실시간 요약 켜는 중…" if on else "실시간 요약 끔 (요약 모델을 내렸습니다)", 2.5)
+
+    def _load_summary(self) -> None:
+        try:
+            from .summarizer import Summarizer
+
+            self.b.status.emit(f"요약 모델 준비 중… ({self.cfg.summary_device})")
+            self.b.summary_loaded.emit(Summarizer(self.cfg, self.glossary))
+        except Exception as e:  # noqa: BLE001
+            self.b.summary_loaded.emit(e)
+
+    @staticmethod
+    def _unload_summary(worker, summarizer) -> None:
+        from .llm import release_llm
+
+        if worker is not None:
+            worker.stop(abort=True)
+        if summarizer is not None:
+            release_llm(summarizer.llm)
+
+    def _on_summary_loaded(self, obj) -> None:
+        self._summary_loading = False
+        if isinstance(obj, Exception):
+            self._on_error(f"요약 모델을 올리지 못했습니다: {obj}")
+            self._set_summary_enabled(False, announce=False)
+            return
+        if not self.cfg.summary_enabled:  # 올리는 사이에 다시 껐다
+            threading.Thread(target=self._unload_summary, args=(None, obj), daemon=True).start()
+            return
+        self.summarizer = obj
+        self.summary = self._new_summary_worker(obj)
+        if self.session is not None:  # 기록 중이면 지금까지 내용부터 요약을 이어 간다
+            self.summary.attach(self.session)
+            self.summary.start()
+        self.panel.set_summary_enabled(True)
+        self.panel.set_status(f"실시간 요약을 켰습니다 ({self.cfg.summary_device}).")
+
+    def _mt_is_nvidia(self) -> bool:
+        from .gpu_llm import is_nvidia
+
+        t = self.pipe.translator
+        return is_nvidia(getattr(t, "device", None) or self.cfg.mt_device)
+
+    def _mt_label(self) -> str:
+        if not self.cfg.mt_enabled:
+            return "꺼짐"
+        return "RTX 5070 (외장 GPU)" if self._mt_is_nvidia() else "NPU"
+
+    def _sync_mt_menu(self) -> None:
+        nv = self._mt_is_nvidia()
+        for a, want in ((self.a_mt_npu, not nv), (self.a_mt_nv, nv)):
+            a.blockSignals(True)
+            a.setChecked(want)
+            a.blockSignals(False)
+        self.a_mt_npu.setEnabled(self.cfg.mt_enabled and not self._mt_switching)
+        self.a_mt_nv.setEnabled(self.cfg.mt_enabled and not self._mt_switching)
+
+    def _set_mt_device(self, dev: str) -> None:
+        """번역 장치를 바꾼다 (기록 중에도). 외장 GPU 로 번역할 때만 내장 GPU 로 실시간 요약을 켠다."""
+        from .gpu_llm import is_nvidia, missing
+
+        if self._mt_switching:
+            self._sync_mt_menu()
+            return
+        if is_nvidia(dev) and missing(self.cfg):
+            QMessageBox.information(self.panel if self.panel.isVisible() else None, "번역 장치",
+                                    f"{missing(self.cfg)}.\n설치 폴더에서 setup.ps1 -DGpu 를 실행하면 준비됩니다.")
+            self._sync_mt_menu()
+            return
+        self.cfg.mt_device = dev
+        self.cfg.save()
+        cur = self.pipe.translator
+        if not self.loaded or not self.cfg.mt_enabled or cur is None or \
+                is_nvidia(getattr(cur, "device", "NPU")) == is_nvidia(dev):
+            self._sync_mt_menu()  # 모델을 올리기 전이면 준비할 때 이 장치로 올린다
+            return
+        self._mt_switching = True
+        self._sync_mt_menu()
+        what = "외장 GPU(RTX 5070)" if is_nvidia(dev) else "NPU"
+        self.overlay.toast(f"번역 장치를 {what} 로 바꾸는 중… (그동안 번역은 예전 장치로)", 5)
+        self.panel.set_status(f"번역 장치를 {what} 로 바꾸는 중…")
+        threading.Thread(target=self._switch_mt, args=(dev,), name="mt-switch", daemon=True).start()
+
+    def _switch_mt(self, dev: str) -> None:
+        from .translator import Translator
+
+        try:
+            t = Translator(self.cfg, self.glossary, device=dev, on_status=self.b.status.emit)
+        except Exception as e:  # noqa: BLE001
+            self.b.mt_switched.emit(None, str(e))
+            return
+        self.pipe.set_translator(t)  # 하던 번역이 끝나면 예전 엔진을 내린다
+        self.b.mt_switched.emit(t, "")
+
+    def _on_mt_switched(self, t, err: str) -> None:
+        self._mt_switching = False
+        if t is None:
+            self.cfg.mt_device = getattr(self.pipe.translator, "device", None) or "NPU"
+            self.cfg.save()
+            self._sync_mt_menu()
+            self._on_error(f"번역 장치를 바꾸지 못했습니다: {err}")
+            return
+        self._sync_mt_menu()
+        nv = self._mt_is_nvidia()
+        self.overlay.toast("번역: RTX 5070 (빠름) · 요약: 내장 GPU" if nv else "번역: NPU (절전) · 요약 끔", 3.5)
+        self._set_summary_enabled(nv, announce=False)
+        if self.session is not None:
+            self._set_live_status()
+        elif self.loaded and not self.finishing:
+            self._show_idle()
+
+    def _set_mt_live(self, on: bool) -> None:
+        self.cfg.mt_live = on
+        self.cfg.save()
+        self.overlay.toast("즉시 번역: 받아 적는 대로 바로" if on else "문장이 끝나면 번역 (조금 늦지만 더 매끄럽게)", 3)
+
     # ================================================================== 요약·재생·메모
     def _next_summary_in(self):
         if self.summary is None or self.session is None:
@@ -394,7 +564,7 @@ class App:
 
     def _summarize_now(self) -> None:
         if self.summary is None:
-            QMessageBox.information(self.panel, "요약", "요약 기능이 꺼져 있습니다 (설정 → 일반).")
+            QMessageBox.information(self.panel, "요약", "실시간 요약이 꺼져 있습니다. '요약 켜기' 를 눌러 주세요.")
             return
         if self.session is not None:
             self.summary.request_now()
@@ -405,6 +575,10 @@ class App:
     def _resummarize(self, s: Session, bridge: Bridge) -> None:
         """끝난 세션이나 지난 기록의 요약을 처음부터 다시 만든다."""
         from .summarizer import SummaryWorker
+
+        if self.summarizer is None:
+            bridge.error.emit("요약 모델이 꺼져 있습니다. 노트 창의 '요약 켜기' 를 누른 뒤 다시 시도하세요.")
+            return
 
         w = SummaryWorker(self.cfg, self.summarizer, lambda: s.duration or s.audio_seconds(),
                           on_partial=bridge.summary_partial.emit, on_done=bridge.summary_done.emit,
@@ -469,6 +643,29 @@ class App:
             m.addAction(a)
         m.addSeparator()
 
+        # 번역 장치 · 즉시 번역 · 실시간 요약 (기록 중에도 바로 바뀐다)
+        from .gpu_llm import NVIDIA, is_nvidia
+
+        self.m_mt = m.addMenu("번역 장치")
+        g = QActionGroup(self.m_mt)
+        self.a_mt_npu = QAction("NPU (절전 · 문장당 약 1.3초)", self.m_mt, checkable=True)
+        self.a_mt_npu.triggered.connect(lambda: self._set_mt_device("NPU"))
+        self.a_mt_nv = QAction("RTX 5070 외장 GPU (빠름 · 문장당 약 0.2초 · 전력 더 씀, 요약은 내장 GPU)",
+                               self.m_mt, checkable=True)
+        self.a_mt_nv.triggered.connect(lambda: self._set_mt_device(NVIDIA))
+        for a in (self.a_mt_npu, self.a_mt_nv):
+            g.addAction(a)
+            self.m_mt.addAction(a)
+        self.a_mt_npu.setChecked(not is_nvidia(cfg.mt_device))
+        self.a_mt_nv.setChecked(is_nvidia(cfg.mt_device))
+        self.m_mt.addSeparator()
+        self.a_live = self._act("즉시 번역 (받아 적는 대로 바로 띄우고, 문장이 끝나면 고침)", self._set_mt_live, True,
+                                cfg.mt_live)
+        self.m_mt.addAction(self.a_live)
+        self.a_summary = self._act("실시간 요약 (노트 창)", self._set_summary_enabled, True, cfg.summary_enabled)
+        m.addAction(self.a_summary)
+        m.addSeparator()
+
         self.m_input = m.addMenu("소리 입력")
         self.m_input.aboutToShow.connect(self._fill_input_menu)
         self.m_lang = m.addMenu("원문 언어")
@@ -484,8 +681,7 @@ class App:
         self.m_cap.aboutToShow.connect(self._fill_caption_menu)
         self._fill_caption_menu()  # 처음 한 번 채워 둔다 (비어 있으면 하위 메뉴 화살표가 안 보임)
         m.addSeparator()
-        m.addAction(self._act("지난 기록 열기…", self.open_review))
-        m.addAction(self._act("기록 검색…", self.open_history))
+        m.addAction(self._act("지난 기록 (목록 · 검색 · 삭제)…", self.open_history))
         m_exp = m.addMenu("내보내기")
         m_exp.addAction(self._act("회의록 (Markdown)", lambda: self._export("md")))
         m_exp.addAction(self._act("표 (CSV · 엑셀)", lambda: self._export("csv")))
@@ -730,7 +926,10 @@ class App:
         if k == "click":
             self.a_click.toggle()
         elif k == "pause":
-            self.a_pause.toggle()
+            if self.session is None and self.loaded and not self.finishing:
+                self.start_session()  # 기록 전이면 같은 단축키로 기록 시작
+            else:
+                self.a_pause.toggle()
         elif k == "hide":
             self.a_hide.toggle()
         elif k == "star":
@@ -745,48 +944,64 @@ class App:
 
     # ================================================================== 지난 기록·내보내기·설정
     def open_review(self) -> None:
-        if not SESSIONS_DIR.exists():
-            QMessageBox.information(None, "지난 기록", "아직 저장된 기록이 없습니다.")
-            return
-        folders = sorted([p for p in SESSIONS_DIR.iterdir() if p.is_dir()], reverse=True)
-        items, paths = [], []
-        for f in folders:
-            try:
-                s = Session.load(f)
-            except Exception:
-                continue
-            if self.session is not None and f == self.session.folder:
-                continue
-            items.append(f"{s.title}  ·  {fmt_ts(s.duration)}  ·  문장 {len(s.entries)}개")
-            paths.append(f)
-        if not items:
-            QMessageBox.information(None, "지난 기록", "열 수 있는 지난 기록이 없습니다.")
-            return
-        item, ok = QInputDialog.getItem(None, "지난 기록 열기", "기록:", items, 0, False)
-        if not ok:
-            return
-        self._open_review_window(Session.load(paths[items.index(item)]))
+        self.open_history(0)
 
-    def open_history(self) -> None:
-        """기록 검색 창: 모든 기록의 원문·번역에서 낱말 찾기."""
-        from .history import HistorySearch
+    def open_history(self, tab: int = 0) -> None:
+        """지난 기록 창: 기록 목록(열기·이름 바꾸기·삭제) + 내용 검색."""
+        from .history import HistoryWindow
 
         if self.history_win is None:
-            self.history_win = HistorySearch()
-            self.history_win.setWindowIcon(self.icon)
-            self.history_win.open_requested.connect(self._open_found)
+            w = self.history_win = HistoryWindow()
+            w.setWindowIcon(self.icon)
+            w.open_requested.connect(self._open_found)
+            w.why_keep = self._why_keep
+            w.release = self._release_sessions
+            w.deleted.connect(self._on_sessions_deleted)
+            w.renamed.connect(self._on_session_renamed)
         w = self.history_win
+        w.refresh()
+        w.tabs.setCurrentIndex(tab)
         if w.isMinimized():
             w.showNormal()
         w.show()
         w.raise_()
         w.activateWindow()
-        w.query.setFocus()
-        if not w._rows:
-            w.search()
+        if tab == 1:
+            w.query.setFocus()
+            if not w._rows:
+                w.search()
+
+    def _why_keep(self, folder) -> str:
+        """이 기록을 지우면 안 되는 이유 ("" 이면 지워도 된다)."""
+        live = self.session or self.closing
+        if live is not None and live.folder == folder:
+            return "지금 기록 중(또는 정리 중)인 기록은 지울 수 없습니다. 기록을 끝낸 뒤 지워 주세요."
+        return ""
+
+    def _release_sessions(self, folders: list) -> None:
+        """지우기 전에: 그 기록을 연 창을 닫고 재생을 멈춘다 (파일을 붙잡고 있으면 휴지통으로 못 옮긴다)."""
+        targets = set(folders)
+        for w in list(self.review_windows):
+            if w.session is not None and w.session.folder in targets:
+                w.stop_requested.emit()
+                w.close()
+        if self.panel.session is not None and self.panel.session.folder in targets and self.session is None:
+            self.player.stop()
+        self.qapp.processEvents()
+
+    def _on_sessions_deleted(self, folders: list) -> None:
+        if self.panel.session is not None and self.panel.session.folder in set(folders) and self.session is None:
+            self.panel.clear_session()
+            self._show_idle()
+
+    def _on_session_renamed(self, folder, title: str) -> None:
+        for w in [self.panel, *self.review_windows]:
+            if w.session is not None and w.session.folder == folder:
+                w.session.title = title
+                w.title.setText(title)
 
     def _open_found(self, folder, query: str) -> None:
-        """찾은 문장의 기록을 열고 '전체 기록' 탭에서 그 낱말을 표시한다."""
+        """기록을 연다. 찾은 낱말이 있으면 '전체 기록' 탭에서 그 낱말을 표시한다."""
         live = self.session or self.panel.session
         if live is not None and live.folder == folder:  # 지금 노트 창에 열린 기록이면 그 창에서
             win = self.panel
@@ -802,8 +1017,9 @@ class App:
             win.show()
             win.raise_()
             win.activateWindow()
-        win.tabs.setCurrentIndex(1)
-        win.find.setText(query)
+        if query:
+            win.tabs.setCurrentIndex(1)
+            win.find.setText(query)
 
     def _open_review_window(self, s: Session) -> NotePanel:
         rb = Bridge()
@@ -902,12 +1118,21 @@ class App:
             self._set_live_status()
         if self.pipe.diarizer is not None:  # 사람 구분 기준은 지금 기록에도 바로
             self.pipe.diarizer.configure(self.cfg.diarize_threshold, self.cfg.diarize_max_people)
-        changed_dev = (old.stt_device, old.mt_device, old.summary_device, old.mt_enabled, old.summary_enabled,
-                       old.diarize_device) != \
-            (self.cfg.stt_device, self.cfg.mt_device, self.cfg.summary_device, self.cfg.mt_enabled,
-             self.cfg.summary_enabled, self.cfg.diarize_device)
+        self.a_live.blockSignals(True)
+        self.a_live.setChecked(self.cfg.mt_live)
+        self.a_live.blockSignals(False)
+        from .gpu_llm import is_nvidia
+
+        if old.summary_enabled != self.cfg.summary_enabled:  # 요약 켜기/끄기는 바로
+            self._set_summary_enabled(self.cfg.summary_enabled)
+        if is_nvidia(old.mt_device) != is_nvidia(self.cfg.mt_device) and old.mt_enabled and self.cfg.mt_enabled:
+            new_dev, self.cfg.mt_device = self.cfg.mt_device, old.mt_device
+            self._set_mt_device(new_dev)  # 번역 장치(NPU ↔ 외장 GPU)도 바로
+        changed_dev = (old.stt_device, old.summary_device, old.mt_enabled, old.diarize_device) != \
+            (self.cfg.stt_device, self.cfg.summary_device, self.cfg.mt_enabled, self.cfg.diarize_device)
         if changed_dev:
-            QMessageBox.information(self.panel, "설정", "장치·번역·요약 켜기/끄기 변경은 프로그램을 다시 시작하면 적용됩니다.")
+            QMessageBox.information(self.panel, "설정", "인식·요약·사람 구분 장치와 번역 켜기/끄기 변경은 "
+                                                         "프로그램을 다시 시작하면 적용됩니다.")
 
     # ================================================================== 종료
     def _quit_app(self) -> None:
@@ -962,6 +1187,12 @@ class App:
             t.join(10.0)
         exit_step("quit: session saved")
         self.pipe.stop()
+        try:  # 외장 GPU 번역 엔진을 바로 끝낸다 (작업 개체 덕에 어차피 같이 끝나지만 빨리 GPU 를 놓아 주게)
+            proc = getattr(getattr(self.pipe.translator, "llm", None), "proc", None)
+            if proc is not None and proc.poll() is None:
+                proc.terminate()
+        except Exception:
+            pass
         self.tray.hide()
         exit_step("quit: done")
 
@@ -996,6 +1227,15 @@ class App:
             QTimer.singleShot(int(float(on) * 1000), lambda: self.a_mt.setChecked(True))
             if off:
                 QTimer.singleShot(int(float(off) * 1000), lambda: self.a_mt.setChecked(False))
+        for var, apply in (("NPU_CAPTION_TEST_MTDEV", self._set_mt_device),  # "초:장치|초:장치" — 번역 장치 바꾸기
+                           ("NPU_CAPTION_TEST_SUMMARY", lambda v: self._set_summary_enabled(v == "1"))):  # "초:0|초:1"
+            for item in (os.environ.get(var) or "").split("|"):
+                sec, _, val = item.partition(":")
+                if sec and val:
+                    QTimer.singleShot(int(float(sec) * 1000), lambda v=val, f=apply: f(v))
+        start_test = os.environ.get("NPU_CAPTION_TEST_START")
+        if start_test:  # 지정한 시각에 '● 기록 시작' 누르기 흉내
+            QTimer.singleShot(int(float(start_test) * 1000), self.start_session)
         memo_test = os.environ.get("NPU_CAPTION_TEST_MEMO")
         if memo_test:  # "초:내용|초:내용" — 지정한 시각에 메모 줄 입력 흉내
             for item in memo_test.split("|"):
@@ -1016,6 +1256,9 @@ class App:
         self._fill_caption_menu()  # 자막 모양 메뉴가 지금 값으로 만들어지는지
         self.overlay.grab().save(os.path.join(snap_dir, "overlay_at_ui.png"))
         self.open_history()
+        self.qapp.processEvents()
+        self.history_win.grab().save(os.path.join(snap_dir, "history_list.png"))
+        self.history_win.tabs.setCurrentIndex(1)
         self.history_win.query.setText("money")
         self.history_win.search()
         self.qapp.processEvents()

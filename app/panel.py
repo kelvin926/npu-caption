@@ -1,6 +1,7 @@
 """노트 창: 실시간 요약 · 전체 기록 · 타임스탬프 메모 · 녹음 재생.
 
 mode
+  "idle"   : 프로그램을 켜고 아직 기록을 시작하지 않음 ('● 기록 시작' 버튼)
   "live"   : 지금 기록 중인 세션
   "ended"  : 방금 끝난 세션 (새 기록 시작 버튼)
   "review" : 지난 기록 열어 보기
@@ -35,6 +36,7 @@ QPushButton:hover, QToolButton:hover { background: #283042; }
 QPushButton:disabled { color: #5b6372; }
 QPushButton#Primary { background: #2563eb; border-color: #2563eb; color: white; }
 QPushButton#Primary:hover { background: #3b74f0; }
+QPushButton#Primary:disabled { background: #1c2a4a; border-color: #1c2a4a; color: #6b7a99; }
 QPushButton#Danger { background: #3a1f24; border-color: #5a2a31; color: #ffb4ab; }
 QToolButton::menu-indicator { image: none; }
 QTabWidget::pane { border: none; }
@@ -67,6 +69,7 @@ class NotePanel(QWidget):
     play_requested = Signal(float)
     stop_requested = Signal()
     summarize_requested = Signal()
+    summary_toggled = Signal(bool)  # 실시간 요약 켜기(True)/끄기(False) — 끄면 요약 모델을 내린다
     pause_toggled = Signal(bool)
     end_requested = Signal()
     new_requested = Signal()
@@ -87,6 +90,8 @@ class NotePanel(QWidget):
         self._summary_text = session.summary if session else ""
         self._summary_busy = False
         self._summary_at = ""
+        self._summary_on = True
+        self._summary_loading = False
         self._paused = False
         self._playing = False
         self._play_pos = 0.0
@@ -164,8 +169,12 @@ class NotePanel(QWidget):
         self.summary_info.setObjectName("Muted")
         self.btn_summary = QPushButton("지금 요약")
         self.btn_summary.clicked.connect(self.summarize_requested.emit)
+        self.btn_sum_onoff = QPushButton("요약 끄기")
+        self.btn_sum_onoff.setToolTip("실시간 요약을 끄면 요약 모델을 메모리에서 내려 그래픽 자원·전력을 아낍니다")
+        self.btn_sum_onoff.clicked.connect(lambda: self.summary_toggled.emit(not self._summary_on))
         sh.addWidget(self.summary_info, 1)
         sh.addWidget(self.btn_summary)
+        sh.addWidget(self.btn_sum_onoff)
         sl.addLayout(sh)
         self.summary_view = QTextBrowser()
         self.summary_view.setOpenLinks(False)
@@ -252,14 +261,22 @@ class NotePanel(QWidget):
         self.rec.setVisible(live)
         self.btn_pause.setVisible(live)
         self.btn_end.setVisible(live)
-        self.btn_new.setVisible(mode == "ended")
+        self.btn_new.setVisible(mode in ("ended", "idle"))
+        self.btn_new.setText("● 기록 시작" if mode == "idle" else "새 기록 시작")
         self.btn_star.setVisible(live)
         self.btn_summary.setText("지금 요약" if live else "요약 다시 만들기")
+        self.btn_summary.setVisible(mode != "idle")
+        self.btn_sum_onoff.setVisible(mode != "review")
         if mode == "review" and self.session is not None:
             self.setWindowTitle(f"NPU 노트 — {self.session.title} (지난 기록)")
             self.clock_label.setText(fmt_ts(self.session.duration))
         elif mode == "ended":
             self.status.setText("기록이 끝났습니다. 타임스탬프를 누르면 녹음을 들을 수 있습니다.")
+        elif mode == "idle":
+            self.setWindowTitle("NPU 노트")
+            self.clock_label.setText("00:00")
+            self.title.setPlaceholderText("기록을 시작하면 제목이 생깁니다")
+        self._render_summary()
         self._update_summary_info()
 
     def set_session(self, session: Session) -> None:
@@ -272,6 +289,28 @@ class NotePanel(QWidget):
         self._render_summary()
         self._render_transcript()
         self.memo.setFocus()  # 창을 열면 바로 메모를 쓸 수 있게 (제목 칸이 아니라)
+
+    def clear_session(self) -> None:
+        """보던 기록이 지워졌을 때: 빈 화면으로 ('● 기록 시작' 을 기다린다)."""
+        self.session = None
+        self.title.setText("")
+        self._summary_text = ""
+        self._summary_at = ""
+        self._partial = None
+        self.memo.set_lines([])
+        self.transcript.setHtml("")
+        self.set_mode("idle")
+
+    def set_summary_enabled(self, on: bool, loading: bool = False) -> None:
+        """실시간 요약이 켜졌는지(요약 모델이 올라가 있는지) 보여 준다."""
+        self._summary_on = on
+        self._summary_loading = loading
+        self.btn_sum_onoff.setText("요약 켜는 중…" if loading else ("요약 끄기" if on else "요약 켜기"))
+        self.btn_sum_onoff.setEnabled(not loading)
+        self.btn_summary.setEnabled(on and not loading and not self._summary_busy)
+        self.tabs.setTabText(0, "요약" if on or loading else "요약 (꺼짐)")
+        self._render_summary()
+        self._update_summary_info()
 
     def set_status(self, text: str) -> None:
         self.status.setText(text)
@@ -376,23 +415,34 @@ class NotePanel(QWidget):
 
     def set_summary_busy(self, busy: bool) -> None:
         self._summary_busy = busy
-        self.btn_summary.setEnabled(not busy)
+        self.btn_summary.setEnabled(not busy and self._summary_on and not self._summary_loading)
         self._update_summary_info()
 
     def _render_summary(self) -> None:
         sb = self.summary_view.verticalScrollBar()
         old = sb.value()
-        if self._summary_text.strip():
+        if self.mode != "review" and not self._summary_on and not self._summary_loading:
+            msg = ("실시간 요약이 꺼져 있습니다. 요약 모델을 내려 두어 내장 그래픽을 쓰지 않습니다.<br>"
+                   "'요약 켜기' 를 누르면 다시 켭니다 (켜면 그때까지의 내용부터 요약합니다).")
+            self.summary_view.setHtml(f"<p style='color:#6b7385'>{msg}</p>")
+        elif self._summary_text.strip():
             self.summary_view.setMarkdown(_link_timestamps_md(self._summary_text))
         else:
-            msg = ("요약은 내용이 조금 쌓이면 자동으로 만들어집니다 (약 1분마다 갱신)."
-                   if self.mode == "live" else "요약이 없습니다. '요약 다시 만들기' 를 눌러 보세요.")
+            msg = {"live": "요약은 내용이 조금 쌓이면 자동으로 만들어집니다 (약 1분마다 갱신).",
+                   "idle": "기록을 시작하면 들은 내용이 쌓이는 대로 여기에 요약합니다."}.get(
+                       self.mode, "요약이 없습니다. '요약 다시 만들기' 를 눌러 보세요.")
             self.summary_view.setHtml(f"<p style='color:#6b7385'>{msg}</p>")
         sb.setValue(old)
 
     next_summary_in: Callable[[], float | None] = staticmethod(lambda: None)
 
     def _update_summary_info(self) -> None:
+        if self._summary_loading:
+            self.summary_info.setText("요약 모델을 올리는 중…")
+            return
+        if not self._summary_on and self.mode != "review":
+            self.summary_info.setText("요약 꺼짐")
+            return
         if self._summary_busy:
             self.summary_info.setText("요약 정리 중…")
             return

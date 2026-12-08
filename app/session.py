@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import json
+import sys
 import threading
 import wave
 from dataclasses import asdict, dataclass, field
@@ -460,3 +461,32 @@ class Recorder:
             if self._w is not None:
                 self._w.close()
                 self._w = None
+
+
+def move_to_recycle_bin(folders: list[Path]) -> list[tuple[Path, str]]:
+    """기록 폴더들을 휴지통으로 옮긴다 (Windows 휴지통에서 되살릴 수 있다). 실패한 것만 (폴더, 이유) 로 돌려준다."""
+    failed: list[tuple[Path, str]] = []
+    if sys.platform != "win32":
+        return [(Path(f), "휴지통은 Windows 에서만 지원합니다") for f in folders]
+    import ctypes
+    from ctypes import wintypes
+
+    class SHFILEOPSTRUCTW(ctypes.Structure):
+        _fields_ = [("hwnd", wintypes.HWND), ("wFunc", wintypes.UINT), ("pFrom", wintypes.LPCWSTR),
+                    ("pTo", wintypes.LPCWSTR), ("fFlags", ctypes.c_uint16), ("fAnyOperationsAborted", wintypes.BOOL),
+                    ("hNameMappings", ctypes.c_void_p), ("lpszProgressTitle", wintypes.LPCWSTR)]
+
+    shell32 = ctypes.windll.shell32
+    for f in folders:
+        f = Path(f)
+        if not f.exists():
+            continue
+        op = SHFILEOPSTRUCTW()
+        op.wFunc = 3  # FO_DELETE
+        op.pFrom = str(f.resolve()) + "\0\0"
+        # FOF_ALLOWUNDO(휴지통) | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI
+        op.fFlags = 0x40 | 0x10 | 0x4 | 0x400
+        rc = shell32.SHFileOperationW(ctypes.byref(op))
+        if rc != 0 or op.fAnyOperationsAborted or f.exists():
+            failed.append((f, f"오류 코드 {rc} (녹음을 재생 중이거나 다른 프로그램이 파일을 쓰는 중일 수 있습니다)"))
+    return failed
