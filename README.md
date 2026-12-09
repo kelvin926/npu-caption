@@ -1,6 +1,6 @@
 # Live Translator
 
-영어 회의를 한국어 자막으로 실시간 통역해 주는 Windows 프로그램입니다.
+영어 회의를 한국어 자막으로 실시간 통역해 주는 프로그램입니다 (Windows, macOS Apple Silicon, Ubuntu).
 Zoom, Teams, 브라우저 회의처럼 PC 에서 나는 소리를 이 PC 안에서 받아 적고 번역해 화면 위에 자막으로 띄우고,
 옆의 노트 창에는 기록, 요약, 메모를 남깁니다. **소리와 글은 인터넷으로 나가지 않습니다.**
 
@@ -31,8 +31,8 @@ Zoom, Teams, 브라우저 회의처럼 PC 에서 나는 소리를 이 PC 안에�
 
 | | |
 |---|---|
-| 운영체제 | Windows 11 64비트 (Windows 10 은 앱별 소리 받기 대신 출력 장치 소리를 통째로 받습니다) |
-| Python | 3.12 64비트. 없으면 설치 파일이 물어본 뒤 설치합니다 |
+| 운영체제 | Windows 11 64비트, macOS 13 이상 (Apple Silicon), Ubuntu 22.04 이상 (x86_64) |
+| Python | 3.12. 설치 파일(Windows), install.sh(macOS, Ubuntu)가 알아서 준비합니다 |
 | 메모리 | 16GB 이상 권장 (모델을 함께 올리면 10GB 넘게 씁니다. 32GB 에서 확인) |
 | 디스크 | 약 10\~20GB (NPU 가 있으면 NPU 용 모델 변환에 잠시 35GB 안팎) |
 | 선택 | 외장 GPU (NVIDIA, AMD, Intel Arc, 메모리 6GB 이상): 고성능 모드. CUDA 는 필요 없습니다 (Vulkan) |
@@ -52,6 +52,8 @@ Zoom, Teams, 브라우저 회의처럼 PC 에서 나는 소리를 이 PC 안에�
 
 ## 설치
 
+### Windows
+
 1. [릴리즈](https://github.com/kelvin926/npu-caption/releases/latest)에서 `LiveTranslator-<판>-Setup.exe` 를 받아 실행합니다 (예: `LiveTranslator-1.0.1-Setup.exe`).
    서명하지 않은 프로그램이라 Windows 가 "PC 보호" 창을 띄우면 **추가 정보** 를 누른 뒤 **실행** 을 누르세요.
 2. 콘솔 창이 열리고 설치가 이어집니다. Python 3.12 가 없으면 설치할지 묻습니다.
@@ -62,7 +64,7 @@ Zoom, Teams, 브라우저 회의처럼 PC 에서 나는 소리를 이 PC 안에�
 - 새 판의 설치 파일을 실행하면 받은 모델은 그대로 두고 프로그램만 바뀝니다. 설치 기록은 `%USERPROFILE%\.npu-caption\logs\install.log` 에 남습니다.
 - 처음 실행할 때는 NPU 용 컴파일로 몇 분 걸리고, 그다음부터는 20초 안팎에 준비됩니다.
 
-### 소스에서 설치
+### Windows 소스에서 설치 (개발용)
 
 ```powershell
 git clone https://github.com/kelvin926/npu-caption.git
@@ -77,13 +79,57 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 - `install.ps1` 은 프로그램을 복사하고 시작 메뉴에 **Live Translator** 바로가기를 만듭니다.
 - 설치 파일은 `installer\build.ps1` 로 만듭니다 (Windows 에 들어 있는 IExpress 사용, `dist\` 에 생김).
 
+### macOS (Apple Silicon)
+
+1. [릴리즈](https://github.com/kelvin926/npu-caption/releases/latest)에서 `LiveTranslator-<판>-macOS-arm64.zip` 을 받습니다
+   (Safari 는 받으면서 `다운로드` 폴더에 풀어 줍니다).
+2. **터미널** 앱을 열고 아래를 붙여 넣습니다 (판 번호는 받은 파일에 맞게).
+
+   ```bash
+   bash ~/Downloads/LiveTranslator-1.1.0-macOS-arm64/install.sh
+   ```
+
+   Python 3.12 가상환경(시스템 Python 은 건드리지 않음), 번역 엔진(Metal), 모델(약 6GB)을 받고
+   `~/Applications` 에 **Live Translator** 앱을 만듭니다. 폴더 안의 `Live Translator 설치.command` 를 더블클릭해도 되는데,
+   macOS 가 막으면 **시스템 설정 > 개인정보 보호 및 보안** 아래쪽의 **그래도 열기** 를 누르세요.
+3. `~/Applications` 의 **Live Translator** 를 엽니다. 처음 기록할 때 macOS 가 **마이크** 와
+   **화면 및 시스템 오디오 녹음** 권한을 묻습니다 (PC 소리를 받는 데 필요). 허용한 뒤 프로그램을 다시 켜세요.
+
+### Ubuntu (Linux x86_64)
+
+1. [릴리즈](https://github.com/kelvin926/npu-caption/releases/latest)에서 `LiveTranslator-<판>-linux-x64.tar.gz` 를 받습니다.
+2. 터미널에서:
+
+   ```bash
+   cd ~/Downloads
+   tar xzf LiveTranslator-1.1.0-linux-x64.tar.gz
+   bash LiveTranslator-1.1.0-linux-x64/install.sh
+   ```
+
+   빠진 시스템 패키지(parec, PortAudio, Vulkan, 한글 글꼴 등)가 있으면 `sudo apt-get install` 로 설치할지 묻습니다.
+3. 프로그램 메뉴의 **Live Translator** 를 누르거나, 터미널에서 `~/.npu-caption/program/run.sh` 로 실행합니다.
+
+### OS 마다 다른 점
+
+| | Windows | macOS (Apple Silicon) | Ubuntu |
+|---|---|---|---|
+| PC 소리 받기 | 이 프로그램 소리를 뺀 PC 전체, 또는 앱 하나 | 이 프로그램 소리를 뺀 PC 전체 (화면 녹화 권한) | 기본 출력 장치의 소리 (PipeWire, PulseAudio) |
+| 받아 적기 | Intel GPU, NPU, CPU | CPU | Intel GPU, CPU |
+| 번역 | 내장, 외장 GPU (Vulkan), NPU, CPU | Apple GPU (Metal), CPU | GPU (Vulkan), CPU |
+| 요약 | NPU, Intel GPU | 요약 모델을 따로 받으면 CPU | Intel GPU, CPU |
+| 단축키 | 어디서나 (전역) | 이 프로그램 창이 앞에 있을 때 | 이 프로그램 창이 앞에 있을 때 |
+| 회의 소리 켬/끔 (VB-CABLE) | 있음 | 없음 | 없음 |
+
+요약 모델(Qwen3-8B)은 NPU, Intel GPU 가 없으면 받지 않습니다. CPU 로 요약하려면
+`~/.npu-caption/venv/bin/python ~/.npu-caption/program/scripts/download_models.py --all` 로 받은 뒤 메뉴에서 켭니다 (느립니다).
+
 ## 쓰는 법
 
-1. 작업 표시줄의 **Live Translator** 를 누릅니다. 켜기만 해서는 녹음하지 않습니다.
+1. **Live Translator** 를 켭니다 (Windows 작업 표시줄, macOS 응용 프로그램, Ubuntu 프로그램 메뉴). 켜기만 해서는 녹음하지 않습니다.
 2. 자막 창 가운데의 **● 기록 시작** (또는 `Ctrl+Alt+S`) 을 누르면 받아 적고 번역하며 기록합니다.
    저장 없이 자막만 보려면 옆의 **자막만** 을 누릅니다.
 3. 노트 창(`Ctrl+Alt+N`) 위쪽의 콘솔에서 입력, 회의 소리, 언어, 모드를 바로 바꿉니다.
-4. **기록 종료** 를 누르면 저장 방법을 고릅니다. 기록은 `%USERPROFILE%\.npu-caption\sessions` 에 남고 `지난 기록` 에서 다시 엽니다.
+4. **기록 종료** 를 누르면 저장 방법을 고릅니다. 기록은 `~/.npu-caption/sessions` (Windows 는 `%USERPROFILE%\.npu-caption\sessions`) 에 남고 `지난 기록` 에서 다시 엽니다.
 
 화면, 메뉴, 단축키, 설정은 [자세한 사용법](docs/GUIDE.md) 에 있습니다.
 
