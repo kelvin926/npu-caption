@@ -241,6 +241,16 @@ def _prepare_gui_process() -> None:
         LOG_DIR.mkdir(parents=True, exist_ok=True)
         log = open(LOG_DIR / "app.log", "w", encoding="utf-8", buffering=1)
         sys.stdout = sys.stderr = log
+    if sys.platform == "darwin":
+        try:  # 메뉴 막대와 Dock 에 'Python' 대신 프로그램 이름이 보이게 (Qt 가 이 값을 읽는다)
+            from Foundation import NSBundle
+
+            bundle = NSBundle.mainBundle()
+            info = bundle.localizedInfoDictionary() or bundle.infoDictionary()
+            if info is not None:
+                info["CFBundleName"] = APP_NAME
+        except Exception:  # noqa: BLE001
+            pass
     if sys.platform == "win32":
         import ctypes
 

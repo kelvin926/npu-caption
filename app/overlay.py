@@ -138,9 +138,32 @@ class CaptionOverlay(QWidget):
         self.setWindowFlags(flags)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        # macOS: 도구 창은 다른 앱(Zoom 등)을 누르면 숨는다. 자막은 늘 보이게
+        self.setAttribute(Qt.WidgetAttribute.WA_MacAlwaysShowToolWindow)
         self.setMouseTracking(True)
         self.setMinimumSize(360, 90)
         self._restore_geometry()
+
+    def showEvent(self, e) -> None:  # noqa: N802
+        super().showEvent(e)
+        self._mac_all_spaces()
+
+    def _mac_all_spaces(self) -> None:
+        """macOS: 모든 데스크톱(Spaces)과 전체 화면 앱(전체 화면 Zoom, Teams) 위에도 자막이 보이게."""
+        import sys
+
+        if sys.platform != "darwin":
+            return
+        try:
+            import objc
+
+            view = objc.objc_object(c_void_p=int(self.winId()))
+            win = view.window()
+            if win is not None:
+                # NSWindowCollectionBehaviorCanJoinAllSpaces(1) | FullScreenAuxiliary(256)
+                win.setCollectionBehavior_(win.collectionBehavior() | 1 | 256)
+        except Exception:  # noqa: BLE001  (화면 없는 시험 환경 등)
+            pass
 
     def _migrate_qsettings(self) -> None:
         """예전에는 불투명도, 원문 표시를 QSettings 에 따로 두었다 → 설정(config.json)으로 옮긴다."""
