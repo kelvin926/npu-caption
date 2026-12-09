@@ -54,7 +54,7 @@ Zoom, Teams, 브라우저 회의처럼 PC 에서 나는 소리를 이 PC 안에�
 
 ### Windows
 
-1. [릴리즈](https://github.com/kelvin926/npu-caption/releases/latest)에서 `LiveTranslator-<판>-Setup.exe` 를 받아 실행합니다 (예: `LiveTranslator-1.0.1-Setup.exe`).
+1. [릴리즈](https://github.com/kelvin926/npu-caption/releases/latest)에서 `LiveTranslator-<판>-Setup.exe` 를 받아 실행합니다 (예: `LiveTranslator-1.1.1-Setup.exe`).
    서명하지 않은 프로그램이라 Windows 가 "PC 보호" 창을 띄우면 **추가 정보** 를 누른 뒤 **실행** 을 누르세요.
 2. 콘솔 창이 열리고 설치가 이어집니다. Python 3.12 가 없으면 설치할지 묻습니다.
    이 PC 에 맞는 모델을 받느라 5\~20GB, 인터넷 속도에 따라 10분\~1시간 걸립니다 (NPU 가 있으면 NPU 용 번역 모델 변환에 20\~40분 더).
@@ -86,7 +86,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 2. **터미널** 앱을 열고 아래를 붙여 넣습니다 (판 번호는 받은 파일에 맞게).
 
    ```bash
-   bash ~/Downloads/LiveTranslator-1.1.0-macOS-arm64/install.sh
+   bash ~/Downloads/LiveTranslator-1.1.1-macOS-arm64/install.sh
    ```
 
    Python 3.12 가상환경(시스템 Python 은 건드리지 않음), 번역 엔진(Metal), 모델(약 6GB)을 받고
@@ -102,8 +102,8 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 
    ```bash
    cd ~/Downloads
-   tar xzf LiveTranslator-1.1.0-linux-x64.tar.gz
-   bash LiveTranslator-1.1.0-linux-x64/install.sh
+   tar xzf LiveTranslator-1.1.1-linux-x64.tar.gz
+   bash LiveTranslator-1.1.1-linux-x64/install.sh
    ```
 
    빠진 시스템 패키지(parec, PortAudio, Vulkan, 한글 글꼴 등)가 있으면 `sudo apt-get install` 로 설치할지 묻습니다.

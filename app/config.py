@@ -28,7 +28,7 @@ LOG_DIR = DATA_DIR / "logs"
 # 프로그램 이름 (2026-12-09 사용자가 정함. 예전 'NPU 실시간 자막').
 # 작업 표시줄 묶음 이름(APP_ID), 저장 위치, QSettings 이름은 예전 그대로 둔다 (고정해 둔 아이콘, 창 위치가 이어지게)
 APP_NAME = "Live Translator"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.1.1"
 APP_TAGLINE = "영어 회의 실시간 통역 자막"
 APP_ID = "NpuCaption.RealtimeCaption"
 # 이미 실행 중인 프로그램에 "노트 창 보여 줘" / "종료" 를 전하는 통로 이름
