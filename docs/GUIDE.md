@@ -28,6 +28,10 @@
 
 ## 설치 자세히
 
+보통은 [릴리즈](https://github.com/kelvin926/npu-caption/releases/latest)의 설치 파일(`LiveTranslator-<판>-Setup.exe`)을 실행하면 됩니다. 설치 파일은 아래의 `setup.ps1` 과 `install.ps1` 을 차례로 실행하고, Python 3.12 가 없으면 물어본 뒤 설치합니다 (winget, 안 되면 python.org 의 공식 설치 파일을 받아 서명을 확인한 뒤 설치). 설치 기록은 `%USERPROFILE%\.npu-caption\logs\install.log` 에 남습니다.
+
+소스에서 직접 설치할 때는 아래처럼 합니다.
+
 준비물: **Python 3.12 64비트** (python.org 설치 파일, 'Add python.exe to PATH' 체크. Microsoft Store 의 python 은 안 됨),
 최신 Intel NPU, 그래픽 드라이버. (외장 GPU 번역을 쓰려면 NVIDIA 드라이버도.)
 

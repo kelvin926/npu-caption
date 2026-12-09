@@ -32,7 +32,7 @@ Zoom, Teams, 브라우저 회의처럼 PC 에서 나는 소리를 이 PC 안에�
 | | |
 |---|---|
 | 운영체제 | Windows 11 64비트 (Windows 10 은 앱별 소리 받기 대신 출력 장치 소리를 통째로 받습니다) |
-| Python | 3.12 64비트 ([python.org](https://www.python.org/) 설치 파일, 'Add python.exe to PATH' 체크) |
+| Python | 3.12 64비트. 없으면 설치 파일이 물어본 뒤 설치합니다 |
 | 메모리 | 16GB 이상 권장 (모델을 함께 올리면 10GB 넘게 씁니다. 32GB 에서 확인) |
 | 디스크 | 약 10~20GB (NPU 가 있으면 NPU 용 모델 변환에 잠시 35GB 안팎) |
 | 선택 | 외장 GPU (NVIDIA, AMD, Intel Arc, 메모리 6GB 이상): 고성능 모드. CUDA 는 필요 없습니다 (Vulkan) |
@@ -52,7 +52,17 @@ Zoom, Teams, 브라우저 회의처럼 PC 에서 나는 소리를 이 PC 안에�
 
 ## 설치
 
-PowerShell 에서:
+1. [릴리즈](https://github.com/kelvin926/npu-caption/releases/latest)에서 `LiveTranslator-1.0-Setup.exe` 를 받아 실행합니다.
+   서명하지 않은 프로그램이라 Windows 가 "PC 보호" 창을 띄우면 **추가 정보** 를 누른 뒤 **실행** 을 누르세요.
+2. 콘솔 창이 열리고 설치가 이어집니다. Python 3.12 가 없으면 설치할지 묻습니다.
+   이 PC 에 맞는 모델을 받느라 5~20GB, 인터넷 속도에 따라 10분~1시간 걸립니다 (NPU 가 있으면 NPU 용 번역 모델 변환에 20~40분 더).
+3. 끝나면 시작 메뉴의 **Live Translator** 를 누릅니다. 작업 표시줄에 두려면 시작 메뉴에서 오른쪽 클릭한 뒤 **작업 표시줄에 고정** 을 누르세요.
+
+- 프로그램과 모델은 `%USERPROFILE%\.npu-caption` 아래에 들어갑니다. 관리자 권한은 필요 없습니다.
+- 새 판의 설치 파일을 실행하면 받은 모델은 그대로 두고 프로그램만 바뀝니다. 설치 기록은 `%USERPROFILE%\.npu-caption\logs\install.log` 에 남습니다.
+- 처음 실행할 때는 NPU 용 컴파일로 몇 분 걸리고, 그다음부터는 20초 안팎에 준비됩니다.
+
+### 소스에서 설치
 
 ```powershell
 git clone https://github.com/kelvin926/npu-caption.git
@@ -61,12 +71,11 @@ powershell -ExecutionPolicy Bypass -File .\setup.ps1
 powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
-- `setup.ps1` 은 가상환경, 패키지, 모델, 번역 엔진(llama.cpp)을 `%USERPROFILE%\.npu-caption` 아래에 받습니다.
-  이 PC 에 있는 장치에 맞춰 받습니다: NPU 가 있으면 NPU 용 번역 모델(A.X 4.0 Light)을 받아 변환하고 (20~40분),
-  NPU, Intel GPU 가 없으면 요약 모델은 건너뜁니다 (`scripts/download_models.py --all` 로 받을 수 있음). 다시 실행하면 받은 것은 건너뜁니다.
+- `setup.ps1` 은 가상환경, 패키지, 번역 엔진(llama.cpp), 모델을 이 PC 에 있는 장치에 맞춰 받습니다:
+  NPU 가 있으면 NPU 용 번역 모델(A.X 4.0 Light)을 받아 변환하고, NPU, Intel GPU 가 없으면 요약 모델은 건너뜁니다
+  (`scripts/download_models.py --all` 로 받을 수 있음). 다시 실행하면 받은 것은 건너뜁니다.
 - `install.ps1` 은 프로그램을 복사하고 시작 메뉴에 **Live Translator** 바로가기를 만듭니다.
-  시작 메뉴에서 오른쪽 클릭한 뒤 **작업 표시줄에 고정** 을 누르면 됩니다.
-- 처음 실행할 때는 NPU 용 컴파일로 몇 분 걸리고, 그다음부터는 20초 안팎에 준비됩니다.
+- 설치 파일은 `installer\build.ps1` 로 만듭니다 (Windows 에 들어 있는 IExpress 사용, `dist\` 에 생김).
 
 ## 쓰는 법
 
