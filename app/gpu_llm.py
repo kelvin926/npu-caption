@@ -1,4 +1,4 @@
-"""NVIDIA 외장 그래픽카드(RTX 5070 등)에서 번역 모델을 돌리는 엔진.
+"""llama.cpp 로 번역 모델을 돌리는 엔진: 내장 GPU(Intel Arc, 기본) 또는 외장 NVIDIA(RTX 5070 등, 고를 때).
 
 OpenVINO 는 NVIDIA 를 OpenCL 로만 써서 문장당 13초가 걸렸다. 그래서 llama.cpp 의 llama-server(Vulkan 빌드)를
 따로 띄워 번역 모델(GGUF)을 올리고 HTTP(127.0.0.1)로 주고받는다.
@@ -29,13 +29,23 @@ from .llm import strip_think
 
 LLAMA_DIR = DATA_DIR / "llama"
 SERVER_EXE = LLAMA_DIR / "llama-server.exe"
-NVIDIA = "NVIDIA"  # 설정의 장치 이름 (번역만)
+NVIDIA = "NVIDIA"  # 설정의 장치 이름 (번역만): 외장 RTX
+IGPU = "IGPU"  # 설정의 장치 이름 (번역만): 내장 GPU 에서 llama.cpp (OpenVINO 의 "GPU.0" 과 따로)
 _CTX = 4096
 _STOPS = ["<|im_end|>", "<|endoftext|>", "<|im_start|>"]
 
 
 def is_nvidia(device: str) -> bool:
     return (device or "").strip().upper() in ("NVIDIA", "CUDA", "DGPU")
+
+
+def is_igpu(device: str) -> bool:
+    return (device or "").strip().upper() == IGPU
+
+
+def is_llama(device: str) -> bool:
+    """llama.cpp 엔진(이 파일)으로 번역하는 장치인가 (외장 NVIDIA 또는 내장 GPU)."""
+    return is_nvidia(device) or is_igpu(device)
 
 
 LEGACY_GGUF = "A.X-4.0-Light-Q4_K_M.gguf"  # 2026-12-09 까지의 외장 GPU 번역 모델
@@ -71,9 +81,9 @@ def model_label(model: Path) -> str:
 def missing(cfg: Config) -> str:
     """준비가 안 됐으면 이유, 다 있으면 ""."""
     if not SERVER_EXE.exists():
-        return "외장 GPU 엔진(llama.cpp)이 설치되지 않았습니다 (scripts/setup_dgpu.py)"
+        return "번역 엔진(llama.cpp)이 설치되지 않았습니다 (scripts/setup_dgpu.py)"
     if not gguf_path(cfg).exists():
-        return f"외장 GPU 용 번역 모델이 없습니다: {gguf_path(cfg).name} (scripts/setup_dgpu.py)"
+        return f"번역 모델이 없습니다: {gguf_path(cfg).name} (scripts/setup_dgpu.py)"
     return ""
 
 
@@ -83,6 +93,12 @@ def _no_window() -> int:
 
 def find_nvidia_device() -> str | None:
     """llama.cpp 가 보는 장치 중 NVIDIA 것의 이름 (예: 'Vulkan1')."""
+    return find_device(NVIDIA)
+
+
+def find_device(device: str) -> str | None:
+    """llama.cpp 가 보는 장치 이름 (예: NVIDIA → 'Vulkan1', IGPU → 'Vulkan0')."""
+    want = ("INTEL",) if is_igpu(device) else ("NVIDIA", "GEFORCE")
     try:
         out = subprocess.run([str(SERVER_EXE), "--list-devices"], capture_output=True, text=True, timeout=60,
                              creationflags=_no_window(), encoding="utf-8", errors="replace")
@@ -90,7 +106,7 @@ def find_nvidia_device() -> str | None:
         return None
     for line in (out.stdout + out.stderr).splitlines():
         name, _, desc = line.strip().partition(":")
-        if name.startswith(("Vulkan", "CUDA")) and ("NVIDIA" in desc.upper() or "GEFORCE" in desc.upper()):
+        if name.startswith(("Vulkan", "CUDA")) and any(w in desc.upper() for w in want):
             return name
     return None
 
@@ -145,17 +161,22 @@ _job: _Job | None = None
 class GpuLLM:
     """llama-server 하나를 띄워 두고 번역 요청을 차례로 보낸다 (llm.LLM.chat 과 같은 모양)."""
 
-    fast = True  # 번역이 빨라서 말하는 도중의 중간 결과도 번역해 보여 줄 수 있다
+    external = True  # 따로 띄운 엔진: 죽으면 다시 띄우고, 계속 실패하면 NPU 로 바꾼다
 
-    def __init__(self, cfg: Config, on_status: Callable[[str], None] = lambda m: None):
+    def __init__(self, cfg: Config, on_status: Callable[[str], None] = lambda m: None, device: str = NVIDIA):
         global _job
         why = missing(cfg)
         if why:
             raise FileNotFoundError(why)
-        dev = find_nvidia_device()
+        dev = find_device(device)
         if dev is None:
-            raise RuntimeError("NVIDIA 그래픽카드를 찾지 못했습니다 (드라이버·전원 설정을 확인하세요)")
-        self.device = NVIDIA
+            raise RuntimeError("NVIDIA 그래픽카드를 찾지 못했습니다 (드라이버·전원 설정을 확인하세요)" if is_nvidia(device)
+                               else "내장 GPU 를 llama.cpp(Vulkan)에서 찾지 못했습니다 (그래픽 드라이버를 확인하세요)")
+        self.device = IGPU if is_igpu(device) else NVIDIA
+        # 말하는 도중의 중간 결과도 매번 번역해 보여 줄 만큼 빠른가: 외장 GPU 만.
+        # 내장 GPU 는 음성 인식과 같은 GPU 를 쓰므로 미리 번역은 NPU 처럼 번역이 놀 때만 (인식이 밀리지 않게)
+        self.fast = not is_igpu(device)
+        self.where = "내장 GPU" if is_igpu(device) else "외장 GPU"
         self.model = gguf_path(cfg)
         self.draft = draft_path(cfg, self.model)
         self.label = model_label(self.model)
@@ -175,7 +196,7 @@ class GpuLLM:
         self._restarts: list[float] = []
         self.proc = None
         self._log = None
-        on_status(f"외장 GPU 번역 엔진 시작 중… ({dev})")
+        on_status(f"{self.where} 번역 엔진 시작 중… ({dev})")
         self._spawn()
         try:  # 첫 생성은 그래픽 파이프라인을 만드느라 몇 초 걸린다: 첫 문장이 늦지 않게 미리 한 번
             self.chat("Translate into Korean.", "Hello, everyone.", 8)
@@ -191,7 +212,9 @@ class GpuLLM:
                 self._log.close()
             except Exception:  # noqa: BLE001
                 pass
-        self._log = open(LOG_DIR / "llama-server.log", "a" if self._restarts else "w", encoding="utf-8",
+        # 장치를 바꾸는 동안 두 엔진이 잠깐 같이 떠 있을 수 있어 기록 파일을 나눈다
+        name = "llama-server-igpu.log" if self.device == IGPU else "llama-server.log"
+        self._log = open(LOG_DIR / name, "a" if self._restarts else "w", encoding="utf-8",
                          errors="replace")
         self.port = _free_port()
         args = [str(SERVER_EXE), "-m", str(self.model), "--device", self._dev, "-ngl", "999", "-c", str(_CTX),
@@ -230,7 +253,7 @@ class GpuLLM:
         end = time.monotonic() + timeout
         while time.monotonic() < end:
             if self.proc.poll() is not None:
-                raise RuntimeError(f"외장 GPU 번역 엔진이 시작하자마자 끝났습니다 (logs/llama-server.log, "
+                raise RuntimeError(f"{self.where} 번역 엔진이 시작하자마자 끝났습니다 (logs/llama-server.log, "
                                    f"코드 {self.proc.returncode})")
             try:
                 c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=2)
@@ -243,7 +266,7 @@ class GpuLLM:
                 pass
             time.sleep(0.3)
         self._kill()
-        raise TimeoutError("외장 GPU 번역 엔진이 제때 준비되지 않았습니다 (logs/llama-server.log)")
+        raise TimeoutError(f"{self.where} 번역 엔진이 제때 준비되지 않았습니다 (logs/llama-server.log)")
 
     def close(self) -> None:
         """엔진을 끝낸다 (외장 GPU 를 놓아 준다). 진행 중인 번역이 있으면 끝날 때까지 기다린다."""
@@ -272,7 +295,7 @@ class GpuLLM:
                 resp = conn.getresponse()
                 data = resp.read()
                 if resp.status != 200:
-                    raise RuntimeError(f"외장 GPU 번역 엔진 오류 {resp.status}: {data[:200]!r}")
+                    raise RuntimeError(f"{self.where} 번역 엔진 오류 {resp.status}: {data[:200]!r}")
                 return json.loads(data)["prompt"]
             finally:
                 conn.close()
@@ -301,9 +324,9 @@ class GpuLLM:
 
         with self.lock:
             if self._closed:
-                raise RuntimeError("외장 GPU 번역 엔진을 내렸습니다")
+                raise RuntimeError(f"{self.where} 번역 엔진을 내렸습니다")
             if self.proc.poll() is not None and not self._revive():
-                raise RuntimeError("외장 GPU 번역 엔진이 꺼졌습니다 (logs/llama-server.log)")
+                raise RuntimeError(f"{self.where} 번역 엔진이 꺼졌습니다 (logs/llama-server.log)")
             try:
                 return self._generate(body(), on_partial, should_stop)
             except (OSError, http.client.HTTPException):
@@ -320,7 +343,7 @@ class GpuLLM:
             conn.request("POST", "/completion", body, {"Content-Type": "application/json"})
             resp = conn.getresponse()
             if resp.status != 200:
-                raise RuntimeError(f"외장 GPU 번역 엔진 오류 {resp.status}: {resp.read()[:200]!r}")
+                raise RuntimeError(f"{self.where} 번역 엔진 오류 {resp.status}: {resp.read()[:200]!r}")
             for raw in resp:  # 서버가 보내는 'data: {...}' 줄 (토큰마다)
                 line = raw.strip()
                 if not line.startswith(b"data:"):

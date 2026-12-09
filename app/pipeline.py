@@ -249,12 +249,13 @@ class Pipeline:
             try:
                 self.translator = Translator(self.cfg, self.glossary, on_status=self.ev.status)
             except Exception as e:  # noqa: BLE001
-                from .gpu_llm import is_nvidia
+                from .gpu_llm import is_igpu, is_llama
 
-                if not is_nvidia(self.cfg.mt_device):
+                if not is_llama(self.cfg.mt_device):
                     raise
-                # 외장 GPU 를 못 쓰면 (엔진·모델이 없거나 그래픽카드가 꺼져 있으면) NPU 로 번역한다
-                self.ev.error(f"외장 GPU 로 번역할 수 없어 NPU 로 번역합니다: {e}")
+                # llama.cpp 엔진을 못 쓰면 (엔진·모델이 없거나 그래픽카드가 꺼져 있으면) NPU 로 번역한다
+                where = "내장 GPU" if is_igpu(self.cfg.mt_device) else "외장 GPU"
+                self.ev.error(f"{where} 로 번역할 수 없어 NPU 로 번역합니다: {e}")
                 self.translator = Translator(self.cfg, self.glossary, device="NPU", on_status=self.ev.status)
                 self.mt_fell_back = True
             if self.translator.fallback:
@@ -862,12 +863,12 @@ class Pipeline:
                 self.ev.translation(target_id, full, True)
                 self.ev.stats(self._stt_q.qsize(), self._mt_q.qsize(), self._last_stt, self._last_mt)
             except Exception as e:  # noqa: BLE001
-                fast = getattr(self._mt_using, "fast", False)
+                external = getattr(self._mt_using, "external", False)
                 if job.draft:
                     continue  # 임시·미리 번역 실패는 조용히 넘긴다 (확정 번역이 뒤따른다)
                 self.ev.error(f"번역 오류: {e}")
-                if fast and not job.retried and target_id is not None:
-                    # 외장 GPU 엔진이 죽었다: 이 문장은 엔진을 바꾸면(NPU) 다시 번역한다 (임시 번역은 그대로 둔다)
+                if external and not job.retried and target_id is not None:
+                    # llama.cpp 엔진이 죽었다: 이 문장은 엔진을 바꾸면(NPU) 다시 번역한다 (임시 번역은 그대로 둔다)
                     with self._mt_q.mutex:
                         self._retry_jobs.append(job)
                     self._mt_fails += 1

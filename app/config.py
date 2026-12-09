@@ -65,7 +65,7 @@ MT_GGUF = "gemma-4-E4B_q4_0-it.gguf"
 MT_GGUF_DRAFT = "mtp-gemma-4-E4B-it-Q4_0.gguf"
 MT_MODEL = "local/A.X-4.0-Light-int4-cw-ov"
 OLD_MT_MODEL = "OpenVINO/Qwen3-8B-int4-cw-ov"  # 설정 버전 1 의 기본 번역 모델
-CONFIG_VERSION = 7
+CONFIG_VERSION = 8
 
 
 def _integrated_only(device: str) -> str:
@@ -90,9 +90,10 @@ class Config:
     # 자연스럽고("다섯 년" 같은 실수가 없다), 한국어 토큰 효율이 좋아 출력 토큰이 40% 적어 더 빠르다.
     # 미리 변환된 것이 없어 setup 때 원본을 받아 NPU 용 int4 로 직접 변환한다 (scripts/convert_model.py).
     mt_model: str = MT_MODEL
-    # "NPU" (기본, 전력 적게) 또는 "NVIDIA" (외장 RTX: llama.cpp 로 돌려 문장당 0.3초 안팎, 전력은 더 씀).
-    # 메뉴 '번역 장치' 에서 기록 중에도 바꿀 수 있다 (app/gpu_llm.py).
-    mt_device: str = "NPU"
+    # "IGPU" (기본: 내장 GPU 에서 llama.cpp 로 Gemma 4 E4B, 문장당 0.8초 안팎),
+    # "NPU" (절전: A.X 4.0 Light, 1.3초), "NVIDIA" (빠름: 외장 RTX 에서 Gemma 4 E4B, 0.4초, 전력은 더 씀).
+    # 메뉴 '번역 장치' 에서 기록 중에도 바꿀 수 있다 (app/gpu_llm.py). 엔진·모델이 없으면 NPU 로 대신한다.
+    mt_device: str = "IGPU"
     # NVIDIA 로 번역할 때 쓰는 GGUF (MODELS_DIR 안). Google Gemma 4 E4B 공식 QAT 4비트 (Apache 2.0).
     # 실제 회의 50문장 비교에서 A.X 4.0 Light 보다 잘못 옮긴 문장이 적고(15 → 6) 통역처럼 자연스러웠다.
     # 파일이 없으면 예전 A.X GGUF 를 쓴다 (app/gpu_llm.py). 받기: scripts/setup_dgpu.py
@@ -209,6 +210,8 @@ class Config:
                     data["partial_interval_s"] = 0.6  # 말하는 도중 자막·미리 번역을 더 자주 (예전 기본값만)
                 if version < 7 and data.get("mt_gguf") == "A.X-4.0-Light-Q4_K_M.gguf":
                     data["mt_gguf"] = MT_GGUF  # 외장 GPU 번역 모델을 Gemma 4 로 (파일이 없으면 A.X 를 그대로 씀)
+                if version < 8 and data.get("mt_device") == "NPU":
+                    data["mt_device"] = "IGPU"  # 기본 번역을 내장 GPU 의 Gemma 4 로 (예전 기본값 NPU 였던 설정만)
                 if version < CONFIG_VERSION and path == CONFIG_PATH:
                     cfg.migrated = True  # 바뀐 설정을 파일에도 써 두게 (main.build_config)
                 data["config_version"] = CONFIG_VERSION

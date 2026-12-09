@@ -723,16 +723,25 @@ class App:
         self._refresh_engines()
 
     def _summary_device(self) -> str:
-        """요약을 돌릴 장치: 외장 GPU 로 번역하면 NPU (내장 GPU 는 인식만), 아니면 설정의 요약 장치."""
-        if self._mt_is_nvidia() and (self.cfg.summary_device_fast or "").strip():
+        """요약을 돌릴 장치: llama.cpp 로 번역하면 (내장 GPU·외장 GPU) 놀고 있는 NPU, 아니면 설정의 요약 장치."""
+        if self._mt_is_llama() and (self.cfg.summary_device_fast or "").strip():
             return self.cfg.summary_device_fast.strip()
         return self.cfg.summary_device
+
+    def _mt_dev(self) -> str:
+        t = self.pipe.translator
+        return getattr(t, "device", None) or self.cfg.mt_device or ""
 
     def _mt_is_nvidia(self) -> bool:
         from .gpu_llm import is_nvidia
 
-        t = self.pipe.translator
-        return is_nvidia(getattr(t, "device", None) or self.cfg.mt_device)
+        return is_nvidia(self._mt_dev())
+
+    def _mt_is_llama(self) -> bool:
+        """llama.cpp 엔진(Gemma 4)으로 번역하는가: 내장 GPU(기본) 또는 외장 GPU."""
+        from .gpu_llm import is_llama
+
+        return is_llama(self._mt_dev())
 
     def _mt_label(self) -> str:
         if not self.cfg.mt_enabled:
@@ -746,13 +755,15 @@ class App:
         dev = (getattr(t, "device", None) or self.cfg.mt_device or "").upper()
         if self.a_mt_npu.actionGroup() is not None:
             self.a_mt_npu.actionGroup().setExclusionPolicy(QActionGroup.ExclusionPolicy.ExclusiveOptional)
-        for a, want in ((self.a_mt_npu, dev == "NPU"), (self.a_mt_nv, nv)):  # 내장 GPU·CPU 면 둘 다 안 고름
+        # OpenVINO 내장 GPU(GPU.0)·CPU 면 셋 다 안 고름
+        for a, want in ((self.a_mt_igpu, dev == "IGPU"), (self.a_mt_npu, dev == "NPU"), (self.a_mt_nv, nv)):
             a.blockSignals(True)
             a.setChecked(want)
             a.blockSignals(False)
-        self.a_mt_npu.setEnabled(self.cfg.mt_enabled and not self._mt_switching)
-        self.a_mt_nv.setEnabled(self.cfg.mt_enabled and not self._mt_switching)
-        short = "5070" if nv else {"NPU": "NPU", "CPU": "CPU"}.get(dev, "내장 GPU" if dev.startswith("GPU") else dev)
+        for a in (self.a_mt_igpu, self.a_mt_npu, self.a_mt_nv):
+            a.setEnabled(self.cfg.mt_enabled and not self._mt_switching)
+        short = "5070" if nv else {"NPU": "NPU", "CPU": "CPU", "IGPU": "내장 GPU"}.get(
+            dev, "내장 GPU" if dev.startswith("GPU") else dev)
         self.overlay.device_label = ("" if not self.cfg.mt_enabled else "바꾸는 중…" if self._mt_switching else short)
         self._refresh_console()
         self.overlay.update()
@@ -769,7 +780,9 @@ class App:
             device = "바꾸는 중…"
         else:
             label = self._mt_label()
-            device = "RTX 5070 · 빠름" if nv else (f"{label} · 절전" if label == "NPU" else label)
+            dev = self._mt_dev().upper()
+            device = ("RTX 5070 · 빠름" if nv else "내장 GPU · Gemma 4" if dev == "IGPU"
+                      else f"{label} · 절전" if label == "NPU" else label)
         korean = self.cfg.source_language == "ko"
         if korean and self.cfg.mt_enabled:
             device = "쉼 · 한국어 회의"  # 한국어는 번역하지 않는다 (모델은 그대로 두어 영어로 바꾸면 바로 번역)
@@ -804,7 +817,8 @@ class App:
         """노트 창 한 줄: 어떤 모델이 어느 장치에서 도는지."""
         def where(dev: str) -> str:
             d = (dev or "").upper()
-            return {"NPU": "NPU", "CPU": "CPU", "NVIDIA": "RTX 5070"}.get(d, "내장 GPU" if d.startswith("GPU") else dev)
+            return {"NPU": "NPU", "CPU": "CPU", "NVIDIA": "RTX 5070", "IGPU": "내장 GPU"}.get(
+                d, "내장 GPU" if d.startswith("GPU") else dev)
 
         if not self.loaded:
             self.panel.set_engines("")
@@ -825,17 +839,18 @@ class App:
     def _set_mt_device(self, dev: str, couple_summary: bool = True, fallback: bool = False) -> None:
         """번역 장치를 바꾼다 (기록 중에도). couple_summary 면 외장 GPU 로 번역할 때만 내장 GPU 로 요약을 켠다
         (메뉴에서 고를 때. 설정 창에서 요약 켜기/끄기를 함께 정했으면 그것을 따른다)."""
-        from .gpu_llm import is_nvidia, missing
+        from .gpu_llm import is_llama, is_nvidia, missing
 
         if self._mt_switching:
             self._sync_mt_menu()
             return
-        if is_nvidia(dev) and missing(self.cfg):
+        if is_llama(dev) and missing(self.cfg):
+            only = "NVIDIA 그래픽카드가 있는 PC 에서만 쓸 수 있습니다. " if is_nvidia(dev) else ""
             QMessageBox.information(
                 self.panel if self.panel.isVisible() else None, "번역 장치",
-                f"{missing(self.cfg)}.\n\nNVIDIA 그래픽카드가 있는 PC 에서만 쓸 수 있습니다. 프로그램 폴더에서 PowerShell 로\n"
-                "    powershell -ExecutionPolicy Bypass -File setup.ps1 -DGpu\n"
-                "를 실행하면 준비됩니다 (엔진 약 36MB + 번역 모델 변환, 디스크 20~35GB, 30분 안팎).")
+                f"{missing(self.cfg)}.\n\n{only}프로그램 폴더에서 PowerShell 로\n"
+                "    powershell -ExecutionPolicy Bypass -File setup.ps1\n"
+                "를 다시 실행하면 준비됩니다 (엔진 약 36MB + 번역 모델 Gemma 4 약 5.2GB).")
             self._sync_mt_menu()
             return
         if not fallback:  # 고장으로 잠시 NPU 로 대신할 때는 사용자가 고른 장치(설정)를 그대로 둔다
@@ -852,7 +867,7 @@ class App:
         self._sync_mt_menu()
         what = self._device_name(dev)
         if fallback:
-            self.overlay.toast(f"외장 GPU 번역이 멈춰 {what} 로 바꾸는 중… (못 한 문장은 다시 번역)", 6)
+            self.overlay.toast(f"번역 엔진이 멈춰 {what} 로 바꾸는 중… (못 한 문장은 다시 번역)", 6)
         else:
             self.overlay.toast(f"번역 장치를 {what} 로 바꾸는 중… (그동안 번역은 예전 장치로)", 5)
         self.panel.set_status(f"번역 장치를 {what} 로 바꾸는 중…")
@@ -880,13 +895,14 @@ class App:
         self.pipe.mt_fell_back = bool(getattr(self, "_switch_fallback", False))
         self._sync_mt_menu()
         nv = self._mt_is_nvidia()
+        ext = self._mt_is_llama()  # 내장 GPU·외장 GPU 로 번역하면 NPU 가 놀므로 요약을 NPU 에서 켠다
         sm = ""
         if getattr(self, "_couple_summary", True):
             want = self._summary_device()
-            if nv and self.summarizer is not None and getattr(self.summarizer, "device", want) != want:
+            if ext and self.summarizer is not None and getattr(self.summarizer, "device", want) != want:
                 self._set_summary_enabled(False, announce=False, save=False)  # 요약을 NPU 로 옮긴다
-            self._set_summary_enabled(nv, announce=False)
-            sm = f" · 요약: {self._device_name(want)}" if nv else " · 요약 끔"
+            self._set_summary_enabled(ext, announce=False)
+            sm = f" · 요약: {self._device_name(want)}" if ext else " · 요약 끔"
         self.overlay.toast(f"번역: {self._device_name(t.device)}{' (빠름)' if nv else ''}{sm}", 3.5)
         if self.session is not None:
             self._set_live_status()
@@ -898,12 +914,12 @@ class App:
         d = (dev or "").upper()
         if d in ("NVIDIA", "CUDA", "DGPU"):
             return "RTX 5070 (외장 GPU)"
-        return {"NPU": "NPU", "CPU": "CPU"}.get(d, "내장 GPU" if d.startswith("GPU") else dev)
+        return {"NPU": "NPU", "CPU": "CPU", "IGPU": "내장 GPU"}.get(d, "내장 GPU" if d.startswith("GPU") else dev)
 
     def _on_mt_failed(self, err: str) -> None:
-        """외장 GPU 번역 엔진이 되살려도 계속 실패하면 (그래픽 드라이버 문제 등) NPU 로 바꿔 자막을 이어 간다."""
-        if self._mt_is_nvidia() and not self._mt_switching:
-            self.tray.showMessage("NPU 실시간 자막", f"외장 GPU 번역이 멈춰 NPU 로 바꿉니다.\n{err}",
+        """llama.cpp 번역 엔진(내장·외장 GPU)이 되살려도 계속 실패하면 (그래픽 드라이버 문제 등) NPU 로 바꿔 이어 간다."""
+        if self._mt_is_llama() and not self._mt_switching:
+            self.tray.showMessage("NPU 실시간 자막", f"번역 엔진이 멈춰 NPU 로 바꿉니다.\n{err}",
                                   QSystemTrayIcon.MessageIcon.Warning, 5000)
             self._set_mt_device("NPU", couple_summary=False, fallback=True)
 
@@ -1055,21 +1071,26 @@ class App:
         m.addSeparator()
 
         # 번역 장치 · 즉시 번역 · 실시간 요약 (기록 중에도 바로 바뀐다)
-        from .gpu_llm import NVIDIA, is_nvidia
+        from .gpu_llm import IGPU, NVIDIA, is_igpu, is_nvidia
 
         self.m_mt = m.addMenu("번역 장치")
         g = QActionGroup(self.m_mt)
-        self.a_mt_npu = QAction("NPU — 절전 (문장당 ~1.3초)", self.m_mt, checkable=True)
+        self.a_mt_igpu = QAction("내장 GPU — 기본 · Gemma 4 (문장당 ~0.8초)", self.m_mt, checkable=True)
+        self.a_mt_igpu.setToolTip("내장 GPU 에서 Gemma 4 로 번역합니다 (NPU 의 A.X 보다 빠르고 자연스러움). "
+                                  "실시간 요약은 NPU 에서 켭니다")
+        self.a_mt_igpu.triggered.connect(lambda: self._set_mt_device(IGPU))
+        self.a_mt_npu = QAction("NPU — 절전 · A.X (문장당 ~1.3초)", self.m_mt, checkable=True)
         self.a_mt_npu.setToolTip("전력을 가장 적게 씁니다. 이걸 고르면 실시간 요약은 끕니다 (노트 창에서 다시 켤 수 있음)")
         self.a_mt_npu.triggered.connect(lambda: self._set_mt_device("NPU"))
-        self.a_mt_nv = QAction("RTX 5070 — 빠름 (문장당 ~0.3초)", self.m_mt, checkable=True)
-        self.a_mt_nv.setToolTip("외장 GPU 로 번역합니다. 말하는 도중에도 미리 번역해 보여 주고, 실시간 요약을 내장 GPU 에서 켭니다. "
-                                "전력을 더 씁니다")
+        self.a_mt_nv = QAction("RTX 5070 — 빠름 · Gemma 4 (문장당 ~0.4초)", self.m_mt, checkable=True)
+        self.a_mt_nv.setToolTip("외장 GPU 로 번역합니다. 말하는 도중에도 매번 미리 번역해 보여 주고, 실시간 요약을 NPU 에서 "
+                                "켭니다. 전력을 더 씁니다")
         self.a_mt_nv.triggered.connect(lambda: self._set_mt_device(NVIDIA))
-        for a in (self.a_mt_npu, self.a_mt_nv):
+        for a in (self.a_mt_igpu, self.a_mt_npu, self.a_mt_nv):
             g.addAction(a)
             self.m_mt.addAction(a)
-        self.a_mt_npu.setChecked(not is_nvidia(cfg.mt_device))
+        self.a_mt_igpu.setChecked(is_igpu(cfg.mt_device))
+        self.a_mt_npu.setChecked((cfg.mt_device or "").upper() == "NPU")
         self.a_mt_nv.setChecked(is_nvidia(cfg.mt_device))
         self.m_mt.setToolTipsVisible(True)
         self.m_mt.addSeparator()

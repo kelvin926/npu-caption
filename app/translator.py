@@ -6,7 +6,7 @@ import time
 from typing import Callable, Sequence
 
 from .config import LANGUAGES, Config, model_dir
-from .gpu_llm import is_nvidia
+from .gpu_llm import is_llama
 from .llm import get_llm, release_llm
 
 # 지시문은 짧게, 사용자 차례에는 원문만 (A.X 4.0 모델 카드의 번역 예시와 같은 꼴).
@@ -137,11 +137,11 @@ class Translator:
         model = cfg.mt_model
         self.fallback = False
         self.device = device or cfg.mt_device
-        if is_nvidia(self.device):
-            # 외장 NVIDIA: 같은 모델의 GGUF 를 llama.cpp 로 (문장당 0.2초 안팎)
+        if is_llama(self.device):
+            # 내장 GPU(기본) 또는 외장 NVIDIA: Gemma 4 E4B GGUF 를 llama.cpp 로 (문장당 0.8초 / 0.4초 안팎)
             from .gpu_llm import GpuLLM
 
-            self.llm = GpuLLM(cfg, on_status=on_status)
+            self.llm = GpuLLM(cfg, on_status=on_status, device=self.device)
         else:
             if not model_dir(model).exists() and model_dir(cfg.summary_model).exists():
                 # 번역 모델을 아직 변환하지 않았으면 (setup.ps1 이 끝나기 전 등) 요약 모델로 대신 번역한다
@@ -150,6 +150,8 @@ class Translator:
                                if self.device.upper().startswith("NPU") else None)
         # 번역이 충분히 빨라서 말하는 도중(중간 결과)에도 미리 번역해 보여 줄 수 있는가
         self.fast = bool(getattr(self.llm, "fast", False))
+        # 따로 띄운 엔진인가 (죽으면 못 한 문장을 다시 번역하고, 계속 실패하면 NPU 로 바꾼다)
+        self.external = bool(getattr(self.llm, "external", False))
         # 화면에 보일 모델 이름 (외장 GPU 는 GGUF 파일로, NPU 는 A.X 또는 대신 쓰는 요약 모델)
         self.label = getattr(self.llm, "label", None) or ("Qwen3-8B" if self.fallback else "A.X")
         korean = cfg.target_language == "한국어"

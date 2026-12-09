@@ -14,9 +14,12 @@ from .glossary import Glossary
 from .panel import ACCENT, BG, STYLE
 
 DEVICES = ["NPU", "GPU.0", "CPU"]
-MT_DEVICES = ["NPU", "NVIDIA", "GPU.0", "CPU"]  # NVIDIA = 외장 RTX (llama.cpp, app/gpu_llm.py)
+# 번역: IGPU·NVIDIA = llama.cpp 로 Gemma 4 E4B (app/gpu_llm.py), NPU·GPU.0·CPU = OpenVINO 로 A.X 4.0 Light
+MT_DEVICES = ["IGPU", "NPU", "NVIDIA", "GPU.0", "CPU"]
 DEVICE_NAMES = {"NPU": "NPU (전력 적게)", "GPU.0": "내장 GPU (GPU.0)", "NVIDIA": "RTX 5070 외장 GPU (빠름, 번역만)",
-                "CPU": "CPU (느림)"}
+                "CPU": "CPU (느림)", "IGPU": "내장 GPU · Gemma 4 (기본, 번역만)"}
+MT_DEVICE_NAMES = {**DEVICE_NAMES, "NPU": "NPU · A.X (절전)", "GPU.0": "내장 GPU · A.X (OpenVINO)",
+                   "NVIDIA": "RTX 5070 · Gemma 4 (빠름)"}
 
 
 class SettingsDialog(QDialog):
@@ -240,7 +243,7 @@ class SettingsDialog(QDialog):
         w = QWidget()
         f = QFormLayout(w)
         self.dev_stt = self._dev_combo(cfg.stt_device)
-        self.dev_mt = self._dev_combo(cfg.mt_device, MT_DEVICES)
+        self.dev_mt = self._dev_combo(cfg.mt_device, MT_DEVICES, MT_DEVICE_NAMES)
         self.dev_sum = self._dev_combo(cfg.summary_device)
         self.dev_dia = self._dev_combo(cfg.diarize_device)
         f.addRow("음성 인식", self.dev_stt)
@@ -248,7 +251,8 @@ class SettingsDialog(QDialog):
         f.addRow("요약", self.dev_sum)
         f.addRow("사람 구분", self.dev_dia)
         note = QLabel("번역 장치는 저장하면 바로 바뀝니다 (메뉴 '번역 장치'와 같음). 나머지는 다시 시작하면 적용됩니다.\n"
-                      "권장: 인식 = 내장 GPU (NPU 보다 6배 빠름), 번역 = NPU (절전) 또는 RTX 5070 (빠름), 요약 = 내장 GPU.")
+                      "권장: 인식 = 내장 GPU (NPU 보다 6배 빠름), 번역 = 내장 GPU · Gemma 4 (기본) · NPU (절전) · "
+                      "RTX 5070 (빠름). 번역을 내장 GPU·RTX 5070 으로 하면 요약은 놀고 있는 NPU 에서 돕니다.")
         note.setObjectName("Muted")
         note.setWordWrap(True)
         f.addRow(note)
@@ -298,11 +302,11 @@ class SettingsDialog(QDialog):
         c.setCurrentIndex(c.findData(value))
         return c
 
-    def _dev_combo(self, value: str, devices: list[str] = DEVICES) -> QComboBox:
-        """장치 고르기: 알아보기 쉬운 이름으로 보이고 값은 장치 이름 (NPU, GPU.0, NVIDIA, CPU)."""
+    def _dev_combo(self, value: str, devices: list[str] = DEVICES, names: dict | None = None) -> QComboBox:
+        """장치 고르기: 알아보기 쉬운 이름으로 보이고 값은 장치 이름 (NPU, GPU.0, IGPU, NVIDIA, CPU)."""
         c = QComboBox()
         for d in devices:
-            c.addItem(DEVICE_NAMES.get(d, d), d)
+            c.addItem((names or DEVICE_NAMES).get(d, d), d)
         if c.findData(value) < 0:
             c.addItem(value, value)
         c.setCurrentIndex(c.findData(value))

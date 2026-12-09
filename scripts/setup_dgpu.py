@@ -1,4 +1,4 @@
-"""외장 NVIDIA 그래픽카드(RTX 5070 등)로 번역하기 위한 준비 (선택 사항).
+"""llama.cpp 번역 엔진 준비: 기본 번역(내장 GPU)과 외장 NVIDIA(RTX 5070 등, 고를 때)가 함께 쓴다. setup.ps1 이 부른다.
 
 1) llama.cpp 의 Vulkan 빌드(약 36MB)를 GitHub 공식 릴리스에서 받아 %USERPROFILE%\\.npu-caption\\llama 에 푼다
    (SHA-256 을 이 파일에 적어 둔 값과 맞춰 본다). CUDA 런타임은 필요 없다.
@@ -30,7 +30,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from app.config import DATA_DIR, MODELS_DIR, MT_GGUF, MT_GGUF_DRAFT, Config  # noqa: E402
-from app.gpu_llm import LEGACY_GGUF, LLAMA_DIR, SERVER_EXE, find_nvidia_device  # noqa: E402
+from app.gpu_llm import IGPU, LEGACY_GGUF, LLAMA_DIR, SERVER_EXE, find_device, find_nvidia_device  # noqa: E402
 
 LLAMA_TAG = "b13077"  # 이 버전으로 확인함 (2026-12-09)
 ASSET = f"llama-{LLAMA_TAG}-bin-win-vulkan-x64.zip"
@@ -188,18 +188,18 @@ def main() -> int:
     cfg = Config.load()
     try:
         install_engine()
-        dev = find_nvidia_device()
-        print(f"[엔진] NVIDIA 장치: {dev or '찾지 못함'}")
-        if dev is None and not args.force:
-            raise SetupError("NVIDIA 그래픽카드를 찾지 못했습니다 (드라이버·전원 설정 확인). 이 PC 에서는 외장 GPU 번역을 "
-                             "쓸 수 없으니 번역 모델(약 5GB)은 받지 않습니다. 그래도 하려면 --force.")
+        nv, ig = find_nvidia_device(), find_device(IGPU)
+        print(f"[엔진] 내장 GPU: {ig or '찾지 못함'} · NVIDIA: {nv or '없음'}")
+        if nv is None and ig is None and not args.force:
+            raise SetupError("llama.cpp 가 쓸 그래픽 장치를 찾지 못했습니다 (그래픽 드라이버 확인). 번역은 NPU 로 하므로 "
+                             "번역 모델(약 5GB)은 받지 않습니다. 그래도 하려면 --force.")
         download_models()
         if args.ax:
             convert_model(cfg, args.keep_tools)
     except (SetupError, subprocess.CalledProcessError) as e:
         print(f"\n[실패] {e}", file=sys.stderr)
         return 1
-    print("\n준비 완료. 자막 프로그램 메뉴 '번역 장치' → 'RTX 5070 — 빠름' 을 고르면 됩니다.")
+    print("\n준비 완료. 번역은 기본으로 내장 GPU 에서 돌고, 메뉴 '번역 장치' 에서 NPU(절전)·RTX 5070(빠름)으로 바꿀 수 있습니다.")
     return 0
 
 

@@ -617,7 +617,14 @@ class ConfigMigrationTest(unittest.TestCase):
                 cfg = C.Config.load()
                 self.assertEqual(cfg.mt_model, C.MT_MODEL)  # 예전 설정 파일에 저장된 예전 기본값은 새 기본값으로
                 self.assertEqual(cfg.summary_device, "GPU.0")  # 외장 GPU 는 쓰지 않는다
-                self.assertEqual(cfg.mt_device, "NPU")
+                self.assertEqual(cfg.mt_device, "IGPU")  # 기본 번역은 내장 GPU 의 Gemma 4
+                # 예전 기본값 NPU 로 저장된 설정은 내장 GPU 로, 새 설정에서 NPU 를 고른 것은 그대로
+                path.write_text(json.dumps({"mt_device": "NPU", "config_version": 7}), encoding="utf-8")
+                self.assertEqual(C.Config.load().mt_device, "IGPU")
+                path.write_text(json.dumps({"mt_device": "NPU", "config_version": 8}), encoding="utf-8")
+                self.assertEqual(C.Config.load().mt_device, "NPU")
+                path.write_text(json.dumps({"mt_device": "NVIDIA", "config_version": 7}), encoding="utf-8")
+                self.assertEqual(C.Config.load().mt_device, "NVIDIA")
                 path.write_text(json.dumps({"mt_model": C.OLD_MT_MODEL, "config_version": 2}), encoding="utf-8")
                 self.assertEqual(C.Config.load().mt_model, C.OLD_MT_MODEL)  # 새 설정에서 직접 고른 것은 그대로
                 # 예전 기본값 '3문장' 은 '창 높이만큼(0)' 으로, 새 설정에서 고른 값은 그대로
@@ -1276,6 +1283,7 @@ class LiveTranslationTest(PipelineFlowTest.__base__):
         p = self.make({1: ("This sentence hits a dead engine.", "en")}, mt_live=True)
         dead = p.translator
         dead.fast = True
+        dead.external = True  # 따로 띄운 llama.cpp 엔진 (외장 GPU·내장 GPU)
         def boom(*a, **k):
             raise RuntimeError("engine gone")
         dead.translate = boom
