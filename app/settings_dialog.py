@@ -8,24 +8,24 @@ from PySide6.QtWidgets import (
     QPlainTextEdit, QPushButton, QRadioButton, QSizePolicy, QSpinBox, QTabWidget, QVBoxLayout, QWidget,
 )
 
-from .config import APP_NAME, LANGUAGES, Config
+from .config import APP_NAME, APP_VERSION, LANGUAGES, Config
 from .overlay import BG_COLORS, BOLD, MODES, OUTLINES, TEXT_COLORS
 from .glossary import Glossary
 from .panel import ACCENT, BG, STYLE
 
 DEVICES = ["NPU", "GPU.0", "CPU"]
-# 번역: IGPU, NVIDIA = llama.cpp 로 Gemma 4 E4B (app/gpu_llm.py), NPU, GPU.0, CPU = OpenVINO 로 A.X 4.0 Light
-MT_DEVICES = ["IGPU", "NPU", "NVIDIA", "GPU.0", "CPU"]
-DEVICE_NAMES = {"NPU": "NPU (전력 적게)", "GPU.0": "내장 GPU (GPU.0)", "NVIDIA": "RTX 5070 외장 GPU (빠름, 번역만)",
-                "CPU": "CPU (느림)", "IGPU": "내장 GPU, Gemma 4 (기본, 번역만)"}
+# 번역: IGPU, NVIDIA(외장), CPU_LLAMA = llama.cpp 로 Gemma 4 E4B (app/gpu_llm.py), NPU, GPU.0, CPU = OpenVINO 로 A.X 4.0 Light
+MT_DEVICES = ["IGPU", "NPU", "NVIDIA", "CPU_LLAMA", "GPU.0", "CPU"]
+DEVICE_NAMES = {"NPU": "NPU (전력 적게)", "GPU.0": "내장 GPU (GPU.0)", "NVIDIA": "외장 GPU (빠름, 번역만)",
+                "CPU": "CPU (느림)", "IGPU": "내장 GPU, Gemma 4 (기본, 번역만)", "CPU_LLAMA": "CPU, Gemma 4 (GPU 가 없을 때)"}
 MT_DEVICE_NAMES = {**DEVICE_NAMES, "NPU": "NPU, A.X (절전)", "GPU.0": "내장 GPU, A.X (OpenVINO)",
-                   "NVIDIA": "RTX 5070, Gemma 4 (빠름)"}
+                   "NVIDIA": "외장 GPU, Gemma 4 (빠름)", "CPU": "CPU, A.X (OpenVINO)"}
 
 
 class SettingsDialog(QDialog):
     def __init__(self, cfg: Config, glossary: Glossary, parent=None):
         super().__init__(parent)
-        self.setWindowTitle(f"설정 — {APP_NAME}")
+        self.setWindowTitle(f"설정 — {APP_NAME} {APP_VERSION}")
         self.setStyleSheet(STYLE + f"QDialog {{ background: {BG}; }} "
                            f"QCheckBox::indicator:checked, QRadioButton::indicator:checked {{ background: {ACCENT}; "
                            f"border: 1px solid {ACCENT}; border-radius: 3px; }}")
@@ -250,9 +250,11 @@ class SettingsDialog(QDialog):
         f.addRow("번역", self.dev_mt)
         f.addRow("요약", self.dev_sum)
         f.addRow("사람 구분", self.dev_dia)
-        note = QLabel("번역 장치는 저장하면 바로 바뀝니다 (메뉴 '번역 장치'와 같음). 나머지는 다시 시작하면 적용됩니다.\n"
-                      "권장: 인식 = 내장 GPU (NPU 보다 6배 빠름), 번역 = 내장 GPU, Gemma 4 (기본), NPU (절전), "
-                      "RTX 5070 (빠름). 번역을 내장 GPU, RTX 5070 으로 하면 요약은 놀고 있는 NPU 에서 돕니다.")
+        hw = getattr(cfg, "hw", None)
+        found = f"\n이 PC: {hw.describe()}" if hw is not None else ""
+        note = QLabel("번역 장치는 저장하면 바로 바뀝니다 (메뉴 '모드'와 같음). 나머지는 다시 시작하면 적용됩니다.\n"
+                      "이 PC 에 없는 장치를 고르면 다음 실행 때 쓸 수 있는 장치로 바꿔 씁니다. 권장: 인식 = Intel GPU "
+                      "(없으면 NPU, CPU), 번역 = 내장 GPU 또는 외장 GPU 의 Gemma 4." + found)
         note.setObjectName("Muted")
         note.setWordWrap(True)
         f.addRow(note)

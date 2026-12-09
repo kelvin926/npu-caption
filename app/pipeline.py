@@ -307,6 +307,8 @@ class Pipeline:
         d = (dev or "").strip().upper()
         if d in ("IGPU", "GPU") or d.startswith("GPU"):
             return "GPU"
+        if d == "CPU_LLAMA":
+            return "CPU"
         from .gpu_llm import is_nvidia
 
         return "NVIDIA" if is_nvidia(d) else d

@@ -102,7 +102,7 @@ class CaptionOverlay(QWidget):
         self.idle = False  # 기록 전 (가운데에 '● 기록 시작' 단추)
         self.lag = 0  # 번역 밀림 정도: 0 괜찮음, 1 조금 밀림(주황), 2 많이 밀림(빨강)
         self.level_db = -90.0  # 들어오는 소리 크기 (머리줄 막대)
-        self.device_label = ""  # 머리줄 '번역 장치' 단추 글 (예: "NPU", "5070")
+        self.device_label = ""  # 머리줄 모드 단추 글 ("절전", "고성능")
         self.clock = None  # 기록 중이면 세션 시계 (머리줄 'REC 12:34')
         self.live_only = False  # 자막만 (녹음, 저장 안 함): 머리줄에 'REC' 대신 '자막' (파랑)
         self.sound_on = False  # 회의 소리를 이어폰, 스피커로 듣는 중
@@ -791,7 +791,7 @@ class CaptionOverlay(QWidget):
         if self.device_label:
             warn = ", 번역이 밀립니다" if self.lag else ""
             label = self.device_label if self.device_label.endswith("…") else f"{self.device_label} 모드"
-            items.append(("device", label, f"모드 바꾸기 (절전 = 내장 GPU+NPU, 고성능 = RTX 5070 함께){warn}"))
+            items.append(("device", label, f"모드 바꾸기 (절전 = 외장 GPU 없이, 고성능 = 외장 GPU 로 번역){warn}"))
         items += [
             ("lock", "클릭 통과", f"자막 뒤 창을 누를 수 있게 합니다 ({fmt_hotkey(self.cfg.hotkey_click_through)}로 해제)"),
             ("mode", MODES.get(self.cfg.overlay_mode, "원문+번역"), "표시 내용: 원문+번역 → 번역만 → 원문만"),

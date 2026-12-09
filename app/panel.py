@@ -359,8 +359,8 @@ class NotePanel(QWidget):
         self.btn_lang = self._console_button("언어", "영어 → 한국어")
         self.btn_lang.setToolTip("회의에서 쓰는 말\n영어 = 한국어로 번역해서 보여 줌, 한국어 = 번역 없이 받아 적기만")
         self.btn_device = self._console_button("모드", "절전")
-        self.btn_device.setToolTip("절전 = 내장 GPU + NPU 로 번역 (요약 끔)\n"
-                                   "고성능 = RTX 5070 으로 번역 + 요약은 NPU (말하는 도중에도 매번 미리 번역)")
+        self.btn_device.setToolTip("절전 = 외장 GPU 없이 번역 (요약 끔)\n"
+                                   "고성능 = 외장 GPU 로 번역 + 요약 켬 (말하는 도중에도 매번 미리 번역)")
         for i, b in enumerate((self.btn_source, self.btn_sound, self.btn_lang, self.btn_device)):
             if i:  # 칸 사이 가는 세로선 (위아래 8px 띄움)
                 div = QWidget()

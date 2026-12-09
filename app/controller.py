@@ -15,7 +15,7 @@ from PySide6.QtGui import QAction, QActionGroup, QCursor, QIcon
 from PySide6.QtNetwork import QLocalServer
 from PySide6.QtWidgets import QApplication, QInputDialog, QMenu, QMessageBox, QSystemTrayIcon, QTabWidget
 
-from .config import APP_NAME, APP_TAGLINE, IPC_NAME, LANGUAGES, LIVE_DIR, SESSIONS_DIR, Config, fmt_hotkey
+from .config import APP_NAME, APP_TAGLINE, APP_VERSION, IPC_NAME, LANGUAGES, LIVE_DIR, SESSIONS_DIR, Config, fmt_hotkey
 from .glossary import Glossary
 from .hotkeys import GlobalHotkeys
 from .icon import make_qicon
@@ -208,6 +208,9 @@ class App:
             self.start_session()
         else:
             self._show_idle()
+        notes = getattr(self.cfg, "hw_notes", None) or []
+        if notes:  # 이 PC 에 없는 장치를 고른 설정을 바꿔 쓴 것 (다른 PC, 외장 GPU 를 뺀 노트북 등)
+            self.overlay.toast("이 PC 에 맞춰 장치를 바꿔 씁니다: " + "; ".join(notes), 8)
 
     def _show_idle(self) -> None:
         """기록 전: 녹음, 받아 적기를 하지 않고 '● 기록 시작' 을 기다린다."""
@@ -775,6 +778,8 @@ class App:
             a.blockSignals(False)
         for a in (self.a_mode_saver, self.a_mode_perf):
             a.setEnabled(self.cfg.mt_enabled and not self._mt_switching)
+        if not getattr(self, "_perf_available", True):  # 외장 GPU 가 없는 PC: 고성능은 고를 수 없다
+            self.a_mode_perf.setEnabled(False)
         self.overlay.device_label = ("" if not self.cfg.mt_enabled else "바꾸는 중…" if self._mt_switching
                                      else "고성능" if nv else "절전")
         self._refresh_console()
@@ -782,7 +787,7 @@ class App:
         self._refresh_engines()
 
     def _refresh_console(self) -> None:
-        """노트 창 콘솔: 지금 입력과 모드 (절전 = 내장 GPU+NPU, 고성능 = RTX 5070 함께)."""
+        """노트 창 콘솔: 지금 입력과 모드 (절전 = 외장 GPU 없이, 고성능 = 외장 GPU 로 번역)."""
         if not hasattr(self, "a_mode_saver"):
             return
         nv = self._mt_is_nvidia()
@@ -794,7 +799,7 @@ class App:
         elif self.cfg.source_language == "ko":
             device = f"{mode} (번역 쉼)"  # 한국어는 번역하지 않는다 (모델은 그대로 두어 영어로 바꾸면 바로 번역)
         else:
-            device = f"{mode} ({'RTX 5070' if nv else self._mt_label()})"
+            device = f"{mode} ({self._mt_label()})"
         korean = self.cfg.source_language == "ko"
         self.panel.set_console(self._input_label(), device, fast=nv and not self._mt_switching and not korean,
                                language=self._language_label())
@@ -826,9 +831,12 @@ class App:
     def _refresh_engines(self) -> None:
         """노트 창 한 줄: 어떤 모델이 어느 장치에서 도는지."""
         def where(dev: str) -> str:
+            from .gpu_llm import device_name, is_llama
+
             d = (dev or "").upper()
-            return {"NPU": "NPU", "CPU": "CPU", "NVIDIA": "RTX 5070", "IGPU": "내장 GPU"}.get(
-                d, "내장 GPU" if d.startswith("GPU") else dev)
+            if is_llama(d):
+                return device_name(d)
+            return {"NPU": "NPU", "CPU": "CPU"}.get(d, "내장 GPU" if d.startswith("GPU") else dev)
 
         if not self.loaded:
             self.panel.set_engines("")
@@ -913,8 +921,10 @@ class App:
             if self.summarizer is not None and getattr(self.summarizer, "device", want) != want:
                 self._set_summary_enabled(False, announce=False, save=False)  # 요약 장치가 바뀌면 내렸다 다시 올린다
             # 고성능 모드는 요약을 NPU 에서 켜고, 절전 모드는 끈다 (노트 창에서 언제든 다시 켤 수 있음)
-            self._set_summary_enabled(nv, announce=False)
-            sm = f", 요약: {self._device_name(want)}" if nv else ", 요약 끔"
+            # 요약을 CPU 에서만 돌릴 수 있는 PC 면 받아 적기가 느려지지 않게 저절로 켜지는 않는다
+            auto_on = nv and want.upper() != "CPU"
+            self._set_summary_enabled(auto_on, announce=False)
+            sm = f", 요약: {self._device_name(want)}" if auto_on else ", 요약 끔"
         self.overlay.toast(f"{'고성능' if nv else '절전'} 모드, 번역: {self._device_name(t.device)}{sm}", 3.5)
         if self.session is not None:
             self._set_live_status()
@@ -923,10 +933,17 @@ class App:
 
     @staticmethod
     def _device_name(dev: str) -> str:
+        from .gpu_llm import device_name, is_cpu_llama, is_llama, is_nvidia
+
         d = (dev or "").upper()
-        if d in ("NVIDIA", "CUDA", "DGPU"):
-            return "RTX 5070 (외장 GPU)"
-        return {"NPU": "NPU", "CPU": "CPU", "IGPU": "내장 GPU"}.get(d, "내장 GPU" if d.startswith("GPU") else dev)
+        if is_nvidia(d):
+            name = device_name(d)
+            return name if name == "외장 GPU" else f"{name} (외장 GPU)"
+        if is_cpu_llama(d):
+            return "CPU"
+        if is_llama(d):
+            return device_name(d)
+        return {"NPU": "NPU", "CPU": "CPU"}.get(d, "내장 GPU" if d.startswith("GPU") else dev)
 
     def _on_mt_failed(self, err: str) -> None:
         """llama.cpp 번역 엔진(내장, 외장 GPU)이 되살려도 계속 실패하면 (그래픽 드라이버 문제 등) NPU 로 바꿔 이어 간다."""
@@ -1093,13 +1110,24 @@ class App:
 
         self.m_mt = m.addMenu("모드")
         g = QActionGroup(self.m_mt)
-        self.a_mode_saver = QAction("절전 — 내장 GPU + NPU (요약 끔)", self.m_mt, checkable=True)
-        self.a_mode_saver.setToolTip("외장 GPU 를 쓰지 않습니다. 이 PC 의 내장 GPU, NPU 로 가장 빠르고 정확하게 번역하고, "
+        from .gpu_llm import device_name
+
+        hw = getattr(cfg, "hw", None)
+        dgpu = hw.dgpu if hw is not None else None
+        saver_dev = self._device_name(cfg.mt_device_saver or "IGPU")
+        self.a_mode_saver = QAction(f"절전 — 외장 GPU 없이, 번역은 {saver_dev} (요약 끔)", self.m_mt, checkable=True)
+        self.a_mode_saver.setToolTip("외장 GPU 를 쓰지 않습니다. 이 PC 의 내장 GPU, NPU 중 가장 빠르고 정확한 것으로 번역하고, "
                                      "실시간 요약은 끕니다 (노트 창에서 다시 켤 수 있음)")
         self.a_mode_saver.triggered.connect(lambda: self._set_mt_device(self.cfg.mt_device_saver or "IGPU"))
-        self.a_mode_perf = QAction("고성능 — 내장 GPU + RTX 5070 + NPU (요약 켬)", self.m_mt, checkable=True)
-        self.a_mode_perf.setToolTip("번역은 RTX 5070, 받아 적기는 내장 GPU, 실시간 요약은 NPU 가 나눠 맡습니다. "
-                                    "말하는 도중에도 매번 미리 번역해 보여 줍니다. 전력을 더 씁니다")
+        perf_name = device_name(NVIDIA)
+        self.a_mode_perf = QAction(f"고성능 — {perf_name} 로 번역 (요약 켬)" if hw is None or dgpu is not None
+                                   else "고성능 — 이 PC 에는 쓸 외장 GPU 가 없습니다", self.m_mt, checkable=True)
+        self.a_mode_perf.setToolTip(f"번역은 {perf_name}, 받아 적기와 요약은 다른 장치가 나눠 맡습니다. "
+                                    "말하는 도중에도 매번 미리 번역해 보여 줍니다. 전력을 더 씁니다"
+                                    if hw is None or dgpu is not None else
+                                    "메모리 6GB 이상의 외장 GPU (NVIDIA, AMD, Intel Arc) 가 있어야 합니다")
+        self.a_mode_perf.setEnabled(hw is None or dgpu is not None)
+        self._perf_available = hw is None or dgpu is not None
         self.a_mode_perf.triggered.connect(lambda: self._set_mt_device(NVIDIA))
         for a in (self.a_mode_saver, self.a_mode_perf):
             g.addAction(a)
@@ -1475,7 +1503,7 @@ class App:
 
     def _build_tray(self) -> None:
         self.tray = QSystemTrayIcon(self.icon)
-        self.tray.setToolTip(f"{APP_NAME}, {APP_TAGLINE}")
+        self.tray.setToolTip(f"{APP_NAME} {APP_VERSION}, {APP_TAGLINE}")
         self.tray.setContextMenu(self.menu)
         self.tray.activated.connect(
             lambda r: self._toggle_panel() if r == QSystemTrayIcon.ActivationReason.Trigger else None)

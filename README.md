@@ -31,13 +31,24 @@ Zoom, Teams, 브라우저 회의처럼 PC 에서 나는 소리를 이 PC 안에�
 
 | | |
 |---|---|
-| 운영체제 | Windows 11 64비트 |
-| 프로세서 | NPU 가 있는 Intel Core Ultra (Core Ultra 7 356H 에서 확인) |
-| 메모리 | 32GB 에서 확인 (모델을 함께 올리면 10GB 넘게 씁니다) |
-| 디스크 | 설치 중 잠시 35GB 안팎, 설치 뒤 약 20GB |
+| 운영체제 | Windows 11 64비트 (Windows 10 은 앱별 소리 받기 대신 출력 장치 소리를 통째로 받습니다) |
 | Python | 3.12 64비트 ([python.org](https://www.python.org/) 설치 파일, 'Add python.exe to PATH' 체크) |
-| 선택 | 고성능 모드: NVIDIA 그래픽카드 (VRAM 6GB 이상, CUDA 필요 없음) |
+| 메모리 | 16GB 이상 권장 (모델을 함께 올리면 10GB 넘게 씁니다. 32GB 에서 확인) |
+| 디스크 | 약 10~20GB (NPU 가 있으면 NPU 용 모델 변환에 잠시 35GB 안팎) |
+| 선택 | 외장 GPU (NVIDIA, AMD, Intel Arc, 메모리 6GB 이상): 고성능 모드. CUDA 는 필요 없습니다 (Vulkan) |
 | 선택 | 회의 소리 켬/끔: VB-CABLE |
+
+장치는 켤 때마다 이 PC 에서 찾아 알맞게 나눠 씁니다. 특별한 하드웨어가 없어도 CPU 만으로 돌아갑니다 (느릴 뿐).
+
+| 하는 일 | 쓰는 장치 (앞에 있는 것부터) |
+|---|---|
+| 받아 적기 | Intel GPU (내장, Arc) > NPU > CPU |
+| 번역 (절전) | 내장 GPU (Intel, AMD) > NPU > CPU |
+| 번역 (고성능) | 외장 GPU. 없으면 고성능 모드를 고를 수 없습니다 |
+| 요약 | NPU > Intel GPU > CPU (CPU 뿐이면 저절로 켜지 않음) |
+
+이 PC (Core Ultra 7 356H, RTX 5070 노트북) 에서 잰 한 문장 처리 시간: 받아 적기 Intel GPU 0.27초, NPU 1.8초, CPU 3.0초.
+번역 외장 GPU 0.37초, 내장 GPU 0.8초, NPU 1.3초, CPU 2.6초. CPU 뿐인 PC 에서도 실제 앱으로 끝까지 받아 적고 번역하는 것을 확인했습니다.
 
 ## 설치
 
@@ -51,7 +62,8 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
 - `setup.ps1` 은 가상환경, 패키지, 모델, 번역 엔진(llama.cpp)을 `%USERPROFILE%\.npu-caption` 아래에 받습니다.
-  절전용 번역 모델(A.X 4.0 Light)은 원본을 받아 이 PC 에서 NPU 용으로 변환해서 20~40분 걸립니다. 다시 실행하면 받은 것은 건너뜁니다.
+  이 PC 에 있는 장치에 맞춰 받습니다: NPU 가 있으면 NPU 용 번역 모델(A.X 4.0 Light)을 받아 변환하고 (20~40분),
+  NPU, Intel GPU 가 없으면 요약 모델은 건너뜁니다 (`scripts/download_models.py --all` 로 받을 수 있음). 다시 실행하면 받은 것은 건너뜁니다.
 - `install.ps1` 은 프로그램을 복사하고 시작 메뉴에 **Live Translator** 바로가기를 만듭니다.
   시작 메뉴에서 오른쪽 클릭한 뒤 **작업 표시줄에 고정** 을 누르면 됩니다.
 - 처음 실행할 때는 NPU 용 컴파일로 몇 분 걸리고, 그다음부터는 20초 안팎에 준비됩니다.
@@ -81,11 +93,11 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 | 하는 일 | 모델 | 장치 |
 |---|---|---|
 | 말소리 구간 찾기 | [Silero VAD](https://github.com/snakers4/silero-vad) | CPU |
-| 받아 적기 | [Whisper large-v3-turbo](https://huggingface.co/OpenVINO/whisper-large-v3-turbo-int8-ov) (OpenVINO int8) | 내장 GPU |
-| 번역 | [Gemma 4 E4B](https://huggingface.co/google/gemma-4-E4B-it-qat-q4_0-gguf) (Google 공식 QAT 4비트 GGUF) + [MTP](https://huggingface.co/ggml-org/gemma-4-E4B-it-GGUF), [llama.cpp](https://github.com/ggml-org/llama.cpp) Vulkan | 내장 GPU 또는 RTX |
+| 받아 적기 | [Whisper large-v3-turbo](https://huggingface.co/OpenVINO/whisper-large-v3-turbo-int8-ov) (OpenVINO int8) | Intel GPU, NPU 또는 CPU |
+| 번역 | [Gemma 4 E4B](https://huggingface.co/google/gemma-4-E4B-it-qat-q4_0-gguf) (Google 공식 QAT 4비트 GGUF) + [MTP](https://huggingface.co/ggml-org/gemma-4-E4B-it-GGUF), [llama.cpp](https://github.com/ggml-org/llama.cpp) Vulkan | 내장 GPU, 외장 GPU 또는 CPU |
 | 번역 (NPU 를 고를 때) | [A.X 4.0 Light](https://huggingface.co/skt/A.X-4.0-Light) (OpenVINO int4 로 변환) | NPU |
-| 요약, 제목 | [Qwen3-8B](https://huggingface.co/OpenVINO/Qwen3-8B-int4-cw-ov) (OpenVINO int4) | NPU 또는 내장 GPU |
-| 사람 구분 | [WeSpeaker ResNet34-LM](https://huggingface.co/Wespeaker/wespeaker-voxceleb-resnet34-LM) | 내장 GPU |
+| 요약, 제목 | [Qwen3-8B](https://huggingface.co/OpenVINO/Qwen3-8B-int4-cw-ov) (OpenVINO int4) | NPU, Intel GPU 또는 CPU |
+| 사람 구분 | [WeSpeaker ResNet34-LM](https://huggingface.co/Wespeaker/wespeaker-voxceleb-resnet34-LM) | Intel GPU 또는 CPU |
 
 각 모델과 엔진은 해당 저장소의 라이선스를 따릅니다.
 

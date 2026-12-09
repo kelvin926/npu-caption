@@ -47,7 +47,20 @@ def build_config(args) -> Config:
         cfg.summary_device = args.summary_device
     if args.lang:
         cfg.source_language = args.lang
-    # 명령줄로 이번 실행에만 바꾼 값은 설정 파일에 저장하지 않는다 (화면에서 다른 것을 바꿔 저장할 때도)
+    # 이 PC 에 없는 장치를 고른 설정은 쓸 수 있는 장치로 (다른 PC, NPU 없는 PC, 외장 GPU 를 뺀 노트북 등).
+    # 설정 파일에는 원래 값을 남겨 두어, 장치가 돌아오면(외장 GPU 연결) 다시 그것을 쓴다
+    try:
+        from .hardware import detect, fit_devices
+
+        cfg.hw = detect()
+        cfg.hw_notes = fit_devices(cfg, cfg.hw)
+        print(f"[장치] {cfg.hw.describe()}", flush=True)
+        for note in cfg.hw_notes:
+            print(f"[장치] 이 PC 에 맞춰 바꿈: {note}", flush=True)
+    except Exception as e:  # noqa: BLE001  찾지 못해도 설정 그대로 실행 (장치를 열 때 실패하면 그때 알린다)
+        print(f"[장치] 장치를 찾지 못했습니다: {e}", flush=True)
+        cfg.hw_notes = []
+    # 명령줄로 이번 실행에만 바꾼 값과 위에서 이 PC 에 맞춰 바꾼 값은 설정 파일에 저장하지 않는다
     cfg.keep_on_save = {k: (v, getattr(cfg, k)) for k, v in before.items() if getattr(cfg, k) != v}
     return cfg
 

@@ -30,7 +30,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from app.config import DATA_DIR, MODELS_DIR, MT_GGUF, MT_GGUF_DRAFT, Config  # noqa: E402
-from app.gpu_llm import IGPU, LEGACY_GGUF, LLAMA_DIR, SERVER_EXE, find_device, find_nvidia_device  # noqa: E402
+from app.gpu_llm import LEGACY_GGUF, LLAMA_DIR, SERVER_EXE  # noqa: E402
 
 LLAMA_TAG = "b13077"  # 이 버전으로 확인함 (2026-12-09)
 ASSET = f"llama-{LLAMA_TAG}-bin-win-vulkan-x64.zip"
@@ -188,11 +188,13 @@ def main() -> int:
     cfg = Config.load()
     try:
         install_engine()
-        nv, ig = find_nvidia_device(), find_device(IGPU)
-        print(f"[엔진] 내장 GPU: {ig or '찾지 못함'}, NVIDIA: {nv or '없음'}")
-        if nv is None and ig is None and not args.force:
-            raise SetupError("llama.cpp 가 쓸 그래픽 장치를 찾지 못했습니다 (그래픽 드라이버 확인). 번역은 NPU 로 하므로 "
-                             "번역 모델(약 5GB)은 받지 않습니다. 그래도 하려면 --force.")
+        from app.hardware import detect
+
+        hw = detect(refresh=True)
+        print(f"[엔진] 이 PC: {hw.describe()}")
+        if hw.igpu is None and hw.dgpu is None:
+            # GPU 가 없어도 받는다: 번역은 CPU 에서 llama.cpp 로 (문장당 2~3초). NPU 가 있으면 NPU 의 A.X 가 먼저
+            print("[엔진] 번역에 쓸 GPU(메모리 6GB 이상)가 없어 번역은 " + ("NPU 로" if hw.npu else "CPU 로") + " 합니다")
         download_models()
         if args.ax:
             convert_model(cfg, args.keep_tools)

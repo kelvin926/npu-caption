@@ -5,7 +5,12 @@
 - Silero VAD: GitHub (snakers4/silero-vad) 의 ONNX 파일
 - 화자 구분: Hugging Face Wespeaker/wespeaker-voxceleb-resnet34-LM 의 ONNX 파일 (26MB)
 
-사용법:  python scripts/download_models.py
+이 PC 의 장치에 맞춰 받는다 (app/hardware.py):
+- NPU 가 없으면 NPU 번역 모델(A.X, 원본 15GB 를 받아 변환, 메모리 20GB 필요)은 건너뛴다 (번역은 Gemma 4 로)
+- NPU 도 Intel GPU 도 없으면 요약 모델(Qwen3-8B, 4.4GB)은 건너뛴다 (CPU 로는 한 번 요약에 몇 분)
+  --all 을 붙이면 장치와 상관없이 모두 받는다
+
+사용법:  python scripts/download_models.py [--all]
 """
 from __future__ import annotations
 
@@ -26,6 +31,15 @@ from app.config import (  # noqa: E402
 def main() -> None:
     cfg = Config.load()
     MODELS_DIR.mkdir(parents=True, exist_ok=True)
+    every = "--all" in sys.argv
+    try:
+        from app.hardware import detect
+
+        hw = detect()
+        print(f"[장치] {hw.describe()}")
+    except Exception as e:  # noqa: BLE001
+        print(f"[장치] 찾지 못해 모두 받습니다: {e}")
+        hw, every = None, True
 
     if not VAD_PATH.exists():
         print(f"[VAD] {VAD_URL}")
@@ -40,9 +54,16 @@ def main() -> None:
     print(f"[화자 구분] OK  {SPEAKER_PATH}")
 
     repos = [cfg.stt_model]
-    for repo in (cfg.mt_model, cfg.summary_model):  # 번역, 요약 (기본은 같은 모델 하나)
-        if repo not in repos:
-            repos.append(repo)
+    for repo in (cfg.mt_model, cfg.summary_model):  # 번역(NPU 용), 요약
+        if repo in repos:
+            continue
+        if not every and repo == cfg.mt_model and repo.startswith("local/") and not hw.npu:
+            print(f"[모델] NPU 가 없어 NPU 번역 모델({repo})은 건너뜁니다 (번역은 Gemma 4 로)")
+            continue
+        if not every and repo == cfg.summary_model and not (hw.npu or hw.ov_gpu):
+            print(f"[모델] NPU, Intel GPU 가 없어 요약 모델({repo})은 건너뜁니다 (--all 로 받을 수 있음)")
+            continue
+        repos.append(repo)
     for repo in repos:
         target = model_dir(repo)
         if repo.startswith("local/"):  # 미리 변환된 것이 없어서 원본을 받아 직접 변환하는 모델

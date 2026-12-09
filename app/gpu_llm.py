@@ -29,13 +29,15 @@ from .llm import strip_think
 
 LLAMA_DIR = DATA_DIR / "llama"
 SERVER_EXE = LLAMA_DIR / "llama-server.exe"
-NVIDIA = "NVIDIA"  # 설정의 장치 이름 (번역만): 외장 RTX
+NVIDIA = "NVIDIA"  # 설정의 장치 이름 (번역만): 외장 GPU (NVIDIA 뿐 아니라 AMD, Intel Arc 외장도. 예전 이름 그대로 둔다)
 IGPU = "IGPU"  # 설정의 장치 이름 (번역만): 내장 GPU 에서 llama.cpp (OpenVINO 의 "GPU.0" 과 따로)
+CPU_LLAMA = "CPU_LLAMA"  # 설정의 장치 이름 (번역만): GPU 가 없을 때 CPU 에서 llama.cpp (문장당 2.6초 안팎)
 _CTX = 4096
 _STOPS = ["<|im_end|>", "<|endoftext|>", "<|im_start|>"]
 
 
 def is_nvidia(device: str) -> bool:
+    """외장 GPU 인가 (설정 값 NVIDIA: 이름은 예전 그대로지만 AMD, Intel Arc 외장 GPU 도 이것으로 쓴다)."""
     return (device or "").strip().upper() in ("NVIDIA", "CUDA", "DGPU")
 
 
@@ -43,9 +45,13 @@ def is_igpu(device: str) -> bool:
     return (device or "").strip().upper() == IGPU
 
 
+def is_cpu_llama(device: str) -> bool:
+    return (device or "").strip().upper() == CPU_LLAMA
+
+
 def is_llama(device: str) -> bool:
-    """llama.cpp 엔진(이 파일)으로 번역하는 장치인가 (외장 NVIDIA 또는 내장 GPU)."""
-    return is_nvidia(device) or is_igpu(device)
+    """llama.cpp 엔진(이 파일)으로 번역하는 장치인가 (외장 GPU, 내장 GPU, 또는 CPU)."""
+    return is_nvidia(device) or is_igpu(device) or is_cpu_llama(device)
 
 
 LEGACY_GGUF = "A.X-4.0-Light-Q4_K_M.gguf"  # 2026-12-09 까지의 외장 GPU 번역 모델
@@ -92,23 +98,30 @@ def _no_window() -> int:
 
 
 def find_nvidia_device() -> str | None:
-    """llama.cpp 가 보는 장치 중 NVIDIA 것의 이름 (예: 'Vulkan1')."""
+    """llama.cpp 가 보는 외장 GPU 의 이름 (예: 'Vulkan1')."""
     return find_device(NVIDIA)
 
 
 def find_device(device: str) -> str | None:
-    """llama.cpp 가 보는 장치 이름 (예: NVIDIA → 'Vulkan1', IGPU → 'Vulkan0')."""
-    want = ("INTEL",) if is_igpu(device) else ("NVIDIA", "GEFORCE")
-    try:
-        out = subprocess.run([str(SERVER_EXE), "--list-devices"], capture_output=True, text=True, timeout=60,
-                             creationflags=_no_window(), encoding="utf-8", errors="replace")
-    except (OSError, subprocess.SubprocessError):
-        return None
-    for line in (out.stdout + out.stderr).splitlines():
-        name, _, desc = line.strip().partition(":")
-        if name.startswith(("Vulkan", "CUDA")) and any(w in desc.upper() for w in want):
-            return name
-    return None
+    """llama.cpp 가 보는 장치 이름 (예: 외장 → 'Vulkan1', IGPU → 'Vulkan0'). 어느 회사 GPU 든 (app/hardware.py)."""
+    from .hardware import detect
+
+    hw = detect()
+    gpu = hw.igpu if is_igpu(device) else hw.dgpu if is_nvidia(device) else None
+    return gpu.vulkan if gpu is not None else None
+
+
+def device_name(device: str) -> str:
+    """화면에 보일 장치 이름 (예: 'RTX 5070', 'RX 7800 XT', '내장 GPU', 'CPU')."""
+    from .hardware import detect
+
+    if is_cpu_llama(device):
+        return "CPU"
+    hw = detect()
+    gpu = hw.dgpu if is_nvidia(device) else hw.igpu if is_igpu(device) else None
+    if gpu is None:
+        return "외장 GPU" if is_nvidia(device) else "내장 GPU"
+    return gpu.short if gpu.discrete else "내장 GPU"
 
 
 def _free_port() -> int:
@@ -168,17 +181,18 @@ class GpuLLM:
         why = missing(cfg)
         if why:
             raise FileNotFoundError(why)
-        dev = find_device(device)
-        if dev is None:
-            raise RuntimeError("NVIDIA 그래픽카드를 찾지 못했습니다 (드라이버, 전원 설정을 확인하세요)" if is_nvidia(device)
-                               else "내장 GPU 를 llama.cpp(Vulkan)에서 찾지 못했습니다 (그래픽 드라이버를 확인하세요)")
-        self.device = IGPU if is_igpu(device) else NVIDIA
+        dev = None if is_cpu_llama(device) else find_device(device)
+        if dev is None and not is_cpu_llama(device):
+            raise RuntimeError("번역에 쓸 외장 GPU 를 찾지 못했습니다 (드라이버, 전원 설정, 메모리 6GB 이상인지 확인하세요)"
+                               if is_nvidia(device) else
+                               "내장 GPU 를 llama.cpp(Vulkan)에서 찾지 못했습니다 (그래픽 드라이버를 확인하세요)")
+        self.device = IGPU if is_igpu(device) else CPU_LLAMA if is_cpu_llama(device) else NVIDIA
         # 말하는 도중의 중간 결과도 매번 번역해 보여 준다 (내장 GPU 도). 실제 회의 3분으로 잰 결과(2026-12-09)
         # 내장 GPU 에서 '놀 때만' 미리 번역하면 번역이 처음 보이기까지 평균 0.69초(90% 0.87초), 매번 하면 0.04초였고
         # 확정 번역은 오히려 3.28 → 3.14초로 늦어지지 않았다. 인식이 밀리지 않게 하는 것은 파이프라인이 맡는다
         # (같은 칩이면 번역 중 중간 결과를 3초에 한 번까지로: 실제로는 1초 안팎마다 갱신됨).
-        self.fast = True
-        self.where = "내장 GPU" if is_igpu(device) else "외장 GPU"
+        self.fast = not is_cpu_llama(device)  # CPU 는 느려서 미리 번역은 번역이 놀 때만
+        self.where = "내장 GPU" if is_igpu(device) else "CPU" if is_cpu_llama(device) else "외장 GPU"
         self.model = gguf_path(cfg)
         self.draft = draft_path(cfg, self.model)
         self.label = model_label(self.model)
@@ -198,7 +212,7 @@ class GpuLLM:
         self._restarts: list[float] = []
         self.proc = None
         self._log = None
-        on_status(f"{self.where} 번역 엔진 시작 중… ({dev})")
+        on_status(f"{self.where} 번역 엔진 시작 중… ({dev or 'CPU'})")
         self._spawn()
         try:  # 첫 생성은 그래픽 파이프라인을 만드느라 몇 초 걸린다: 첫 문장이 늦지 않게 미리 한 번
             self.chat("Translate into Korean.", "Hello, everyone.", 8)
@@ -215,14 +229,17 @@ class GpuLLM:
             except Exception:  # noqa: BLE001
                 pass
         # 장치를 바꾸는 동안 두 엔진이 잠깐 같이 떠 있을 수 있어 기록 파일을 나눈다
-        name = "llama-server-igpu.log" if self.device == IGPU else "llama-server.log"
+        name = {IGPU: "llama-server-igpu.log", CPU_LLAMA: "llama-server-cpu.log"}.get(self.device, "llama-server.log")
         self._log = open(LOG_DIR / name, "a" if self._restarts else "w", encoding="utf-8",
                          errors="replace")
         self.port = _free_port()
-        args = [str(SERVER_EXE), "-m", str(self.model), "--device", self._dev, "-ngl", "999", "-c", str(_CTX),
+        on_gpu = self._dev is not None
+        place = ["--device", self._dev, "-ngl", "999"] if on_gpu else ["--device", "none", "-ngl", "0"]
+        args = [str(SERVER_EXE), "-m", str(self.model), *place, "-c", str(_CTX),
                 "-np", "1", "--host", "127.0.0.1", "--port", str(self.port), "--no-webui", "--jinja"]
         if self.draft is not None:  # MTP 추측 디코딩: 같은 결과를 1.4배쯤 빨리
-            args += ["--spec-type", "draft-mtp", "-md", str(self.draft), "-ngld", "999", "--device-draft", self._dev]
+            args += ["--spec-type", "draft-mtp", "-md", str(self.draft)]
+            args += ["-ngld", "999", "--device-draft", self._dev] if on_gpu else ["-ngld", "0"]
         self.proc = subprocess.Popen(args, cwd=str(LLAMA_DIR), stdin=subprocess.DEVNULL, stdout=self._log,
                                      stderr=subprocess.STDOUT, creationflags=_no_window())
         if _job is None:
