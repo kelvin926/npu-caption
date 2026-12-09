@@ -15,10 +15,10 @@ from bisect import bisect_right
 from collections import OrderedDict
 from dataclasses import dataclass
 
-from PySide6.QtCore import QPoint, QPointF, QRect, QSettings, Qt, QTimer, Signal
+from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, QSettings, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
-    QColor, QCursor, QFont, QFontMetrics, QFontMetricsF, QGuiApplication, QPainter, QPainterPath, QPen, QTextLayout,
-    QTextOption,
+    QColor, QCursor, QFont, QFontMetrics, QFontMetricsF, QGuiApplication, QImage, QLinearGradient, QPainter,
+    QPainterPath, QPen, QTextLayout, QTextOption,
 )
 from PySide6.QtWidgets import QMenu, QToolTip, QWidget
 
@@ -919,7 +919,8 @@ class CaptionOverlay(QWidget):
         self._row_rects = []
         self._latest_rect = None
         p.save()
-        p.setClipRect(body.adjusted(-12, -2, 4, 2))  # 왼쪽은 '쓰는 중' 막대 자리
+        clip = body.adjusted(-12, -2, 4, 2)  # 왼쪽은 '쓰는 중' 막대 자리
+        p.setClipRect(clip)
         if not ids and self.state == "live":
             lines, h = self._lines(fonts["src_i"], "소리를 기다리는 중…", body.width())
             self._draw_lines(p, fonts["src_i"], lines, body.left(), body.bottom() - h, colors["src_partial"], 0.8)
@@ -933,6 +934,9 @@ class CaptionOverlay(QWidget):
             limit = self.cfg.overlay_lines if following else 0
             shown = 0
             first_idx = bi
+            # 먼저 무엇을 어디에 그릴지 정한다. 창 높이에 다 들어가지 않는 맨 위 문장도 들어가는 만큼 보여 준다
+            # (통째로 빼면 그 자리가 빈 여백으로 남는다). 잘린 위 끝은 아래에서 부드럽게 흐려진다.
+            plan = []  # (줄 id, 문장, 배치, 높이, y, 흐림, 쓰는 중, 이름표)
             for idx in range(bi, -1, -1):
                 row = self.rows[ids[idx]]
                 blocks = self._blocks(row, fonts, colors, last=idx == len(ids) - 1)
@@ -941,8 +945,6 @@ class CaptionOverlay(QWidget):
                 laid = [(f, c, self._lines(f, t, body.width())) for f, c, t in blocks]
                 total = sum(h for _, _, (_, h) in laid) + gap_lines * (len(laid) - 1)
                 y -= total
-                if following and shown and y < body.top() - 2:
-                    break  # 위가 잘린 반쪽 문장은 그리지 않는다 (휠로 올려 보면 나온다)
                 pending = row.partial or row.translating
                 if shown == 0:
                     latest_pending = pending
@@ -954,21 +956,51 @@ class CaptionOverlay(QWidget):
                     alpha = (1.0, 0.78, 0.6, 0.48)[min(age, 3)]
                 else:
                     alpha = 0.92
-                yy = y
-                label = self._label(row)
-                if pending:  # 아직 바뀔 수 있는 줄: 왼쪽에 가는 파란 막대
-                    p.setPen(Qt.PenStyle.NoPen)
-                    p.setBrush(QColor(59, 130, 246, 170))
-                    p.drawRoundedRect(QRect(body.left() - 9, y + 2, 3, max(6, total - 4)), 1.5, 1.5)
-                for k, (font, color, (lines, h)) in enumerate(laid):
-                    self._draw_lines(p, font, lines, body.left(), yy, color, alpha, label if k == 0 else None)
-                    yy += h + gap_lines
-                self._row_rects.append((QRect(body.left(), y, body.width(), total), ids[idx]))
+                plan.append((ids[idx], row, laid, total, y, alpha, pending, self._label(row)))
                 first_idx = idx
                 shown += 1
                 y -= gap_rows
                 if y < body.top() or (limit and shown >= limit):
                     break
+            # 위가 잘리는 문장이 있으면 따로 그린 뒤 위 끝을 투명하게 흐려서 얹는다 (글자가 칼로 자른 듯 끊기지 않게)
+            cut = bool(plan) and plan[-1][4] < clip.top()
+            layer = lp = None
+            dst = p
+            if cut:
+                dpr = self.devicePixelRatioF()
+                size = QSize(int(clip.width() * dpr) + 1, int(clip.height() * dpr) + 1)
+                layer = getattr(self, "_layer", None)
+                if layer is None or layer.size() != size or layer.devicePixelRatio() != dpr:
+                    # 소리 막대, 미리 번역으로 초당 여러 번 다시 그리므로 창 크기가 그대로면 같은 판을 다시 쓴다
+                    layer = QImage(size, QImage.Format.Format_ARGB32_Premultiplied)
+                    layer.setDevicePixelRatio(dpr)
+                    self._layer = layer
+                layer.fill(Qt.GlobalColor.transparent)
+                lp = QPainter(layer)
+                lp.setRenderHint(QPainter.RenderHint.Antialiasing)
+                lp.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+                lp.translate(-clip.left(), -clip.top())
+                dst = lp
+            for seg_id, row, laid, total, top, alpha, pending, label in plan:
+                if pending:  # 아직 바뀔 수 있는 줄: 왼쪽에 가는 파란 막대
+                    dst.setPen(Qt.PenStyle.NoPen)
+                    dst.setBrush(QColor(59, 130, 246, 170))
+                    dst.drawRoundedRect(QRect(body.left() - 9, top + 2, 3, max(6, total - 4)), 1.5, 1.5)
+                yy = top
+                for k, (font, color, (lines, h)) in enumerate(laid):
+                    self._draw_lines(dst, font, lines, body.left(), yy, color, alpha, label if k == 0 else None)
+                    yy += h + gap_lines
+                self._row_rects.append((QRect(body.left(), top, body.width(), total), seg_id))
+            if cut:
+                fade = max(8, min(QFontMetrics(fonts["tgt"]).height(), clip.height() // 3))
+                lp.resetTransform()
+                lp.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationIn)
+                grad = QLinearGradient(0, 0, 0, fade)
+                grad.setColorAt(0.0, QColor(0, 0, 0, 0))
+                grad.setColorAt(1.0, QColor(0, 0, 0, 255))
+                lp.fillRect(QRectF(0, 0, clip.width() + 1, fade), grad)
+                lp.end()
+                p.drawImage(clip.topLeft(), layer)
         p.restore()
         if ids:
             # 오른쪽 스크롤 표시: 지난 문장이 더 있거나 올려 보는 중일 때

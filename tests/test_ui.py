@@ -209,6 +209,30 @@ class LiveOnlyAndRestartTest(unittest.TestCase):
         self.assertEqual(got, ["live"])
 
 
+class OverlayNoTopGapTest(unittest.TestCase):
+    """창 높이에 다 들어가지 않는 맨 위 문장도 잘린 채 보여서, 위에 빈 여백이 남지 않는지."""
+
+    def test_partial_top_row_fills_space(self):
+        from app.overlay import CaptionOverlay
+
+        o = CaptionOverlay(Config())
+        self.addCleanup(o.deleteLater)
+        for i in range(1, 13):
+            o.on_final(i, f"Sentence number {i} is long enough to wrap when the window is narrow. " * 2, "en",
+                       i * 5.0, i * 5.0 + 4, "other", True)
+            o.on_translation(i, f"{i}번째 문장은 창이 좁으면 여러 줄로 나뉠 만큼 깁니다. " * 2, True)
+        o.set_idle(False)
+        for w, h in ((700, 230), (900, 330), (1300, 430)):
+            o.resize(w, h)
+            o.grab()
+            body = o._body_rect()
+            tops = [rect.top() for rect, _ in o._row_rects]
+            self.assertTrue(tops, (w, h))
+            # 맨 위에 그린 문장이 본문 위 끝에 닿거나 넘어야 한다 (빈 여백 없음)
+            self.assertLessEqual(min(tops), body.top() + o._gap_rows(), (w, h))
+            self.assertEqual(o._row_rects[0][1], 12)  # 최신 문장은 맨 아래 그대로
+
+
 class OverlayStartButtonTest(unittest.TestCase):
     def test_start_button_only_while_idle(self):
         from app.overlay import CaptionOverlay
