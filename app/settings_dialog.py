@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import sys
 
 from PySide6.QtWidgets import (
     QAbstractSpinBox, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout, QLabel,
@@ -13,11 +14,12 @@ from .overlay import BG_COLORS, BOLD, MODES, OUTLINES, TEXT_COLORS
 from .glossary import Glossary
 from .panel import ACCENT, BG, STYLE
 
-DEVICES = ["NPU", "GPU.0", "CPU"]
+DEVICES = ["NPU", "GPU.0", "CPU"] + (["METAL"] if sys.platform == "darwin" else [])
 # 번역: IGPU, NVIDIA(외장), CPU_LLAMA = llama.cpp 로 Gemma 4 E4B (app/gpu_llm.py), NPU, GPU.0, CPU = OpenVINO 로 A.X 4.0 Light
 MT_DEVICES = ["IGPU", "NPU", "NVIDIA", "CPU_LLAMA", "GPU.0", "CPU"]
 DEVICE_NAMES = {"NPU": "NPU (전력 적게)", "GPU.0": "내장 GPU (GPU.0)", "NVIDIA": "외장 GPU (빠름, 번역만)",
-                "CPU": "CPU (느림)", "IGPU": "내장 GPU, Gemma 4 (기본, 번역만)", "CPU_LLAMA": "CPU, Gemma 4 (GPU 가 없을 때)"}
+                "CPU": "CPU (느림)", "IGPU": "내장 GPU, Gemma 4 (기본, 번역만)", "CPU_LLAMA": "CPU, Gemma 4 (GPU 가 없을 때)",
+                "METAL": "Apple GPU (Metal, 받아 적기만)"}
 MT_DEVICE_NAMES = {**DEVICE_NAMES, "NPU": "NPU, A.X (절전)", "GPU.0": "내장 GPU, A.X (OpenVINO)",
                    "NVIDIA": "외장 GPU, Gemma 4 (빠름)", "CPU": "CPU, A.X (OpenVINO)"}
 

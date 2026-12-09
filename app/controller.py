@@ -837,7 +837,7 @@ class App:
             d = (dev or "").upper()
             if is_llama(d):
                 return device_name(d)
-            return {"NPU": "NPU", "CPU": "CPU"}.get(d, "내장 GPU" if d.startswith("GPU") else dev)
+            return {"NPU": "NPU", "CPU": "CPU", "METAL": "Apple GPU"}.get(d, "내장 GPU" if d.startswith("GPU") else dev)
 
         if not self.loaded:
             self.panel.set_engines("")

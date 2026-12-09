@@ -74,6 +74,13 @@ OLD_MT_MODEL = "OpenVINO/Qwen3-8B-int4-cw-ov"  # 설정 버전 1 의 기본 번�
 CONFIG_VERSION = 9
 
 
+# macOS(Apple Silicon): 받아 적기를 Apple GPU(Metal) 에서 whisper.cpp 로 (OpenVINO 는 Metal 을 쓰지 못한다).
+# 같은 Whisper large-v3-turbo 의 whisper.cpp 공식 8비트 파일 (약 0.87GB)
+STT_GGML = "ggml-large-v3-turbo-q8_0.bin"
+STT_GGML_REPO = "ggerganov/whisper.cpp"
+METAL = "METAL"  # 설정의 장치 이름 (받아 적기): Apple GPU
+
+
 def _integrated_only(device: str) -> str:
     """외장 GPU(GPU.1 …)는 전력을 많이 써서 쓰지 않는다: 내장 GPU(GPU.0)로 바꾼다."""
     d = (device or "").strip()

@@ -1,4 +1,4 @@
-"""음성 인식: OpenVINO GenAI WhisperPipeline (기본 NPU)."""
+"""음성 인식: OpenVINO GenAI WhisperPipeline (Intel GPU, NPU, CPU), macOS 는 whisper.cpp 를 Metal(Apple GPU) 에서."""
 from __future__ import annotations
 
 import re
@@ -152,11 +152,44 @@ class STTResult:
     seconds: float  # 처리에 걸린 시간
 
 
+class _WhisperCppMetal:
+    """macOS: whisper.cpp (pywhispercpp) 로 Apple GPU(Metal) 에서 받아 적는다. OpenVINO 판과 같은 모델(turbo)."""
+
+    def __init__(self, path):
+        from pywhispercpp.model import Model
+
+        # 설치판의 whisper.cpp 는 Metal 을 기본으로 쓴다 (안 되면 스스로 CPU 로). 기록은 그대로 앱 기록으로
+        self.model = Model(str(path), redirect_whispercpp_logs_to=False, context_params={"use_gpu": True},
+                           print_progress=False, print_realtime=False, print_timestamps=False)
+
+    def generate(self, audio: np.ndarray, language: str | None, prompt: str) -> str:
+        lang = language if language and language not in ("auto", "latin") else "auto"
+        segments = self.model.transcribe(audio, language=lang, initial_prompt=prompt or "", translate=False,
+                                         no_context=True, temperature=0.0, max_tokens=160)
+        return " ".join(s.text.strip() for s in segments).strip()
+
+
 class SpeechRecognizer:
     def __init__(self, cfg: Config, glossary=None):
         self.device = cfg.stt_device
         self.cfg = cfg
         self.glossary = glossary
+        self.engine = None
+        if (cfg.stt_device or "").upper() == "METAL":
+            from .config import MODELS_DIR, STT_GGML
+
+            path = MODELS_DIR / STT_GGML
+            if not path.exists():
+                from .osutil import SETUP_NAME
+
+                raise FileNotFoundError(f"Whisper 모델(Metal 용)이 없습니다: {path}\n먼저 {SETUP_NAME} 을 실행하세요.")
+            self.engine = _WhisperCppMetal(path)
+            self.pipe = None
+            self._lock = threading.Lock()
+            self.language = cfg.source_language or "auto"
+            self._prompt_ok = True
+            self._recent_scripts: deque[str] = deque(maxlen=6)
+            return
         path = model_dir(cfg.stt_model)
         if not path.exists():
             from .osutil import SETUP_NAME
@@ -205,17 +238,22 @@ class SpeechRecognizer:
             gen.initial_prompt = prompt
         return gen
 
+    def _generate(self, audio: np.ndarray, language: str | None, prompt: str) -> str:
+        if self.engine is not None:
+            return self.engine.generate(audio, language, prompt)
+        res = self.pipe.generate(audio, self._config(language, prompt))
+        return (res.texts[0] if res.texts else "").strip()
+
     def _run(self, audio: np.ndarray, language: str | None, context: str = "", hint: bool = True) -> str:
         prompt = self._prompt(context, hint) if self._prompt_ok else ""
         try:
-            res = self.pipe.generate(audio, self._config(language, prompt))
+            text = self._generate(audio, language, prompt)
         except RuntimeError:
             if not prompt:
                 raise
             self._prompt_ok = False  # 이 장치에서 initial_prompt 가 안 되면 끄고 다시
-            res = self.pipe.generate(audio, self._config(language, ""))
+            text = self._generate(audio, language, "")
             prompt = ""
-        text = (res.texts[0] if res.texts else "").strip()
         if prompt and hint and self.glossary:
             terms = self.glossary.whisper_prompt()
             if mostly_prompt_terms(text, terms) or seeded_by_hint(text, terms):

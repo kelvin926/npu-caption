@@ -1,3 +1,4 @@
+# -*- coding: utf-8 -*-
 openvino-genai>=2026.5
 numpy
 PySide6-Essentials
@@ -15,3 +16,5 @@ sounddevice; sys_platform != "win32"
 pyobjc-framework-ScreenCaptureKit; sys_platform == "darwin"
 pyobjc-framework-CoreMedia; sys_platform == "darwin"
 pyobjc-framework-libdispatch; sys_platform == "darwin"
+# macOS(Apple Silicon): 받아 적기를 Apple GPU(Metal) 에서 (whisper.cpp)
+pywhispercpp; sys_platform == "darwin" and platform_machine == "arm64"

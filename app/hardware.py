@@ -65,9 +65,15 @@ class Hardware:
     ram_gb: float = 0.0
 
     @property
+    def apple_gpu(self) -> Gpu | None:
+        """Apple Silicon 의 GPU (Metal)."""
+        return next((g for g in self.gpus if g.vendor == "apple"), None)
+
+    @property
     def igpu(self) -> Gpu | None:
-        """번역에 쓸 내장 GPU (메모리가 넉넉한 것, 같으면 Intel 먼저)."""
-        cands = [g for g in self.gpus if not g.discrete and g.total_mb >= MT_MIN_MB]
+        """번역에 쓸 내장 GPU (메모리가 넉넉한 것, 같으면 Intel 먼저).
+        Apple GPU 는 CPU 와 같은 메모리를 쓰므로 CPU 로 돌려도 메모리가 줄지 않는다: 크기와 상관없이 쓴다."""
+        cands = [g for g in self.gpus if not g.discrete and (g.total_mb >= MT_MIN_MB or g.vendor == "apple")]
         cands.sort(key=lambda g: (g.vendor != "intel", -g.total_mb))
         return cands[0] if cands else None
 
@@ -95,6 +101,8 @@ class Hardware:
             return True
         if d == "NPU":
             return self.npu
+        if d == "METAL":
+            return self.apple_gpu is not None
         if is_igpu(d):
             return self.igpu is not None
         if is_nvidia(d):
@@ -208,6 +216,15 @@ def detect(refresh: bool = False) -> Hardware:
     return hw
 
 
+def metal_stt_ready() -> bool:
+    """macOS 에서 Metal 로 받아 적을 준비가 됐는가 (whisper.cpp 패키지와 모델)."""
+    import importlib.util
+
+    from .config import MODELS_DIR, STT_GGML
+
+    return importlib.util.find_spec("pywhispercpp") is not None and (MODELS_DIR / STT_GGML).exists()
+
+
 def fallback_mt_device(failed: str, cfg=None) -> str:
     """llama.cpp 번역 엔진(GPU)을 못 쓸 때 대신할 번역 장치: NPU 가 있으면 NPU(A.X), 없으면 CPU 의 llama.cpp."""
     from .gpu_llm import CPU_LLAMA, gguf_path, is_cpu_llama
@@ -243,8 +260,14 @@ def fit_devices(cfg, hw: Hardware | None = None) -> list[str]:
             setattr(cfg, key, new)
             notes.append(f"{why}: {old} → {new}")
 
-    if not hw.has(cfg.stt_device):
-        change("stt_device", ov_best("OVGPU", "NPU"), "받아 적기")
+    def stt_best() -> str:
+        best = ov_best("OVGPU", "NPU")
+        if best == "CPU" and hw.apple_gpu is not None and metal_stt_ready():
+            return "METAL"  # macOS: Apple GPU 에서 whisper.cpp
+        return best
+
+    if not hw.has(cfg.stt_device) or ((cfg.stt_device or "").upper() == "METAL" and not metal_stt_ready()):
+        change("stt_device", stt_best(), "받아 적기")
     if not hw.has(cfg.diarize_device):
         change("diarize_device", hw.ov_gpu or "CPU", "사람 구분")
     if not hw.has(cfg.summary_device):

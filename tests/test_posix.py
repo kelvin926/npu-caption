@@ -32,11 +32,76 @@ class MetalDeviceTest(unittest.TestCase):
         self.assertIsNone(hw.dgpu)  # 고성능(외장 GPU) 모드는 없음
         self.assertIn("Apple M2 Pro", hw.describe())
 
-    def test_small_mac_falls_back_to_cpu_translation(self):
-        out = "  MTL0: Apple M1 (5461 MiB, 5461 MiB free)\n"  # 8GB 맥: 번역 모델이 다 올라가지 않는다
+    def test_small_mac_still_uses_metal(self):
+        """Apple GPU 는 CPU 와 같은 메모리: 8GB 맥(Metal 작업 공간 5.3GB)도 CPU 대신 Metal 로 번역한다."""
+        out = "  MTL0: Apple M1 (5461 MiB, 5461 MiB free)\n"
         with mock.patch("subprocess.run", return_value=mock.Mock(stdout=out, stderr="")):
             gpus = hardware.list_llama_gpus("llama-server")
-        self.assertIsNone(hardware.Hardware(gpus=gpus).igpu)
+        hw = hardware.Hardware(gpus=gpus)
+        self.assertIsNotNone(hw.igpu)
+        self.assertTrue(hw.has("METAL"))
+        from app.gpu_llm import device_name
+
+        with mock.patch.object(hardware, "detect", return_value=hw):
+            self.assertEqual(device_name("IGPU"), "Apple GPU")
+
+    def test_fit_devices_on_mac(self):
+        """macOS: 받아 적기는 Metal(whisper.cpp), 번역은 Apple GPU (IGPU). 준비가 안 됐으면 CPU."""
+        from app.config import Config
+
+        gpus = [hardware.Gpu("Apple M3 Pro", "MTL0", 27648, 27648, False)]
+        for ready, want in ((True, "METAL"), (False, "CPU")):
+            cfg = Config()
+            with mock.patch.object(hardware, "metal_stt_ready", return_value=ready), \
+                    mock.patch("app.gpu_llm.gguf_path", return_value=mock.Mock(exists=lambda: True)):
+                hardware.fit_devices(cfg, hardware.Hardware(gpus=gpus, ram_gb=36))
+            self.assertEqual(cfg.stt_device, want)
+            self.assertEqual(cfg.mt_device, "IGPU")
+
+    def test_metal_shares_chip_with_apple_translation(self):
+        from app.pipeline import Pipeline
+
+        self.assertEqual(Pipeline._chip("METAL"), Pipeline._chip("IGPU"))
+
+
+class WhisperCppTest(unittest.TestCase):
+    """macOS 받아 적기 엔진(whisper.cpp): 가짜 pywhispercpp 로 언어, 힌트, 결과 잇기를 확인."""
+
+    def test_engine_passes_language_and_prompt(self):
+        import tempfile
+        import types
+
+        from app import config as C
+        from app.stt import SpeechRecognizer
+
+        calls = []
+
+        class FakeModel:
+            def __init__(self, path, **kw):
+                self.kw = kw
+
+            def transcribe(self, audio, **params):
+                calls.append(params)
+                return [types.SimpleNamespace(text=" Good morning,"), types.SimpleNamespace(text=" everyone.")]
+
+        fake = types.ModuleType("pywhispercpp.model")
+        fake.Model = FakeModel
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.dict(sys.modules, {"pywhispercpp": types.ModuleType("pywhispercpp"),
+                                              "pywhispercpp.model": fake}), \
+                mock.patch.object(C, "MODELS_DIR", Path(d)):
+            (Path(d) / C.STT_GGML).write_bytes(b"x")
+            cfg = C.Config()
+            cfg.stt_device = "METAL"
+            cfg.source_language = "en"
+            stt = SpeechRecognizer(cfg)
+            self.assertIsNotNone(stt.engine)
+            self.assertEqual(stt.engine.model.kw["context_params"], {"use_gpu": True})
+            res = stt.transcribe(np.zeros(16000 * 2, np.float32) + 0.01, context="Today we talk")
+        self.assertEqual(res.text, "Good morning, everyone.")
+        self.assertEqual(calls[0]["language"], "en")
+        self.assertIn("Today we talk", calls[0]["initial_prompt"])
+        self.assertTrue(calls[0]["no_context"])
 
 
 class PulseTest(unittest.TestCase):

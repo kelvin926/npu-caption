@@ -238,7 +238,15 @@ class Pipeline:
         first = ", 첫 실행은 10분 가까이 걸릴 수 있음" if self.cfg.stt_device.upper().startswith("NPU") else ""
         self.ev.status(f"음성 인식 모델 준비 중… ({self.cfg.stt_device}{first})")
         t0 = time.perf_counter()
-        self.stt = SpeechRecognizer(self.cfg, self.glossary)
+        try:
+            self.stt = SpeechRecognizer(self.cfg, self.glossary)
+        except Exception as e:  # noqa: BLE001
+            if (self.cfg.stt_device or "").upper() != "METAL":
+                raise
+            # macOS: Metal(whisper.cpp) 로 못 올리면 CPU(OpenVINO) 로
+            self.ev.error(f"Apple GPU 로 받아 적을 수 없어 CPU 로 받아 적습니다: {e}")
+            self.cfg.stt_device = "CPU"
+            self.stt = SpeechRecognizer(self.cfg, self.glossary)
         self.ev.status(f"음성 인식 준비 완료 ({time.perf_counter() - t0:.0f}초)")
         if self.cfg.diarize:
             self.get_diarizer()
@@ -259,7 +267,9 @@ class Pipeline:
                 alt = fallback_mt_device(self.cfg.mt_device, self.cfg)
                 if alt.upper() == self.cfg.mt_device.upper():
                     raise
-                where = "내장 GPU" if is_igpu(self.cfg.mt_device) else "외장 GPU"
+                from .gpu_llm import device_name
+
+                where = device_name(self.cfg.mt_device) if is_igpu(self.cfg.mt_device) else "외장 GPU"
                 self.ev.error(f"{where} 로 번역할 수 없어 {'CPU' if is_cpu_llama(alt) else alt} 로 번역합니다: {e}")
                 self.translator = Translator(self.cfg, self.glossary, device=alt, on_status=self.ev.status)
                 self.mt_fell_back = True
@@ -311,7 +321,7 @@ class Pipeline:
     def _chip(dev: str) -> str:
         """장치가 실제로 도는 칩: 내장 GPU(OpenVINO GPU.0, llama.cpp IGPU) / NPU / 외장 GPU / CPU."""
         d = (dev or "").strip().upper()
-        if d in ("IGPU", "GPU") or d.startswith("GPU"):
+        if d in ("IGPU", "GPU", "METAL") or d.startswith("GPU"):
             return "GPU"
         if d == "CPU_LLAMA":
             return "CPU"

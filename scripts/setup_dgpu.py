@@ -75,6 +75,10 @@ GGUF_REPOS = {
     MT_GGUF: "google/gemma-4-E4B-it-qat-q4_0-gguf",
     MT_GGUF_DRAFT: "ggml-org/gemma-4-E4B-it-GGUF",
 }
+if sys.platform == "darwin":  # macOS: 받아 적기를 Apple GPU(Metal) 에서 하는 whisper.cpp 용 Whisper (약 0.87GB)
+    from app.config import STT_GGML, STT_GGML_REPO  # noqa: E402
+
+    GGUF_REPOS[STT_GGML] = STT_GGML_REPO
 TOOLS_VENV = DATA_DIR / "gguf-venv"  # scripts/convert_model.py 의 convert-venv 와 따로 (패키지 버전이 다르다)
 TOOLS_PKGS = ["transformers==4.57.6", "numpy~=2.2.6", "sentencepiece>=0.1.98,<0.3.0", "protobuf>=4.21.0,<5.0.0",
               "pyyaml", "tqdm", "requests", "safetensors", "huggingface_hub"]

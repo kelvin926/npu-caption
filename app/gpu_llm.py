@@ -121,6 +121,8 @@ def device_name(device: str) -> str:
     gpu = hw.dgpu if is_nvidia(device) else hw.igpu if is_igpu(device) else None
     if gpu is None:
         return "외장 GPU" if is_nvidia(device) else "내장 GPU"
+    if gpu.vendor == "apple":
+        return "Apple GPU"
     return gpu.short if gpu.discrete else "내장 GPU"
 
 
@@ -207,7 +209,7 @@ class GpuLLM:
         # 확정 번역은 오히려 3.28 → 3.14초로 늦어지지 않았다. 인식이 밀리지 않게 하는 것은 파이프라인이 맡는다
         # (같은 칩이면 번역 중 중간 결과를 3초에 한 번까지로: 실제로는 1초 안팎마다 갱신됨).
         self.fast = not is_cpu_llama(device)  # CPU 는 느려서 미리 번역은 번역이 놀 때만
-        self.where = "내장 GPU" if is_igpu(device) else "CPU" if is_cpu_llama(device) else "외장 GPU"
+        self.where = (device_name(device) if is_igpu(device) else "CPU" if is_cpu_llama(device) else "외장 GPU")
         self.model = gguf_path(cfg)
         self.draft = draft_path(cfg, self.model)
         self.label = model_label(self.model)

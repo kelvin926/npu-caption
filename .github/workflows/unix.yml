@@ -57,6 +57,11 @@ jobs:
         run: |
           ~/.npu-caption/venv/bin/python -m app.main --headless --file "$RUNNER_TEMP/en.wav" --no-summary 2>&1 | tee file-run.log
           ~/.npu-caption/venv/bin/python scripts/check_run_log.py file-run.log
+          if [ "$RUNNER_OS" = macOS ]; then
+            echo "--- Metal 사용 여부"
+            grep -E "음성 인식 모델 준비 중|번역 엔진 시작 중|번역할 수 없어|받아 적을 수 없어|ggml_metal|Metal|using .* backend" file-run.log | head -20 || true
+            grep -q "음성 인식 모델 준비 중… (METAL" file-run.log || { echo "받아 적기가 Metal 이 아닙니다"; exit 1; }
+          fi
 
       - name: (Linux) PC 소리 받기 그대로 받아 적기, 번역
         if: ${{ !cancelled() && runner.os == 'Linux' }}
