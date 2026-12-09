@@ -52,13 +52,14 @@ jobs:
         run: ~/.npu-caption/venv/bin/python -m unittest discover -s tests 2>&1 | tail -25
 
       - name: 녹음 파일로 받아 적기, 번역 (화면 없이)
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           ~/.npu-caption/venv/bin/python -m app.main --headless --file "$RUNNER_TEMP/en.wav" --no-summary 2>&1 | tee file-run.log
           ~/.npu-caption/venv/bin/python scripts/check_run_log.py file-run.log
 
       - name: (Linux) PC 소리 받기 그대로 받아 적기, 번역
-        if: runner.os == 'Linux'
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
         shell: bash
         run: |
           pulseaudio --start --exit-idle-time=-1

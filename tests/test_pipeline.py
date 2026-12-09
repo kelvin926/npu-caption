@@ -660,7 +660,14 @@ class ConfigMigrationTest(unittest.TestCase):
                                             "config_version": C.CONFIG_VERSION}), encoding="utf-8")
                 args = types.SimpleNamespace(no_mt=True, no_summary=False, stt_device=None, mt_device="NPU",
                                              summary_device=None, lang=None)
-                cfg = build_config(args)
+                from unittest import mock
+
+                from app import hardware
+
+                # 시험하는 PC 의 장치와 상관없게: NPU, Intel GPU 가 있는 PC 로 본다 (없으면 장치를 바꿔 쓰므로)
+                fake = hardware.Hardware(npu=True, ov_gpus={"GPU.0": ("Intel(R) Graphics", False)}, ram_gb=32)
+                with mock.patch.object(hardware, "detect", return_value=fake):
+                    cfg = build_config(args)
                 self.assertFalse(cfg.mt_enabled)
                 self.assertEqual(cfg.mt_device, "NPU")
                 cfg.overlay_opacity = 0.5  # 화면에서 다른 것을 바꿔 저장해도
