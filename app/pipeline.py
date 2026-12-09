@@ -823,11 +823,17 @@ class Pipeline:
 
         if stale() or filler_only(job.text):
             return
-        for i in job.seg_ids[:-1]:  # 앞 조각에 먼저 띄운 임시 번역은 이번 것(앞 조각 포함)으로 바꾼다
-            self.ev.translation(i, "", False)
-        text, _ = (self._mt_using or self.translator).translate(
-            job.text, on_partial=lambda t: None if stale() else self.ev.translation(target, t, False), abort=stale)
+        stream = self.cfg.mt_stream
+        if stream:
+            for i in job.seg_ids[:-1]:  # 앞 조각에 먼저 띄운 임시 번역은 이번 것(앞 조각 포함)으로 바꾼다
+                self.ev.translation(i, "", False)
+        on_partial = (lambda t: None if stale() else self.ev.translation(target, t, False)) if stream else None
+        text, _ = (self._mt_using or self.translator).translate(job.text, on_partial=on_partial, abort=stale)
         if text and not stale():
+            # 흘려 보이지 않을 때: 예전 번역을 그대로 두었다가 다 만들어진 번역으로 한 번에 바꾼다 (앞 조각도 그때 지움)
+            if not stream:
+                for i in job.seg_ids[:-1]:
+                    self.ev.translation(i, "", False)
             self.ev.translation(target, text, False)
 
     # ------------------------------------------------------------------ 번역 스레드
@@ -863,9 +869,11 @@ class Pipeline:
                 n = self.cfg.mt_context_segments
                 ctx = list(self._context[-n:]) if n > 0 else []
                 join = (lambda t, p=prefix: f"{p} {t}".strip())
-                text, dt = self._mt_using.translate(
-                    job.text, ctx, on_partial=lambda t, i=target_id: self.ev.translation(i, join(t), False)
-                )
+                # 흘려 보이지 않으면 화면의 미리 번역을 그대로 두었다가 확정 번역으로 한 번에 바꾼다
+                on_partial = None
+                if self.cfg.mt_stream:
+                    on_partial = (lambda t, i=target_id: self.ev.translation(i, join(t), False))
+                text, dt = self._mt_using.translate(job.text, ctx, on_partial=on_partial)
                 self._last_mt = dt
                 self._mt_fails = 0
                 if self._retry_jobs:  # 엔진이 되살아났다: 못 한 문장도 다시

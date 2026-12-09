@@ -1217,6 +1217,28 @@ class LiveTranslationTest(PipelineFlowTest.__base__):
         self.assertEqual([t for t, _ in p.translator.jobs], ["That would drive me crazy."])
         self.assertIn(1, self.translations)
 
+    def test_updates_swap_in_whole_without_streaming(self):
+        """번역이 갱신될 때 앞에서부터 다시 써 내려가지 않는다: 다 만든 번역으로 한 번에 바꾼다 (mt_stream 끔이 기본)."""
+        import types
+
+        for stream in (False, True):
+            p = self.make({
+                1: ("When I first read Animal Farm, I thought it was a", "en"),
+                2: ("book about talking animals.", "en"),
+            }, mt_live=True, mt_stream=stream)
+            p.translator.fast = True
+            p.segmenters["other"] = types.SimpleNamespace(triggered=True)
+            p._on_segment(seg(1))
+            time.sleep(0.5)
+            p._on_segment(seg(2))
+            time.sleep(0.5)
+            p.wait_idle(3)
+            p.stop()
+            streamed = [t for _, t in self.shown if t == "부분"]  # 만드는 도중의 글 (가짜 번역기가 흘려 보냄)
+            self.assertEqual(bool(streamed), stream, f"mt_stream={stream}")
+            self.assertIn((1, "KO(When I first read Animal Farm, I thought it was a…)"), self.shown)
+            self.assertTrue(any(v.startswith("KO(") for v in self.translations.values()))
+
     def test_unfinished_words_get_a_draft_at_once_then_the_full_sentence(self):
         import types
 
