@@ -148,6 +148,13 @@ def is_discrete(name: str) -> bool:
     return False
 
 
+def is_vm_gpu(name: str) -> bool:
+    """가상 머신의 GPU (macOS 가상 머신의 'Apple Paravirtual device' 등): 행렬 곱 가속이 없어 CPU 보다 느리다.
+    2026-12-09 GitHub 의 macOS 가상 머신: 번역 생성이 Metal 1.4~2.6 토큰/초, CPU 9~18 토큰/초.
+    시험할 때 NPU_CAPTION_ALLOW_VM_GPU=1 이면 그래도 쓴다."""
+    return bool(re.search(r"paravirtual|virtio|vmware|virtualbox|parallels", name, re.I))
+
+
 def _hidden() -> set[str]:
     return {x.strip().upper() for x in os.environ.get("NPU_CAPTION_HIDE", "").split(",") if x.strip()}
 
@@ -209,7 +216,8 @@ def detect(refresh: bool = False) -> Hardware:
 
         if SERVER_EXE.exists():
             hw.gpus = [g for g in list_llama_gpus(SERVER_EXE)
-                       if not (("IGPU" in hide and not g.discrete) or ("DGPU" in hide and g.discrete))]
+                       if not (("IGPU" in hide and not g.discrete) or ("DGPU" in hide and g.discrete))
+                       and not (is_vm_gpu(g.name) and os.environ.get("NPU_CAPTION_ALLOW_VM_GPU") != "1")]
     except Exception:  # noqa: BLE001
         pass
     _cache = hw

@@ -54,6 +54,9 @@ jobs:
       - name: 녹음 파일로 받아 적기, 번역 (화면 없이)
         if: ${{ !cancelled() }}
         shell: bash
+        env:
+          # macOS 가상 머신의 GPU 는 느려서 앱은 평소 CPU 를 쓴다. 시험에서는 Metal 길을 확인하려고 그래도 쓰게 한다
+          NPU_CAPTION_ALLOW_VM_GPU: "1"
         run: |
           ~/.npu-caption/venv/bin/python -m app.main --headless --file "$RUNNER_TEMP/en.wav" --no-summary 2>&1 | tee file-run.log
           ~/.npu-caption/venv/bin/python scripts/check_run_log.py file-run.log

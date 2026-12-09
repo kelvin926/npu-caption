@@ -58,6 +58,19 @@ class MetalDeviceTest(unittest.TestCase):
             self.assertEqual(cfg.stt_device, want)
             self.assertEqual(cfg.mt_device, "IGPU")
 
+    def test_vm_gpu_is_skipped_unless_allowed(self):
+        """가상 머신의 Metal(행렬 곱 가속 없음)은 CPU 보다 느려서 쓰지 않는다. 시험에서는 환경 변수로 쓰게 한다."""
+        out = "  MTL0: Apple Paravirtual device (4778 MiB, 4778 MiB free)\n"
+        self.assertTrue(hardware.is_vm_gpu("Apple Paravirtual device"))
+        self.assertFalse(hardware.is_vm_gpu("Apple M2 Pro"))
+        for allow, want in (("", 0), ("1", 1)):
+            with mock.patch("subprocess.run", return_value=mock.Mock(stdout=out, stderr="")), \
+                    mock.patch("app.gpu_llm.SERVER_EXE", mock.Mock(exists=lambda: True)), \
+                    mock.patch.dict("os.environ", {"NPU_CAPTION_ALLOW_VM_GPU": allow}):
+                hw = hardware.detect(refresh=True)
+            self.assertEqual(len(hw.gpus), want)
+        hardware.detect(refresh=True)  # 다음 시험을 위해 이 PC 의 장치로 되돌림
+
     def test_metal_shares_chip_with_apple_translation(self):
         from app.pipeline import Pipeline
 
