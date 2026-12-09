@@ -54,17 +54,23 @@ jobs:
       - name: 녹음 파일로 받아 적기, 번역 (화면 없이)
         if: ${{ !cancelled() }}
         shell: bash
-        env:
-          # macOS 가상 머신의 GPU 는 느려서 앱은 평소 CPU 를 쓴다. 시험에서는 Metal 길을 확인하려고 그래도 쓰게 한다
-          NPU_CAPTION_ALLOW_VM_GPU: "1"
         run: |
           ~/.npu-caption/venv/bin/python -m app.main --headless --file "$RUNNER_TEMP/en.wav" --no-summary 2>&1 | tee file-run.log
           ~/.npu-caption/venv/bin/python scripts/check_run_log.py file-run.log
-          if [ "$RUNNER_OS" = macOS ]; then
-            echo "--- Metal 사용 여부"
-            grep -E "음성 인식 모델 준비 중|번역 엔진 시작 중|번역할 수 없어|받아 적을 수 없어|ggml_metal|Metal|using .* backend" file-run.log | head -20 || true
-            grep -q "음성 인식 모델 준비 중… (METAL" file-run.log || { echo "받아 적기가 Metal 이 아닙니다"; exit 1; }
-          fi
+
+      - name: (macOS) Metal 로 받아 적기, 번역
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        shell: bash
+        env:
+          # 가상 머신의 GPU 는 행렬 곱 가속이 없어 느리다 (앱은 평소 CPU 를 쓴다). 여기서는 Metal 길이 도는지만 본다
+          NPU_CAPTION_ALLOW_VM_GPU: "1"
+        run: |
+          ~/.npu-caption/venv/bin/python -m app.main --headless --file "$RUNNER_TEMP/en.wav" --no-summary 2>&1 | tee metal-run.log
+          grep -E "준비 중… \(|엔진 시작 중|할 수 없어|using MTL0 backend" metal-run.log | head -10
+          grep -q "음성 인식 모델 준비 중… (METAL" metal-run.log || { echo "받아 적기가 Metal 이 아닙니다"; exit 1; }
+          grep -q "using MTL0 backend" metal-run.log || { echo "whisper.cpp 가 Metal 을 쓰지 않았습니다"; exit 1; }
+          grep -q "Apple GPU 번역 엔진 시작 중" metal-run.log || { echo "번역이 Apple GPU 가 아닙니다"; exit 1; }
+          ~/.npu-caption/venv/bin/python scripts/check_run_log.py metal-run.log 1
 
       - name: (Linux) PC 소리 받기 그대로 받아 적기, 번역
         if: ${{ !cancelled() && runner.os == 'Linux' }}
