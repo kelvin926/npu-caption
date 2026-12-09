@@ -1,11 +1,14 @@
 """NVIDIA 외장 그래픽카드(RTX 5070 등)에서 번역 모델을 돌리는 엔진.
 
 OpenVINO 는 NVIDIA 를 OpenCL 로만 써서 문장당 13초가 걸렸다. 그래서 llama.cpp 의 llama-server(Vulkan 빌드)를
-따로 띄워 같은 번역 모델(A.X 4.0 Light, GGUF Q4_K_M)을 올리고 HTTP(127.0.0.1)로 주고받는다.
+따로 띄워 번역 모델(GGUF)을 올리고 HTTP(127.0.0.1)로 주고받는다.
 llm.LLM 과 같은 chat()을 제공하므로 번역기는 엔진을 몰라도 된다.
 
 - 엔진: DATA_DIR/llama/llama-server.exe (scripts/setup_dgpu.py 가 받는다)
-- 모델: MODELS_DIR/<cfg.mt_gguf>
+- 모델: MODELS_DIR/<cfg.mt_gguf> (기본 Google Gemma 4 E4B QAT 4비트). 없으면 예전 A.X 4.0 Light GGUF.
+  실제 회의 50문장 비교(2026-12-09): Gemma 4 E4B 가 A.X 보다 잘못 옮긴 문장이 15 → 6 개로 적고 말투가 통역처럼
+  자연스러웠다. MTP(여러 토큰을 미리 맞혀 보는 작은 머리, 0.06GB)를 함께 올리면 문장당 0.34초로 A.X(0.39초)보다 빠르다.
+- 대화 형식: A.X 는 예전처럼 직접 만들고, 다른 모델은 GGUF 안의 형식을 서버(/apply-template)로 만든다.
 - 프로그램이 어떻게 끝나든 엔진도 같이 끝나도록 Windows 작업 개체(Job)에 넣는다 (외장 GPU 가 잠들 수 있게).
 """
 from __future__ import annotations
@@ -35,8 +38,34 @@ def is_nvidia(device: str) -> bool:
     return (device or "").strip().upper() in ("NVIDIA", "CUDA", "DGPU")
 
 
+LEGACY_GGUF = "A.X-4.0-Light-Q4_K_M.gguf"  # 2026-12-09 까지의 외장 GPU 번역 모델
+
+
 def gguf_path(cfg: Config) -> Path:
-    return MODELS_DIR / cfg.mt_gguf
+    """쓸 번역 모델 파일. 설정의 파일이 아직 없으면(새 모델을 안 받았으면) 예전 A.X 파일로."""
+    p = MODELS_DIR / cfg.mt_gguf
+    if not p.exists() and (MODELS_DIR / LEGACY_GGUF).exists():
+        return MODELS_DIR / LEGACY_GGUF
+    return p
+
+
+def draft_path(cfg: Config, model: Path) -> Path | None:
+    """함께 올릴 MTP 머리 파일 (모델과 짝이 맞을 때만: Gemma 4 E4B)."""
+    name = (getattr(cfg, "mt_gguf_draft", "") or "").strip()
+    if not name or "a.x" in model.name.lower():
+        return None
+    p = MODELS_DIR / name
+    return p if p.exists() else None
+
+
+def model_label(model: Path) -> str:
+    """화면에 보일 짧은 이름."""
+    n = model.name.lower()
+    if "gemma-4" in n:
+        return "Gemma 4" + (" 12B" if "12b" in n else "")
+    if "a.x" in n:
+        return "A.X"
+    return model.stem.split("-Q")[0].split("_q")[0]
 
 
 def missing(cfg: Config) -> str:
@@ -128,13 +157,16 @@ class GpuLLM:
             raise RuntimeError("NVIDIA 그래픽카드를 찾지 못했습니다 (드라이버·전원 설정을 확인하세요)")
         self.device = NVIDIA
         self.model = gguf_path(cfg)
+        self.draft = draft_path(cfg, self.model)
+        self.label = model_label(self.model)
+        self.ax = "a.x" in self.model.name.lower()  # A.X 는 대화 형식을 직접 만든다 (예전과 똑같이)
         self.port = _free_port()
         self.lock = threading.Lock()
         self.tok = None
-        try:  # 대화 형식은 NPU 쪽과 똑같이 (같은 모델의 OpenVINO 토크나이저가 있으면 그것으로)
+        try:  # A.X: 대화 형식은 NPU 쪽과 똑같이 (같은 모델의 OpenVINO 토크나이저가 있으면 그것으로)
             import openvino_genai as ov_genai
 
-            if model_dir(cfg.mt_model).exists():
+            if self.ax and model_dir(cfg.mt_model).exists():
                 self.tok = ov_genai.Tokenizer(str(model_dir(cfg.mt_model)))
         except Exception:  # noqa: BLE001
             self.tok = None
@@ -163,7 +195,9 @@ class GpuLLM:
                          errors="replace")
         self.port = _free_port()
         args = [str(SERVER_EXE), "-m", str(self.model), "--device", self._dev, "-ngl", "999", "-c", str(_CTX),
-                "-np", "1", "--host", "127.0.0.1", "--port", str(self.port), "--no-webui"]
+                "-np", "1", "--host", "127.0.0.1", "--port", str(self.port), "--no-webui", "--jinja"]
+        if self.draft is not None:  # MTP 추측 디코딩: 같은 결과를 1.4배쯤 빨리
+            args += ["--spec-type", "draft-mtp", "-md", str(self.draft), "-ngld", "999", "--device-draft", self._dev]
         self.proc = subprocess.Popen(args, cwd=str(LLAMA_DIR), stdin=subprocess.DEVNULL, stdout=self._log,
                                      stderr=subprocess.STDOUT, creationflags=_no_window())
         if _job is None:
@@ -228,6 +262,20 @@ class GpuLLM:
         for u, a in history:
             messages += [{"role": "user", "content": u}, {"role": "assistant", "content": a}]
         messages.append({"role": "user", "content": user})
+        if not self.ax:  # 모델에 들어 있는 대화 형식으로 (서버가 만든다, 1ms 안팎)
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+            try:
+                # 생각 모드는 끈다 (Gemma 4 대화 형식은 기본으로 <|think|> 를 넣어 번역 대신 생각을 늘어놓는다)
+                conn.request("POST", "/apply-template",
+                             json.dumps({"messages": messages, "chat_template_kwargs": {"enable_thinking": False}}),
+                             {"Content-Type": "application/json"})
+                resp = conn.getresponse()
+                data = resp.read()
+                if resp.status != 200:
+                    raise RuntimeError(f"외장 GPU 번역 엔진 오류 {resp.status}: {data[:200]!r}")
+                return json.loads(data)["prompt"]
+            finally:
+                conn.close()
         if self.tok is not None:
             return self.tok.apply_chat_template(messages, add_generation_prompt=True,
                                                 extra_context={"enable_thinking": False})
@@ -245,21 +293,23 @@ class GpuLLM:
         should_stop: Callable[[], bool] | None = None,
         history: Sequence[tuple[str, str]] = (),
     ) -> str:
-        body = json.dumps({
-            "prompt": self._prompt(system, user, history), "n_predict": max_new_tokens, "temperature": 0.0,
-            "top_k": 1, "stream": True, "cache_prompt": True, "stop": _STOPS,
-        })
+        def body() -> str:
+            return json.dumps({
+                "prompt": self._prompt(system, user, history), "n_predict": max_new_tokens, "temperature": 0.0,
+                "top_k": 1, "stream": True, "cache_prompt": True, "stop": _STOPS,
+            })
+
         with self.lock:
             if self._closed:
                 raise RuntimeError("외장 GPU 번역 엔진을 내렸습니다")
             if self.proc.poll() is not None and not self._revive():
                 raise RuntimeError("외장 GPU 번역 엔진이 꺼졌습니다 (logs/llama-server.log)")
             try:
-                return self._generate(body, on_partial, should_stop)
+                return self._generate(body(), on_partial, should_stop)
             except (OSError, http.client.HTTPException):
                 time.sleep(0.2)
-                if self._revive():  # 엔진이 도중에 죽었으면 다시 띄워 한 번 더
-                    return self._generate(body, on_partial, should_stop)
+                if self._revive():  # 엔진이 도중에 죽었으면 다시 띄워 한 번 더 (포트가 바뀌므로 요청도 새로)
+                    return self._generate(body(), on_partial, should_stop)
                 raise
 
     def _generate(self, body: str, on_partial, should_stop) -> str:

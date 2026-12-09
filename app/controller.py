@@ -811,7 +811,8 @@ class App:
             return
         # 설정 값이 아니라 지금 실제로 올라가 있는 장치 (설정을 바꾸고 다시 시작하기 전에도 맞게)
         t = self.pipe.translator
-        mt = "꺼짐" if t is None else f"A.X({where(getattr(t, 'device', self.cfg.mt_device))})"
+        mt = ("꺼짐" if t is None else
+              f"{getattr(t, 'label', 'A.X')}({where(getattr(t, 'device', self.cfg.mt_device))})")
         if self._mt_switching:
             mt += " 바꾸는 중"
         summ = self.summarizer

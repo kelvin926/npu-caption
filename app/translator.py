@@ -150,6 +150,8 @@ class Translator:
                                if self.device.upper().startswith("NPU") else None)
         # 번역이 충분히 빨라서 말하는 도중(중간 결과)에도 미리 번역해 보여 줄 수 있는가
         self.fast = bool(getattr(self.llm, "fast", False))
+        # 화면에 보일 모델 이름 (외장 GPU 는 GGUF 파일로, NPU 는 A.X 또는 대신 쓰는 요약 모델)
+        self.label = getattr(self.llm, "label", None) or ("Qwen3-8B" if self.fallback else "A.X")
         korean = cfg.target_language == "한국어"
         # 원문 언어 이름 ("영어", "일본어" …). 자동 감지면 "외국어".
         self.src_name = LANGUAGES.get(cfg.source_language, "외국어") if cfg.source_language not in ("auto", "ko") \

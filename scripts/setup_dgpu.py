@@ -2,14 +2,16 @@
 
 1) llama.cpp 의 Vulkan 빌드(약 36MB)를 GitHub 공식 릴리스에서 받아 %USERPROFILE%\\.npu-caption\\llama 에 푼다
    (SHA-256 을 이 파일에 적어 둔 값과 맞춰 본다). CUDA 런타임은 필요 없다.
-2) 번역 모델 A.X 4.0 Light 원본(Hugging Face 캐시, 없으면 약 15GB 를 받음)을 GGUF 로 바꾸고 4비트(Q4_K_M, 약 4.2GB)로
-   줄여 %USERPROFILE%\\.npu-caption\\models\\A.X-4.0-Light-Q4_K_M.gguf 에 둔다.
+2) 번역 모델: Google Gemma 4 E4B 공식 QAT 4비트 GGUF(약 5.2GB, google/gemma-4-E4B-it-qat-q4_0-gguf)와
+   MTP 머리(약 0.06GB, ggml-org/gemma-4-E4B-it-GGUF)를 Hugging Face 에서 받아 %USERPROFILE%\\.npu-caption\\models 에 둔다
+   (받은 파일의 SHA-256 을 Hugging Face 가 알려 주는 값과 맞춰 본다).
+3) --ax: 예전 번역 모델 A.X 4.0 Light 를 GGUF 로 직접 만든다 (원본 약 15GB 를 받아 변환, 4비트 약 4.2GB).
    변환에는 llama.cpp 소스(약 41MB, SHA-256 확인)의 convert_hf_to_gguf.py 와 별도 가상환경(gguf-venv: torch CPU 등
    약 1GB)을 쓴다. 다 끝나면 중간 파일(bf16 GGUF 약 15GB)·소스·가상환경은 지운다.
-   디스크: 원본이 이미 있으면 약 20GB, 없으면 약 35GB 가 잠시 필요하다.
 
 사용법:  python scripts/setup_dgpu.py            (setup.ps1 -DGpu 가 부른다)
-         python scripts/setup_dgpu.py --keep-tools   변환 도구 가상환경을 남겨 둔다
+         python scripts/setup_dgpu.py --ax       예전 A.X 4.0 Light GGUF 도 만든다
+         python scripts/setup_dgpu.py --keep-tools   (--ax) 변환 도구 가상환경을 남겨 둔다
          python scripts/setup_dgpu.py --force        NVIDIA 그래픽카드를 못 찾아도 계속
 """
 from __future__ import annotations
@@ -27,8 +29,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from app.config import DATA_DIR, MODELS_DIR, Config  # noqa: E402
-from app.gpu_llm import LLAMA_DIR, SERVER_EXE, find_nvidia_device, gguf_path  # noqa: E402
+from app.config import DATA_DIR, MODELS_DIR, MT_GGUF, MT_GGUF_DRAFT, Config  # noqa: E402
+from app.gpu_llm import LEGACY_GGUF, LLAMA_DIR, SERVER_EXE, find_nvidia_device  # noqa: E402
 
 LLAMA_TAG = "b13077"  # 이 버전으로 확인함 (2026-12-09)
 ASSET = f"llama-{LLAMA_TAG}-bin-win-vulkan-x64.zip"
@@ -37,6 +39,11 @@ ASSET_SHA256 = "fa068c7ffe6c52a3f4b1ecc91e169078f4790a0b171666e8f9990bd6078386ee
 SRC_URL = f"https://codeload.github.com/ggml-org/llama.cpp/zip/refs/tags/{LLAMA_TAG}"
 SRC_SHA256 = "13f13db5b118a6c82d5e5106f5c44fdaa870322802a0fada96f02a9a8da2b366"
 HF_REPO = "skt/A.X-4.0-Light"
+# 받는 번역 모델 (공식 저장소만): 파일 이름 -> 저장소
+GGUF_REPOS = {
+    MT_GGUF: "google/gemma-4-E4B-it-qat-q4_0-gguf",
+    MT_GGUF_DRAFT: "ggml-org/gemma-4-E4B-it-GGUF",
+}
 TOOLS_VENV = DATA_DIR / "gguf-venv"  # scripts/convert_model.py 의 convert-venv 와 따로 (패키지 버전이 다르다)
 TOOLS_PKGS = ["transformers==4.57.6", "numpy~=2.2.6", "sentencepiece>=0.1.98,<0.3.0", "protobuf>=4.21.0,<5.0.0",
               "pyyaml", "tqdm", "requests", "safetensors", "huggingface_hub"]
@@ -98,8 +105,43 @@ def _free_gb(path: Path) -> float:
     return shutil.disk_usage(path).free / 2 ** 30
 
 
+def download_models() -> None:
+    """Gemma 4 E4B QAT GGUF 와 MTP 머리를 공식 저장소에서 받는다 (이미 있으면 건너뜀)."""
+    from huggingface_hub import HfApi, hf_hub_download
+
+    MODELS_DIR.mkdir(parents=True, exist_ok=True)
+    api = HfApi()
+    for name, repo in GGUF_REPOS.items():
+        out = MODELS_DIR / name
+        if out.exists():
+            print(f"[모델] 이미 있음: {out}")
+            continue
+        info = api.model_info(repo, files_metadata=True)
+        meta = next((s for s in info.siblings if s.rfilename == name), None)
+        if meta is None:
+            raise SetupError(f"{repo} 에 {name} 이 없습니다")
+        size = (meta.size or 0) / 2 ** 30
+        if _free_gb(MODELS_DIR) < size + 1:
+            raise SetupError(f"디스크 여유 공간이 부족합니다: 약 {size + 1:.0f}GB 필요")
+        print(f"[모델] {repo}/{name} 받는 중 (약 {size:.1f}GB)", flush=True)
+        try:
+            path = Path(hf_hub_download(repo, name, local_dir=str(MODELS_DIR)))
+        except Exception as e:  # noqa: BLE001
+            raise SetupError(f"내려받지 못했습니다 ({repo}/{name}): {e}. 인터넷 연결을 확인하고 다시 실행하세요.") from e
+        want = getattr(getattr(meta, "lfs", None), "sha256", None)
+        if want:
+            h = hashlib.sha256()
+            with open(path, "rb") as f:
+                for chunk in iter(lambda: f.read(1 << 24), b""):
+                    h.update(chunk)
+            if h.hexdigest() != want:
+                path.unlink(missing_ok=True)
+                raise SetupError(f"받은 파일의 SHA-256 이 다릅니다 ({name}). 지우고 쓰지 않습니다.")
+        print(f"[모델] 완료: {path}")
+
+
 def convert_model(cfg: Config, keep_tools: bool) -> None:
-    out = gguf_path(cfg)
+    out = MODELS_DIR / LEGACY_GGUF
     if out.exists():
         print(f"[모델] 이미 있음: {out}")
         return
@@ -139,6 +181,7 @@ def convert_model(cfg: Config, keep_tools: bool) -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
+    ap.add_argument("--ax", action="store_true", help="예전 번역 모델 A.X 4.0 Light GGUF 도 만든다 (약 15GB 받음)")
     ap.add_argument("--keep-tools", action="store_true", help="변환 도구 가상환경(gguf-venv)을 지우지 않는다")
     ap.add_argument("--force", action="store_true", help="NVIDIA 그래픽카드를 못 찾아도 계속한다")
     args = ap.parse_args()
@@ -149,8 +192,10 @@ def main() -> int:
         print(f"[엔진] NVIDIA 장치: {dev or '찾지 못함'}")
         if dev is None and not args.force:
             raise SetupError("NVIDIA 그래픽카드를 찾지 못했습니다 (드라이버·전원 설정 확인). 이 PC 에서는 외장 GPU 번역을 "
-                             "쓸 수 없으니 모델 변환(약 15GB)은 하지 않습니다. 그래도 하려면 --force.")
-        convert_model(cfg, args.keep_tools)
+                             "쓸 수 없으니 번역 모델(약 5GB)은 받지 않습니다. 그래도 하려면 --force.")
+        download_models()
+        if args.ax:
+            convert_model(cfg, args.keep_tools)
     except (SetupError, subprocess.CalledProcessError) as e:
         print(f"\n[실패] {e}", file=sys.stderr)
         return 1

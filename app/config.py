@@ -60,9 +60,12 @@ def model_dir(repo_id: str) -> Path:
     return MODELS_DIR / repo_id.split("/")[-1]
 
 
+# 외장 GPU(NVIDIA) 번역 모델: Google Gemma 4 E4B 공식 QAT 4비트 GGUF + MTP 머리 (scripts/setup_dgpu.py 가 받는다)
+MT_GGUF = "gemma-4-E4B_q4_0-it.gguf"
+MT_GGUF_DRAFT = "mtp-gemma-4-E4B-it-Q4_0.gguf"
 MT_MODEL = "local/A.X-4.0-Light-int4-cw-ov"
 OLD_MT_MODEL = "OpenVINO/Qwen3-8B-int4-cw-ov"  # 설정 버전 1 의 기본 번역 모델
-CONFIG_VERSION = 6
+CONFIG_VERSION = 7
 
 
 def _integrated_only(device: str) -> str:
@@ -90,7 +93,11 @@ class Config:
     # "NPU" (기본, 전력 적게) 또는 "NVIDIA" (외장 RTX: llama.cpp 로 돌려 문장당 0.3초 안팎, 전력은 더 씀).
     # 메뉴 '번역 장치' 에서 기록 중에도 바꿀 수 있다 (app/gpu_llm.py).
     mt_device: str = "NPU"
-    mt_gguf: str = "A.X-4.0-Light-Q4_K_M.gguf"  # NVIDIA 로 번역할 때 쓰는 같은 모델의 GGUF (MODELS_DIR 안)
+    # NVIDIA 로 번역할 때 쓰는 GGUF (MODELS_DIR 안). Google Gemma 4 E4B 공식 QAT 4비트 (Apache 2.0).
+    # 실제 회의 50문장 비교에서 A.X 4.0 Light 보다 잘못 옮긴 문장이 적고(15 → 6) 통역처럼 자연스러웠다.
+    # 파일이 없으면 예전 A.X GGUF 를 쓴다 (app/gpu_llm.py). 받기: scripts/setup_dgpu.py
+    mt_gguf: str = MT_GGUF
+    mt_gguf_draft: str = MT_GGUF_DRAFT  # 함께 올리는 MTP 머리 (추측 디코딩, 문장당 0.49 → 0.34초). "" 이면 끔
     # 즉시 번역: 문장이 끝나기를 기다리지 않고 받아 적는 대로 바로 (임시) 번역을 띄우고, 문장이 끝나면 고친다.
     # 끄면 짧은 문장·끊긴 말을 다음 말과 묶어 번역해 조금 더 정확하지만 한두 문장 늦게 뜬다.
     mt_live: bool = True
@@ -200,6 +207,8 @@ class Config:
                     data["overlay_show_stats"] = False  # 지연 시간은 밀릴 때만 (늘 보이면 회의 중 눈을 끈다)
                 if version < 6 and data.get("partial_interval_s") == 1.2:
                     data["partial_interval_s"] = 0.6  # 말하는 도중 자막·미리 번역을 더 자주 (예전 기본값만)
+                if version < 7 and data.get("mt_gguf") == "A.X-4.0-Light-Q4_K_M.gguf":
+                    data["mt_gguf"] = MT_GGUF  # 외장 GPU 번역 모델을 Gemma 4 로 (파일이 없으면 A.X 를 그대로 씀)
                 if version < CONFIG_VERSION and path == CONFIG_PATH:
                     cfg.migrated = True  # 바뀐 설정을 파일에도 써 두게 (main.build_config)
                 data["config_version"] = CONFIG_VERSION

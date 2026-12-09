@@ -21,6 +21,10 @@ def strip_think(text: str) -> str:
     text = _THINK_RE.sub("", text)
     if "<think>" in text:  # 아직 닫히지 않은 생각 블록 (스트리밍 중)
         text = text.split("<think>", 1)[0]
+    # Gemma 4 의 생각 채널 ("<|channel>thought … <channel|>"): 생각을 꺼 두어도 혹시 나오면 지운다
+    text = re.sub(r"<\|channel>.*?<channel\|>", "", text, flags=re.S)
+    if "<|channel>" in text:
+        text = text.split("<|channel>", 1)[0]
     return text.replace("</think>", "").strip()
 
 
