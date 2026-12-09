@@ -63,6 +63,22 @@ class ThinkingTest(unittest.TestCase):
         self.assertEqual(strip_think("<think>음</think>번역"), "번역")
 
 
+class ChipShareTest(unittest.TestCase):
+    """중간 결과를 늦출지는 번역과 인식이 같은 칩을 쓰는지로 정한다 (내장 GPU 끼리만)."""
+
+    def test_same_chip(self):
+        from types import SimpleNamespace
+
+        from app.pipeline import Pipeline
+
+        p = Pipeline.__new__(Pipeline)
+        p.cfg = Config()
+        p.cfg.stt_device = "GPU.0"
+        for mt, shared in (("IGPU", True), ("GPU.0", True), ("NPU", False), ("NVIDIA", False)):
+            p.translator = SimpleNamespace(device=mt)
+            self.assertEqual(p._mt_shares_stt_chip(), shared, mt)
+
+
 class ConfigMigrationTest(unittest.TestCase):
     def test_old_default_gguf_moves_to_gemma(self):
         d = Path(tempfile.mkdtemp())

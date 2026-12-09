@@ -48,7 +48,8 @@ _CONTEXT_GAP_S = 1.5
 _ECHO_WINDOW_S = 4.0  # 마이크 문장이 이 시간 안의 PC 소리 문장과 거의 같으면 스피커 소리가 마이크로 들어간 것
 _ECHO_SIMILARITY = 0.6
 _MT_MERGE_MAX_CHARS = 420  # 번역이 밀렸을 때 대기 중인 문장들을 이 길이까지 합쳐 한 번에 번역
-_PARTIAL_GAP_WHILE_MT_S = 3.0  # 번역 중에는 중간 결과(NPU 를 같이 씀)를 이보다 자주 하지 않는다
+# 번역이 인식과 같은 칩(내장 GPU)을 쓰는 중에는 중간 결과를 이보다 자주 하지 않는다 (번역이 밀리지 않게)
+_PARTIAL_GAP_WHILE_MT_S = 3.0
 # 즉시 번역(cfg.mt_live): 받아 적는 대로 바로 번역을 띄운다. 끝난 문장은 이 단어 수만 넘으면 곧바로 번역하고
 # (더 짧으면 0.6초 기다려 다음 말과 묶는다), 끝나지 않은 말은 임시 번역을 먼저 띄운 뒤 문장이 끝나면 고친다.
 _LIVE_MIN_WORDS = 4
@@ -300,6 +301,22 @@ class Pipeline:
         t = self.translator
         return t is not None and getattr(t, "fast", False)
 
+    @staticmethod
+    def _chip(dev: str) -> str:
+        """장치가 실제로 도는 칩: 내장 GPU(OpenVINO GPU.0 · llama.cpp IGPU) / NPU / 외장 GPU / CPU."""
+        d = (dev or "").strip().upper()
+        if d in ("IGPU", "GPU") or d.startswith("GPU"):
+            return "GPU"
+        from .gpu_llm import is_nvidia
+
+        return "NVIDIA" if is_nvidia(d) else d
+
+    def _mt_shares_stt_chip(self) -> bool:
+        """번역과 음성 인식이 같은 칩에서 도는가 (내장 GPU 에서 둘 다: 서로 늦춘다).
+        NPU 번역 + 내장 GPU 인식은 칩이 달라 거의 늦추지 않는다 (인식 0.26 → 0.30초, 2026-12-09 측정)."""
+        t = self.translator
+        return self._chip(getattr(t, "device", None) or self.cfg.mt_device) == self._chip(self.cfg.stt_device)
+
     def _mt_shares_memory(self) -> bool:
         """번역 장치가 인식·요약과 메모리를 나눠 쓰는가 (NPU·내장 GPU 는 같은 메모리, 외장 GPU 는 따로)."""
         t = self.translator
@@ -531,8 +548,8 @@ class Pipeline:
         """중간 결과는 인식기가 쉬고 있을 때만, 그리고 너무 자주 하지 않도록 (NPU 를 번역과 나눠 쓰므로)."""
         now = time.monotonic()
         min_gap = max(self.cfg.partial_interval_s, self._last_stt * 1.5)
-        if self.translation_busy() and self._mt_shares_memory():
-            min_gap = max(min_gap, _PARTIAL_GAP_WHILE_MT_S)  # 번역이 NPU 를 쓰는 중: 번역이 밀리지 않게 양보
+        if self.translation_busy() and self._mt_shares_stt_chip():
+            min_gap = max(min_gap, _PARTIAL_GAP_WHILE_MT_S)  # 번역이 같은 칩을 쓰는 중: 번역이 밀리지 않게 양보
         if self._pending and not self.mt_paused:  # 기다리던 말을 곧 넘길 때는 중간 결과로 인식을 붙잡지 않는다
             text = self._pending_text()
             wait = _SHORT_WAIT_S if sentence_complete(text) else \

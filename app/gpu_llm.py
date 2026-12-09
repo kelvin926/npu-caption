@@ -173,9 +173,11 @@ class GpuLLM:
             raise RuntimeError("NVIDIA 그래픽카드를 찾지 못했습니다 (드라이버·전원 설정을 확인하세요)" if is_nvidia(device)
                                else "내장 GPU 를 llama.cpp(Vulkan)에서 찾지 못했습니다 (그래픽 드라이버를 확인하세요)")
         self.device = IGPU if is_igpu(device) else NVIDIA
-        # 말하는 도중의 중간 결과도 매번 번역해 보여 줄 만큼 빠른가: 외장 GPU 만.
-        # 내장 GPU 는 음성 인식과 같은 GPU 를 쓰므로 미리 번역은 NPU 처럼 번역이 놀 때만 (인식이 밀리지 않게)
-        self.fast = not is_igpu(device)
+        # 말하는 도중의 중간 결과도 매번 번역해 보여 준다 (내장 GPU 도). 실제 회의 3분으로 잰 결과(2026-12-09)
+        # 내장 GPU 에서 '놀 때만' 미리 번역하면 번역이 처음 보이기까지 평균 0.69초(90% 0.87초), 매번 하면 0.04초였고
+        # 확정 번역은 오히려 3.28 → 3.14초로 늦어지지 않았다. 인식이 밀리지 않게 하는 것은 파이프라인이 맡는다
+        # (같은 칩이면 번역 중 중간 결과를 3초에 한 번까지로: 실제로는 1초 안팎마다 갱신됨).
+        self.fast = True
         self.where = "내장 GPU" if is_igpu(device) else "외장 GPU"
         self.model = gguf_path(cfg)
         self.draft = draft_path(cfg, self.model)

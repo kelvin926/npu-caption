@@ -770,8 +770,8 @@ class CaptionOverlay(QWidget):
             items.append(("lang", self.lang_label, "회의 언어 바꾸기 (영어 = 한국어로 번역, 한국어 = 받아 적기만)"))
         if self.device_label:
             warn = " · 번역이 밀립니다" if self.lag else ""
-            items.append(("device", f"번역 {self.device_label}",
-                          f"번역 장치 바꾸기 (NPU = 절전, RTX 5070 = 빠름){warn}"))
+            label = self.device_label if self.device_label.endswith("…") else f"{self.device_label} 모드"
+            items.append(("device", label, f"모드 바꾸기 (절전 = 내장 GPU+NPU, 고성능 = RTX 5070 함께){warn}"))
         items += [
             ("lock", "클릭 통과", f"자막 뒤 창을 누를 수 있게 합니다 ({fmt_hotkey(self.cfg.hotkey_click_through)}로 해제)"),
             ("mode", MODES.get(self.cfg.overlay_mode, "원문+번역"), "표시 내용: 원문+번역 → 번역만 → 원문만"),

@@ -65,7 +65,7 @@ MT_GGUF = "gemma-4-E4B_q4_0-it.gguf"
 MT_GGUF_DRAFT = "mtp-gemma-4-E4B-it-Q4_0.gguf"
 MT_MODEL = "local/A.X-4.0-Light-int4-cw-ov"
 OLD_MT_MODEL = "OpenVINO/Qwen3-8B-int4-cw-ov"  # 설정 버전 1 의 기본 번역 모델
-CONFIG_VERSION = 8
+CONFIG_VERSION = 9
 
 
 def _integrated_only(device: str) -> str:
@@ -94,6 +94,8 @@ class Config:
     # "NPU" (절전: A.X 4.0 Light, 1.3초), "NVIDIA" (빠름: 외장 RTX 에서 Gemma 4 E4B, 0.4초, 전력은 더 씀).
     # 메뉴 '번역 장치' 에서 기록 중에도 바꿀 수 있다 (app/gpu_llm.py). 엔진·모델이 없으면 NPU 로 대신한다.
     mt_device: str = "IGPU"
+    # 모드: 고성능 = 번역 NVIDIA (+ 요약 NPU), 절전 = 번역을 아래 장치로 (요약 끔). 메뉴 '모드' 가 이 둘을 오간다
+    mt_device_saver: str = "IGPU"
     # NVIDIA 로 번역할 때 쓰는 GGUF (MODELS_DIR 안). Google Gemma 4 E4B 공식 QAT 4비트 (Apache 2.0).
     # 실제 회의 50문장 비교에서 A.X 4.0 Light 보다 잘못 옮긴 문장이 적고(15 → 6) 통역처럼 자연스러웠다.
     # 파일이 없으면 예전 A.X GGUF 를 쓴다 (app/gpu_llm.py). 받기: scripts/setup_dgpu.py
@@ -108,7 +110,7 @@ class Config:
     mt_extra_prompt: str = ""
 
     # --- 실시간 요약 (LLM) ---
-    summary_enabled: bool = True
+    summary_enabled: bool = False  # 기본은 절전 모드라 끔. 고성능 모드로 바꾸면 켜고(NPU), 절전으로 오면 끈다
     summary_model: str = "OpenVINO/Qwen3-8B-int4-cw-ov"
     # NPU 는 번역이 계속 쓰고 있으므로, 가끔 길게 도는 요약은 내장 GPU 에서 돌린다
     # (번역·인식이 도는 동안에는 잠깐씩 멈춰 양보한다: SummaryWorker.yield_to).
@@ -212,6 +214,8 @@ class Config:
                     data["mt_gguf"] = MT_GGUF  # 외장 GPU 번역 모델을 Gemma 4 로 (파일이 없으면 A.X 를 그대로 씀)
                 if version < 8 and data.get("mt_device") == "NPU":
                     data["mt_device"] = "IGPU"  # 기본 번역을 내장 GPU 의 Gemma 4 로 (예전 기본값 NPU 였던 설정만)
+                if version < 9 and path == CONFIG_PATH and str(data.get("mt_device", "")).upper() != "NVIDIA":
+                    data["summary_enabled"] = False  # 절전 모드는 요약을 돌리지 않는다 (2026-12-09 요청)
                 if version < CONFIG_VERSION and path == CONFIG_PATH:
                     cfg.migrated = True  # 바뀐 설정을 파일에도 써 두게 (main.build_config)
                 data["config_version"] = CONFIG_VERSION
