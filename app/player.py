@@ -45,8 +45,9 @@ class Player:
             self._t = None
 
     def _run(self) -> None:
-        import pyaudiowpatch as pyaudio
+        from .osutil import pyaudio as pyaudio_module
 
+        pyaudio = pyaudio_module()
         pa = pyaudio.PyAudio()
         stream = None
         self.on_state(True)

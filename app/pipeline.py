@@ -250,17 +250,23 @@ class Pipeline:
             try:
                 self.translator = Translator(self.cfg, self.glossary, on_status=self.ev.status)
             except Exception as e:  # noqa: BLE001
-                from .gpu_llm import is_igpu, is_llama
+                from .gpu_llm import is_cpu_llama, is_igpu, is_llama
+                from .hardware import fallback_mt_device
 
                 if not is_llama(self.cfg.mt_device):
                     raise
-                # llama.cpp 엔진을 못 쓰면 (엔진, 모델이 없거나 그래픽카드가 꺼져 있으면) NPU 로 번역한다
+                # llama.cpp 엔진을 못 쓰면 (엔진, 모델이 없거나 그래픽카드가 꺼져 있으면) NPU, 없으면 CPU 로 번역한다
+                alt = fallback_mt_device(self.cfg.mt_device, self.cfg)
+                if alt.upper() == self.cfg.mt_device.upper():
+                    raise
                 where = "내장 GPU" if is_igpu(self.cfg.mt_device) else "외장 GPU"
-                self.ev.error(f"{where} 로 번역할 수 없어 NPU 로 번역합니다: {e}")
-                self.translator = Translator(self.cfg, self.glossary, device="NPU", on_status=self.ev.status)
+                self.ev.error(f"{where} 로 번역할 수 없어 {'CPU' if is_cpu_llama(alt) else alt} 로 번역합니다: {e}")
+                self.translator = Translator(self.cfg, self.glossary, device=alt, on_status=self.ev.status)
                 self.mt_fell_back = True
             if self.translator.fallback:
-                self.ev.status("번역 모델이 아직 없어 요약 모델로 대신 번역합니다 (setup.ps1 을 다시 실행하세요)")
+                from .osutil import SETUP_NAME
+
+                self.ev.status(f"번역 모델이 아직 없어 요약 모델로 대신 번역합니다 ({SETUP_NAME} 을 다시 실행하세요)")
             else:
                 self.ev.status(f"번역 준비 완료 ({time.perf_counter() - t0:.0f}초)")
 
@@ -334,7 +340,9 @@ class Pipeline:
             from .config import CACHE_DIR, SPEAKER_PATH
 
             if not SPEAKER_PATH.exists():
-                self.ev.status("사람 구분 모델이 없어 화자 구분 없이 받아 적습니다 (setup.ps1 을 다시 실행하면 받습니다)")
+                from .osutil import SETUP_NAME
+
+                self.ev.status(f"사람 구분 모델이 없어 화자 구분 없이 받아 적습니다 ({SETUP_NAME} 을 다시 실행하면 받습니다)")
                 return None
             dev = self.cfg.diarize_device or "GPU.0"
             try:

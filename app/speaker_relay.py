@@ -40,7 +40,11 @@ def find_devices(pa_mod, p) -> tuple[dict | None, dict | None]:
 
 
 def _default_output_name() -> str:
-    """Windows 기본 출력 장치 이름 (실패하면 "")."""
+    """Windows 기본 출력 장치 이름 (실패하면 "", Windows 가 아니면 늘 "")."""
+    import sys
+
+    if sys.platform != "win32":
+        return ""
     try:
         import comtypes
 
@@ -53,6 +57,11 @@ def _default_output_name() -> str:
 
 
 def cable_installed() -> bool:
+    """VB-CABLE(가상 오디오 장치)이 있는가. 회의 소리 켬/끔은 Windows 에서만 쓴다."""
+    import sys
+
+    if sys.platform != "win32":
+        return False
     try:
         import pyaudiowpatch as pa
     except ImportError:

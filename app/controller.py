@@ -17,7 +17,8 @@ from PySide6.QtWidgets import QApplication, QInputDialog, QMenu, QMessageBox, QS
 
 from .config import APP_NAME, APP_TAGLINE, APP_VERSION, IPC_NAME, LANGUAGES, LIVE_DIR, SESSIONS_DIR, Config, fmt_hotkey
 from .glossary import Glossary
-from .hotkeys import GlobalHotkeys
+from .hotkeys import AppHotkeys, GlobalHotkeys
+from .osutil import IS_WIN, SETUP_NAME, open_path, reveal_path
 from .icon import make_qicon
 from .overlay import BG_COLORS, BOLD, MODES, OPACITY_STEPS, OUTLINES, TEXT_COLORS, CaptionOverlay
 from .panel import NotePanel
@@ -596,7 +597,7 @@ class App:
 
     def _on_load_failed(self, msg: str) -> None:
         self.overlay.set_status(msg, "error")
-        self.panel.set_status(msg + "\n설치(setup.ps1)가 끝났는지, 모델 폴더가 있는지 확인하세요.")
+        self.panel.set_status(msg + f"\n설치({SETUP_NAME})가 끝났는지, 모델 폴더가 있는지 확인하세요.")
 
     def _on_partial(self, i: int, text: str, t0: float, sp: str) -> None:
         if not self._current(i):
@@ -821,7 +822,7 @@ class App:
         mode = self.cfg.capture_mode
         if mode == "mic":
             return "마이크 (대면)"
-        if mode == "app" and self.cfg.capture_app:
+        if mode == "app" and self.cfg.capture_app and IS_WIN:
             from .winaudio import KNOWN_APPS
 
             exe = self.cfg.capture_app
@@ -868,9 +869,8 @@ class App:
             only = "NVIDIA 그래픽카드가 있는 PC 에서만 쓸 수 있습니다. " if is_nvidia(dev) else ""
             QMessageBox.information(
                 self.panel if self.panel.isVisible() else None, "번역 장치",
-                f"{missing(self.cfg)}.\n\n{only}프로그램 폴더에서 PowerShell 로\n"
-                "    powershell -ExecutionPolicy Bypass -File setup.ps1\n"
-                "를 다시 실행하면 준비됩니다 (엔진 약 36MB + 번역 모델 Gemma 4 약 5.2GB).")
+                f"{missing(self.cfg)}.\n\n{only}설치 파일(또는 프로그램 폴더의 {SETUP_NAME})을 다시 실행하면 "
+                "준비됩니다 (엔진 약 36MB + 번역 모델 Gemma 4 약 5.2GB).")
             self._sync_mt_menu()
             return
         if not fallback:  # 고장으로 잠시 NPU 로 대신할 때는 사용자가 고른 장치(설정)를 그대로 둔다
@@ -948,14 +948,23 @@ class App:
     def _on_mt_failed(self, err: str) -> None:
         """llama.cpp 번역 엔진(내장, 외장 GPU)이 되살려도 계속 실패하면 (그래픽 드라이버 문제 등) NPU 로 바꿔 이어 간다."""
         if self._mt_is_llama() and not self._mt_switching:
-            self.tray.showMessage(APP_NAME, f"번역 엔진이 멈춰 NPU 로 바꿉니다.\n{err}",
+            from .gpu_llm import is_cpu_llama
+            from .hardware import fallback_mt_device
+
+            alt = fallback_mt_device(self.cfg.mt_device, self.cfg)
+            if alt.upper() == (self.cfg.mt_device or "").upper():
+                return
+            self.tray.showMessage(APP_NAME, f"번역 엔진이 멈춰 {'CPU' if is_cpu_llama(alt) else alt} 로 바꿉니다.\n{err}",
                                   QSystemTrayIcon.MessageIcon.Warning, 5000)
-            self._set_mt_device("NPU", couple_summary=False, fallback=True)
+            self._set_mt_device(alt, couple_summary=False, fallback=True)
 
     def _set_speaker(self, on: bool, announce: bool = True) -> None:
         """회의 소리 듣기 켜기/끄기. 끄면 회의 소리는 스피커로 나가지 않고 자막만 (Teams, Zoom 스피커가 CABLE 일 때)."""
         from .speaker_relay import cable_installed
 
+        if not IS_WIN:  # 회의 소리 켬/끔(VB-CABLE 중계)은 Windows 에서만
+            self._sync_sound(False)
+            return
         if on and not cable_installed():
             self._sync_sound(False)
             QMessageBox.information(
@@ -1142,6 +1151,7 @@ class App:
         self.a_summary = self._act("실시간 요약 (노트 창)", self._set_summary_enabled, True, cfg.summary_enabled)
         m.addAction(self.a_summary)
         self.a_sound = self._act("회의 소리 듣기 (끄면 소리를 내지 않음)", self._set_speaker, True, cfg.speaker_monitor)
+        self.a_sound.setVisible(IS_WIN)  # VB-CABLE 중계는 Windows 에서만
         self.a_sound.setToolTip("Teams, Zoom 스피커를 'CABLE Input' 으로 정해 두면, 여기서 소리를 켜고 끕니다")
         m.addAction(self.a_sound)
         m.addSeparator()
@@ -1239,7 +1249,8 @@ class App:
         m = self.m_input
         m.clear()
         g = QActionGroup(m)
-        a = QAction("PC 전체 소리 (이 프로그램 제외)", m, checkable=True)
+        a = QAction("PC 전체 소리 (이 프로그램 제외)" if IS_WIN or sys.platform == "darwin" else "PC 전체 소리",
+                    m, checkable=True)
         a.setChecked(self.cfg.capture_mode not in ("app", "mic"))
         a.triggered.connect(lambda: self._set_capture("system", ""))
         g.addAction(a)
@@ -1252,10 +1263,10 @@ class App:
         try:
             from .winaudio import list_audio_apps
 
-            apps = list_audio_apps()
+            apps = list_audio_apps() if IS_WIN else []  # 앱 하나의 소리만 받기는 Windows 에서만
         except Exception:
             apps = []
-        if self.cfg.capture_mode == "app" and self.cfg.capture_app and \
+        if IS_WIN and self.cfg.capture_mode == "app" and self.cfg.capture_app and \
                 all(a["exe"] != self.cfg.capture_app for a in apps):
             from .winaudio import KNOWN_APPS
 
@@ -1511,14 +1522,18 @@ class App:
 
     def _start_hotkeys(self) -> None:
         c = self.cfg
-        self.hotkeys = GlobalHotkeys({
+        bindings = {
             c.hotkey_click_through: lambda: self.b.hotkey.emit("click"),
             c.hotkey_pause: lambda: self.b.hotkey.emit("pause"),
             c.hotkey_show: lambda: self.b.hotkey.emit("hide"),
             c.hotkey_bookmark: lambda: self.b.hotkey.emit("star"),
             c.hotkey_panel: lambda: self.b.hotkey.emit("panel"),
             c.hotkey_mt_pause: lambda: self.b.hotkey.emit("mtpause"),
-        }, on_error=self.b.error.emit)
+        }
+        if IS_WIN:
+            self.hotkeys = GlobalHotkeys(bindings, on_error=self.b.error.emit)
+        else:  # macOS, Linux: 이 프로그램 창이 앞에 있을 때만
+            self.hotkeys = AppHotkeys(bindings, self.panel, on_error=self.b.error.emit)
         self.hotkeys.start()
 
     def _on_hotkey(self, k: str) -> None:
@@ -1653,7 +1668,7 @@ class App:
                             ("자막 파일 (SRT, 번역+원문)", "srt"), ("자막 파일 (SRT, 번역만)", "srt_ko")):
             menu.addAction(label, lambda k=kind: self._export(k, s, win))
         menu.addSeparator()
-        menu.addAction("이 기록 폴더 열기", lambda: os.startfile(s.folder))
+        menu.addAction("이 기록 폴더 열기", lambda: open_path(s.folder))
         win.btn_menu.setMenu(menu)
         win.memo_saved.connect(s.export_markdown)
         win.names_changed.connect(s.export_markdown)
@@ -1685,17 +1700,15 @@ class App:
             self._on_error(f"내보내지 못했습니다: {e}")
             return
         if kind == "md":
-            os.startfile(path)
-        else:  # 표, 자막 파일은 탐색기에서 골라 쓰도록 폴더를 열고 파일을 선택해 둔다
-            import subprocess
-
-            subprocess.Popen(["explorer", "/select,", str(path)])
+            open_path(path)
+        else:  # 표, 자막 파일은 탐색기(Finder)에서 골라 쓰도록 폴더를 열고 파일을 선택해 둔다
+            reveal_path(path)
         win.set_status(f"내보냈습니다: {path}")
 
     def _open_folder(self) -> None:
         target = (self.session or self.panel.session).folder if (self.session or self.panel.session) else SESSIONS_DIR
         target.mkdir(parents=True, exist_ok=True)
-        os.startfile(target)
+        open_path(target)
 
     def open_settings(self) -> None:
         from .settings_dialog import SettingsDialog

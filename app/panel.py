@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
 )
 
 from .config import APP_NAME
+from .osutil import MONO_FONT, UI_FONT
 from .memo_edit import MemoEdit
 from .session import Session, fmt_ts, person_color, person_label
 
@@ -33,11 +34,11 @@ BG, DEEP, CARD, RAISED = "#141415", "#0f0f10", "#19191b", "#232325"
 LINE = "rgba(237,237,237,0.08)"
 TEXT, TEXT2, MUTED = "#ededed", "#a1a1a6", "#85858b"
 ACCENT, REC_RED, OK_GREEN = "#3b82f6", "#e5484d", "#4cc38a"
-MONO = "Consolas"
+MONO = MONO_FONT
 
 STYLE = f"""
 QWidget#NotePanel {{ background: {BG}; }}
-QWidget {{ color: {TEXT}; font-family: 'Malgun Gothic'; font-size: 13px; }}
+QWidget {{ color: {TEXT}; font-family: '{UI_FONT}'; font-size: 13px; }}
 QLabel#Clock {{ font-family: '{MONO}'; font-size: 22px; color: {TEXT}; }}
 QLabel#Rec {{ color: {REC_RED}; font-size: 12px; font-weight: 600; }}
 QLabel#Muted {{ color: {MUTED}; font-size: 12px; }}
@@ -93,7 +94,7 @@ QToolTip {{ background: {CARD}; color: {TEXT}; border: 1px solid rgba(237,237,23
 # 트레이, 자막 창 메뉴와 말풍선도 같은 모양으로 (프로그램 전체에 입힌다)
 MENU_STYLE = f"""
 QMenu {{ background: {CARD}; border: 1px solid rgba(237,237,237,0.12); border-radius: 10px; padding: 6px;
-    color: {TEXT}; font-family: 'Malgun Gothic'; font-size: 13px; }}
+    color: {TEXT}; font-family: '{UI_FONT}'; font-size: 13px; }}
 QMenu::item {{ padding: 7px 24px 7px 12px; border-radius: 6px; }}
 QMenu::item:selected {{ background: {RAISED}; }}
 QMenu::item:disabled {{ color: #5c5c61; }}
@@ -106,18 +107,96 @@ ICONS = {"more": 0xE712, "history": 0xE81C, "sound": 0xE767, "mute": 0xE74F, "pl
          "stop": 0xE71A, "mic": 0xE720, "star": 0xE734, "refresh": 0xE72C, "caption": 0xE7F0}
 
 
+_has_icon_font: bool | None = None
+
+
+def _icon_font_available() -> bool:
+    global _has_icon_font
+    if _has_icon_font is None:
+        from PySide6.QtGui import QFontDatabase
+
+        _has_icon_font = ICON_FONT in QFontDatabase.families()
+    return _has_icon_font
+
+
+def _draw_line_icon(p, name: str, s: float) -> None:
+    """Segoe Fluent Icons 가 없는 OS(macOS, Linux)에서 같은 뜻의 선 아이콘을 직접 그린다 (s: 한 변 길이)."""
+    from PySide6.QtCore import QPointF, QRectF
+    from PySide6.QtGui import QPainterPath, QPolygonF
+
+    u = s / 16.0  # 16 칸 격자
+
+    def pt(x, y):
+        return QPointF(x * u, y * u)
+
+    if name == "more":
+        for x in (4, 8, 12):
+            p.drawEllipse(pt(x, 8), 0.9 * u, 0.9 * u)
+    elif name == "history":
+        p.drawEllipse(pt(8, 8), 6 * u, 6 * u)
+        p.drawPolyline([pt(8, 4.5), pt(8, 8), pt(10.5, 9.5)])
+    elif name in ("sound", "mute"):
+        body = QPolygonF([pt(2, 6), pt(5, 6), pt(8.5, 3), pt(8.5, 13), pt(5, 10), pt(2, 10)])
+        p.drawPolygon(body)
+        if name == "sound":
+            p.drawArc(QRectF(pt(7, 5), pt(12, 11)), -60 * 16, 120 * 16)
+            p.drawArc(QRectF(pt(7, 2.5), pt(15, 13.5)), -60 * 16, 120 * 16)
+        else:
+            p.drawLine(pt(10.5, 6), pt(14.5, 10))
+            p.drawLine(pt(14.5, 6), pt(10.5, 10))
+    elif name == "play":
+        p.drawPolygon(QPolygonF([pt(4.5, 2.5), pt(13, 8), pt(4.5, 13.5)]))
+    elif name == "pause":
+        p.drawLine(pt(5.5, 3), pt(5.5, 13))
+        p.drawLine(pt(10.5, 3), pt(10.5, 13))
+    elif name == "stop":
+        p.drawRect(QRectF(pt(3.5, 3.5), pt(12.5, 12.5)))
+    elif name == "mic":
+        p.drawRoundedRect(QRectF(pt(6, 1.5), pt(10, 10)), 2 * u, 2 * u)
+        p.drawArc(QRectF(pt(3.5, 4), pt(12.5, 12)), 180 * 16, 180 * 16)
+        p.drawLine(pt(8, 12), pt(8, 14.5))
+    elif name == "star":
+        import math
+
+        pts = []
+        for k in range(10):
+            r = 6.5 if k % 2 == 0 else 2.8
+            a = math.radians(-90 + k * 36)
+            pts.append(pt(8 + r * math.cos(a), 8.5 + r * math.sin(a)))
+        p.drawPolygon(QPolygonF(pts))
+    elif name == "refresh":
+        p.drawArc(QRectF(pt(2.5, 2.5), pt(13.5, 13.5)), 30 * 16, 300 * 16)
+        path = QPainterPath(pt(13.6, 2.2))
+        path.lineTo(pt(13.2, 5.8))
+        path.lineTo(pt(9.8, 5.2))
+        p.drawPath(path)
+    elif name == "caption":
+        p.drawRoundedRect(QRectF(pt(1.5, 3), pt(14.5, 13)), 1.5 * u, 1.5 * u)
+        p.drawLine(pt(4, 9.5), pt(8, 9.5))
+        p.drawLine(pt(9.5, 9.5), pt(12, 9.5))
+
+
 def glyph_icon(name: str, color: str = TEXT2, size: int = 16):
-    """Segoe Fluent Icons 의 글자를 아이콘으로 (없는 PC 면 빈 아이콘)."""
-    from PySide6.QtGui import QFont, QIcon, QPainter, QPixmap
+    """Segoe Fluent Icons 의 글자를 아이콘으로. 그 글꼴이 없는 OS 면 같은 뜻의 선 아이콘을 그린다."""
+    from PySide6.QtGui import QFont, QIcon, QPainter, QPen, QPixmap
 
     pm = QPixmap(size * 2, size * 2)
     pm.fill(Qt.GlobalColor.transparent)
     p = QPainter(pm)
-    f = QFont(ICON_FONT)
-    f.setPixelSize(size * 2 - 4)
-    p.setFont(f)
-    p.setPen(QColor(color))
-    p.drawText(pm.rect(), Qt.AlignmentFlag.AlignCenter, chr(ICONS[name]) if name in ICONS else "")
+    if _icon_font_available():
+        f = QFont(ICON_FONT)
+        f.setPixelSize(size * 2 - 4)
+        p.setFont(f)
+        p.setPen(QColor(color))
+        p.drawText(pm.rect(), Qt.AlignmentFlag.AlignCenter, chr(ICONS[name]) if name in ICONS else "")
+    else:
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        pen = QPen(QColor(color), max(1.6, size * 2 / 16 * 1.25))
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        p.setPen(pen)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        _draw_line_icon(p, name, size * 2)
     p.end()
     pm.setDevicePixelRatio(2.0)
     return QIcon(pm)
@@ -580,7 +659,7 @@ class NotePanel(QWidget):
         self.btn_summary.setVisible(mode != "idle" and not self.live_only)
         self.btn_history.setVisible(mode in ("idle", "ended"))
         # 기록 중이 아닐 때 큰 시계는 뜻이 없다: 작고 흐리게
-        self.clock_label.setStyleSheet("" if live else f"font-family: 'Malgun Gothic'; font-size: 12px; color: {MUTED};")
+        self.clock_label.setStyleSheet("" if live else f"font-family: '{UI_FONT}'; font-size: 12px; color: {MUTED};")
         self.console.setVisible(mode != "review")  # 지난 기록 창에는 회의 중 조작이 필요 없다
         self._update_sum_onoff_visible()
         if mode == "review" and self.session is not None:
@@ -662,9 +741,11 @@ class NotePanel(QWidget):
     def _open_saved(self, _link: str) -> None:
         import os
 
+        from .osutil import open_path
+
         folder = getattr(self, "_saved_folder", "")
         if folder and Path(folder).exists():
-            os.startfile(folder)
+            open_path(folder)
 
     def set_engines(self, text: str) -> None:
         self.engines.setText(text)

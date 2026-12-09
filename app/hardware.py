@@ -23,7 +23,8 @@ import sys
 from dataclasses import dataclass, field
 
 # llama.cpp 가 보는 GPU 한 줄: "  Vulkan1: NVIDIA GeForce RTX 5070 Laptop GPU (7944 MiB, 7176 MiB free)"
-_LIST_LINE = re.compile(r"^\s*((?:Vulkan|CUDA)\d+):\s*(.+?)\s*\((\d+)\s*MiB,\s*(\d+)\s*MiB free\)")
+# macOS 는 "  MTL0: Apple M2 Pro (21845 MiB, 21845 MiB free)" (Metal, 통합 메모리라 내장으로 본다)
+_LIST_LINE = re.compile(r"^\s*((?:Vulkan|CUDA|MTL|Metal)\d+):\s*(.+?)\s*\((\d+)\s*MiB,\s*(\d+)\s*MiB free\)")
 _SOFTWARE = re.compile(r"llvmpipe|swiftshader|basic render|microsoft basic", re.I)
 # 이 크기보다 메모리가 작은 GPU 에는 번역 모델(Gemma 4 E4B, 약 5.2GB)을 다 올리지 못한다
 MT_MIN_MB = 6000
@@ -46,6 +47,8 @@ class Gpu:
             return "amd"
         if "intel" in n:
             return "intel"
+        if "apple" in n:
+            return "apple"
         return "other"
 
     @property
@@ -108,6 +111,9 @@ class Hardware:
         if self.npu:
             parts.append("NPU")
         for g in self.gpus:
+            if g.vendor == "apple":
+                parts.append(f"GPU({g.name}, {g.total_mb // 1024}GB)")
+                continue
             parts.append(f"외장 {g.short}({g.total_mb // 1024}GB)" if g.discrete else f"내장 GPU({g.total_mb // 1024}GB)")
         return ", ".join(parts) + f", 메모리 {self.ram_gb:.0f}GB" if parts else f"CPU 만, 메모리 {self.ram_gb:.0f}GB"
 
@@ -200,6 +206,18 @@ def detect(refresh: bool = False) -> Hardware:
         pass
     _cache = hw
     return hw
+
+
+def fallback_mt_device(failed: str, cfg=None) -> str:
+    """llama.cpp 번역 엔진(GPU)을 못 쓸 때 대신할 번역 장치: NPU 가 있으면 NPU(A.X), 없으면 CPU 의 llama.cpp."""
+    from .gpu_llm import CPU_LLAMA, gguf_path, is_cpu_llama
+
+    hw = detect()
+    if hw.npu:
+        return "NPU"
+    if not is_cpu_llama(failed) and (cfg is None or gguf_path(cfg).exists()):
+        return CPU_LLAMA
+    return "NPU"
 
 
 def fit_devices(cfg, hw: Hardware | None = None) -> list[str]:

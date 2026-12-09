@@ -28,7 +28,7 @@ from .config import DATA_DIR, LOG_DIR, MODELS_DIR, Config, model_dir
 from .llm import strip_think
 
 LLAMA_DIR = DATA_DIR / "llama"
-SERVER_EXE = LLAMA_DIR / "llama-server.exe"
+SERVER_EXE = LLAMA_DIR / ("llama-server.exe" if sys.platform == "win32" else "llama-server")
 NVIDIA = "NVIDIA"  # 설정의 장치 이름 (번역만): 외장 GPU (NVIDIA 뿐 아니라 AMD, Intel Arc 외장도. 예전 이름 그대로 둔다)
 IGPU = "IGPU"  # 설정의 장치 이름 (번역만): 내장 GPU 에서 llama.cpp (OpenVINO 의 "GPU.0" 과 따로)
 CPU_LLAMA = "CPU_LLAMA"  # 설정의 장치 이름 (번역만): GPU 가 없을 때 CPU 에서 llama.cpp (문장당 2.6초 안팎)
@@ -135,7 +135,12 @@ class _Job:
 
     def __init__(self):
         self.handle = None
+        self.children: list[subprocess.Popen] = []
         if sys.platform != "win32":
+            # macOS, Linux: 작업 개체가 없으니 프로그램이 끝날 때(hard_exit) 직접 끝낸다
+            from .proc import on_hard_exit
+
+            on_hard_exit(self.kill_all)
             return
         import ctypes
         from ctypes import wintypes
@@ -166,6 +171,16 @@ class _Job:
     def add(self, proc: subprocess.Popen) -> None:
         if self.handle is not None:
             self._k32.AssignProcessToJobObject(self.handle, int(proc._handle))  # noqa: SLF001
+        else:
+            self.children = [p for p in self.children if p.poll() is None] + [proc]
+
+    def kill_all(self) -> None:
+        for p in self.children:
+            try:
+                if p.poll() is None:
+                    p.kill()
+            except Exception:  # noqa: BLE001
+                pass
 
 
 _job: _Job | None = None

@@ -1,7 +1,8 @@
-"""llama.cpp 번역 엔진 준비: 기본 번역(내장 GPU)과 외장 NVIDIA(RTX 5070 등, 고를 때)가 함께 쓴다. setup.ps1 이 부른다.
+"""llama.cpp 번역 엔진 준비: 기본 번역(내장 GPU)과 외장 GPU(고를 때)가 함께 쓴다. setup.ps1, install.sh 가 부른다.
 
-1) llama.cpp 의 Vulkan 빌드(약 36MB)를 GitHub 공식 릴리스에서 받아 %USERPROFILE%\\.npu-caption\\llama 에 푼다
-   (SHA-256 을 이 파일에 적어 둔 값과 맞춰 본다). CUDA 런타임은 필요 없다.
+1) llama.cpp 빌드를 GitHub 공식 릴리스에서 받아 ~/.npu-caption/llama 에 푼다 (SHA-256 을 이 파일에 적어 둔 값과 맞춰 본다).
+   Windows: Vulkan 빌드(약 36MB, CUDA 런타임 필요 없음), macOS(Apple Silicon): Metal 빌드(약 17MB),
+   Linux x64: Vulkan 빌드(약 37MB, Vulkan 이 없으면 CPU 빌드 약 24MB).
 2) 번역 모델: Google Gemma 4 E4B 공식 QAT 4비트 GGUF(약 5.2GB, google/gemma-4-E4B-it-qat-q4_0-gguf)와
    MTP 머리(약 0.06GB, ggml-org/gemma-4-E4B-it-GGUF)를 Hugging Face 에서 받아 %USERPROFILE%\\.npu-caption\\models 에 둔다
    (받은 파일의 SHA-256 을 Hugging Face 가 알려 주는 값과 맞춰 본다).
@@ -21,6 +22,7 @@ import hashlib
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import urllib.error
 import urllib.request
@@ -33,9 +35,38 @@ from app.config import DATA_DIR, MODELS_DIR, MT_GGUF, MT_GGUF_DRAFT, Config  # n
 from app.gpu_llm import LEGACY_GGUF, LLAMA_DIR, SERVER_EXE  # noqa: E402
 
 LLAMA_TAG = "b13077"  # 이 버전으로 확인함 (2026-12-09)
-ASSET = f"llama-{LLAMA_TAG}-bin-win-vulkan-x64.zip"
-ASSET_URL = f"https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_TAG}/{ASSET}"
-ASSET_SHA256 = "fa068c7ffe6c52a3f4b1ecc91e169078f4790a0b171666e8f9990bd6078386ee"
+# OS 마다 받을 빌드와 SHA-256 (GitHub 릴리스의 digest 와 같다)
+ASSETS = {
+    "win-vulkan": (f"llama-{LLAMA_TAG}-bin-win-vulkan-x64.zip",
+                   "fa068c7ffe6c52a3f4b1ecc91e169078f4790a0b171666e8f9990bd6078386ee"),
+    "macos-arm64": (f"llama-{LLAMA_TAG}-bin-macos-arm64.tar.gz",
+                    "c482ded2152632a99384d3e54e59fd961e4c70230b10ecad4bb4b2a5dc65d8a9"),
+    "linux-vulkan": (f"llama-{LLAMA_TAG}-bin-ubuntu-vulkan-x64.tar.gz",
+                     "d497baad093ff1ecffb89d0c31f4ac9d3620f8789fa3e7f9c9f8b7d7528e2f83"),
+    "linux-cpu": (f"llama-{LLAMA_TAG}-bin-ubuntu-x64.tar.gz",
+                  "51ed6dd1371e96aaa678a8ed68cb182c30ff3ad26484110b75b21b1defe40033"),
+}
+
+
+def pick_asset() -> tuple[str, str, str]:
+    """(종류, 파일 이름, SHA-256): 이 PC 에 맞는 llama.cpp 빌드."""
+    import platform
+
+    machine = platform.machine().lower()
+    if sys.platform == "win32":
+        kind = "win-vulkan"
+    elif sys.platform == "darwin":
+        if machine not in ("arm64", "aarch64"):
+            raise SetupError("macOS 는 Apple Silicon(M1 이후) 만 지원합니다")
+        kind = "macos-arm64"
+    else:
+        if machine not in ("x86_64", "amd64"):
+            raise SetupError(f"Linux 는 x86_64 만 지원합니다 (이 PC: {machine})")
+        import ctypes.util
+
+        kind = "linux-vulkan" if ctypes.util.find_library("vulkan") else "linux-cpu"
+    name, sha = ASSETS[kind]
+    return kind, name, sha
 SRC_URL = f"https://codeload.github.com/ggml-org/llama.cpp/zip/refs/tags/{LLAMA_TAG}"
 SRC_SHA256 = "13f13db5b118a6c82d5e5106f5c44fdaa870322802a0fada96f02a9a8da2b366"
 HF_REPO = "skt/A.X-4.0-Light"
@@ -69,26 +100,42 @@ def _get(url: str, dest: Path, sha256: str) -> None:
 
 
 def install_engine() -> None:
-    if SERVER_EXE.exists() and VERSION_FILE.exists() and VERSION_FILE.read_text().strip() == LLAMA_TAG:
-        print(f"[엔진] 이미 있음: {LLAMA_DIR} ({LLAMA_TAG})")
+    kind, asset, sha = pick_asset()
+    stamp = f"{LLAMA_TAG} {kind}"
+    old = VERSION_FILE.read_text().strip() if VERSION_FILE.exists() else ""
+    if SERVER_EXE.exists() and old in (stamp, LLAMA_TAG if kind == "win-vulkan" else stamp):
+        print(f"[엔진] 이미 있음: {LLAMA_DIR} ({stamp})")
         return
-    print(f"[엔진] llama.cpp {LLAMA_TAG} Vulkan 빌드 (약 36MB)")
+    print(f"[엔진] llama.cpp {LLAMA_TAG} ({kind})")
     LLAMA_DIR.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=LLAMA_DIR.parent) as td:
-        z = Path(td) / ASSET
-        _get(ASSET_URL, z, ASSET_SHA256)
-        unpacked = Path(td) / "llama"
-        with zipfile.ZipFile(z) as zf:
-            zf.extractall(unpacked)
-        (unpacked / "VERSION.txt").write_text(LLAMA_TAG)
+        z = Path(td) / asset
+        _get(f"https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_TAG}/{asset}", z, sha)
+        unpacked = Path(td) / "unpacked"
+        if asset.endswith(".zip"):
+            with zipfile.ZipFile(z) as zf:
+                zf.extractall(unpacked)
+        else:
+            with tarfile.open(z) as tf:
+                tf.extractall(unpacked, filter="data")
+        # 압축 안의 폴더 구조가 빌드마다 달라서 llama-server 가 있는 폴더를 통째로 쓴다
+        found = next((p for p in unpacked.rglob(SERVER_EXE.name) if p.is_file()), None)
+        if found is None:
+            raise SetupError(f"받은 파일에 {SERVER_EXE.name} 이 없습니다 ({asset})")
+        engine = found.parent
+        if sys.platform != "win32":
+            for p in engine.iterdir():
+                if p.is_file() and p.name.startswith("llama-"):
+                    p.chmod(p.stat().st_mode | 0o111)
+        (engine / "VERSION.txt").write_text(stamp)
         if LLAMA_DIR.exists():  # 반쯤 풀린 것, 예전 버전은 통째로 바꾼다
             shutil.rmtree(LLAMA_DIR)
-        unpacked.replace(LLAMA_DIR)
+        shutil.move(str(engine), str(LLAMA_DIR))
     print(f"[엔진] 설치 완료: {LLAMA_DIR}")
 
 
 def _tools_python() -> Path:
-    py = TOOLS_VENV / "Scripts" / "python.exe"
+    py = TOOLS_VENV / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
     if not py.exists():
         print(f"[변환 도구] 가상환경 만드는 중… ({TOOLS_VENV})", flush=True)
         subprocess.check_call([sys.executable, "-m", "venv", str(TOOLS_VENV)])
@@ -169,7 +216,8 @@ def convert_model(cfg: Config, keep_tools: bool) -> None:
                                "--outtype", "bf16"], cwd=str(src))
         print("[모델] 4비트(Q4_K_M)로 줄이기 (1분 안팎)", flush=True)
         MODELS_DIR.mkdir(parents=True, exist_ok=True)
-        subprocess.check_call([str(LLAMA_DIR / "llama-quantize.exe"), str(bf16), str(tmp), "Q4_K_M"])
+        quantize = LLAMA_DIR / ("llama-quantize.exe" if sys.platform == "win32" else "llama-quantize")
+        subprocess.check_call([str(quantize), str(bf16), str(tmp), "Q4_K_M"])
         tmp.replace(out)
         print(f"[모델] 완료: {out} ({out.stat().st_size / 2**30:.1f}GB)")
     finally:
@@ -201,7 +249,7 @@ def main() -> int:
     except (SetupError, subprocess.CalledProcessError) as e:
         print(f"\n[실패] {e}", file=sys.stderr)
         return 1
-    print("\n준비 완료. 번역은 기본으로 내장 GPU 에서 돌고, 메뉴 '번역 장치' 에서 NPU(절전), RTX 5070(빠름)으로 바꿀 수 있습니다.")
+    print("\n준비 완료. 번역은 이 PC 에 맞는 장치(내장 GPU, 없으면 CPU)에서 돌고, 외장 GPU 가 있으면 고성능 모드에서 씁니다.")
     return 0
 
 

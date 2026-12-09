@@ -32,7 +32,7 @@ APP_VERSION = "1.0.1"
 APP_TAGLINE = "영어 회의 실시간 통역 자막"
 APP_ID = "NpuCaption.RealtimeCaption"
 # 이미 실행 중인 프로그램에 "노트 창 보여 줘" / "종료" 를 전하는 통로 이름
-IPC_NAME = "NpuCaption-" + (os.environ.get("USERNAME") or "user")
+IPC_NAME = "NpuCaption-" + (os.environ.get("USERNAME") or os.environ.get("USER") or "user")
 
 VAD_URL = "https://raw.githubusercontent.com/snakers4/silero-vad/master/src/silero_vad/data/silero_vad.onnx"
 VAD_PATH = MODELS_DIR / "silero_vad.onnx"

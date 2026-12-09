@@ -32,7 +32,9 @@ class LLM:
     def __init__(self, model: str, device: str, max_prompt_len: int = 1024, extra_props: dict | None = None):
         path = model_dir(model)
         if not path.exists():
-            raise FileNotFoundError(f"LLM 모델이 없습니다: {path}\n먼저 setup.ps1 을 실행하세요.")
+            from .osutil import SETUP_NAME
+
+            raise FileNotFoundError(f"LLM 모델이 없습니다: {path}\n먼저 {SETUP_NAME} 을 실행하세요.")
         self.device = device
         is_npu = device.upper().startswith("NPU")
         tag = f"-p{max_prompt_len}" if is_npu and max_prompt_len != 1024 else ""

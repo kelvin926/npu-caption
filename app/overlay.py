@@ -554,7 +554,9 @@ class CaptionOverlay(QWidget):
 
     # ------------------------------------------------------------------ 배치 계산
     def _font(self, px: float, weight: QFont.Weight = QFont.Weight.Normal, italic: bool = False) -> QFont:
-        f = QFont(self.cfg.font_family)
+        from .osutil import ui_font
+
+        f = QFont(ui_font(self.cfg.font_family))
         f.setPixelSize(max(8, int(round(px))))
         f.setWeight(weight)
         f.setItalic(italic)

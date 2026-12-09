@@ -50,7 +50,7 @@ _RUNNER = textwrap.dedent("""
 
 
 def _tools_python() -> Path:
-    py = CONVERT_VENV / "Scripts" / "python.exe"
+    py = CONVERT_VENV / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
     if not py.exists():
         print(f"[변환 도구] 설치 중… ({CONVERT_VENV})", flush=True)
         subprocess.check_call([sys.executable, "-m", "venv", str(CONVERT_VENV)])

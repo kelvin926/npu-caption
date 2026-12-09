@@ -62,9 +62,26 @@ def start_exit_watchdog(seconds: float = 25.0) -> None:
         pass
 
 
+_exit_hooks: list = []
+
+
+def on_hard_exit(fn) -> None:
+    """hard_exit 직전에 부를 함수 (macOS, Linux 에서 번역 엔진 같은 자식 프로세스를 끝낸다)."""
+    if fn not in _exit_hooks:
+        _exit_hooks.append(fn)
+        import atexit
+
+        atexit.register(fn)
+
+
 def hard_exit(rc: int = 0) -> None:
     """프로세스를 곧바로 끝낸다. 기록, 설정을 모두 저장한 뒤에만 부른다."""
     exit_step(f"hard_exit({rc})")
+    for fn in list(_exit_hooks):
+        try:
+            fn()
+        except Exception:  # noqa: BLE001
+            pass
     for f in (sys.stdout, sys.stderr):
         try:
             if f is not None:

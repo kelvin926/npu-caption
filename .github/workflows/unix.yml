@@ -1,0 +1,77 @@
+# macOS(Apple Silicon), Ubuntu 에서 설치부터 실제 받아 적기, 번역까지 확인한다 (손으로 실행: Actions 탭 또는 gh workflow run)
+name: macOS, Ubuntu 설치 시험
+
+on:
+  workflow_dispatch:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-14]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    env:
+      PYTHONIOENCODING: utf-8
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 시험용 영어 음성 만들기
+        shell: bash
+        run: |
+          TEXT="Good morning everyone. Today we will review the launch plan for the new phone. The battery test finished last week, and the results look better than we expected. Next, let us talk about the marketing budget for the second quarter."
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq espeak-ng pulseaudio > /dev/null
+            espeak-ng -v en-us -s 140 -w "$RUNNER_TEMP/en.wav" "$TEXT"
+          else
+            say -v Samantha -o "$RUNNER_TEMP/en.aiff" "$TEXT"
+            afconvert -f WAVE -d LEI16@16000 "$RUNNER_TEMP/en.aiff" "$RUNNER_TEMP/en.wav"
+          fi
+          ls -la "$RUNNER_TEMP/en.wav"
+
+      - name: 설치 (install.sh --yes)
+        shell: bash
+        run: bash install.sh --yes --no-launcher
+
+      - name: 장치 찾기 결과
+        shell: bash
+        run: |
+          ~/.npu-caption/llama/llama-server --list-devices || true
+          ~/.npu-caption/venv/bin/python -c "from app.hardware import detect; print(detect().describe())"
+
+      - name: 단위 시험
+        shell: bash
+        run: ~/.npu-caption/venv/bin/python -m unittest discover -s tests 2>&1 | tail -25
+
+      - name: 녹음 파일로 받아 적기, 번역 (화면 없이)
+        shell: bash
+        run: |
+          ~/.npu-caption/venv/bin/python -m app.main --headless --file "$RUNNER_TEMP/en.wav" --no-summary 2>&1 | tee file-run.log
+          ~/.npu-caption/venv/bin/python scripts/check_run_log.py file-run.log
+
+      - name: (Linux) PC 소리 받기 그대로 받아 적기, 번역
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          pulseaudio --start --exit-idle-time=-1
+          pactl load-module module-null-sink sink_name=ci_speaker
+          pactl set-default-sink ci_speaker
+          # 앱은 앞에서 돌리고(Ctrl+C 와 같은 SIGINT 로 끝내야 기록을 정리한다), 소리는 뒤에서 70초 뒤에 튼다
+          ( sleep 70; paplay "$RUNNER_TEMP/en.wav" ) &
+          timeout --signal=INT --kill-after=120 150 \
+            ~/.npu-caption/venv/bin/python -m app.main --headless --no-summary > live-run.log 2>&1 || true
+          cat live-run.log
+          ~/.npu-caption/venv/bin/python scripts/check_run_log.py live-run.log
+
+      - name: 기록 올리기
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs-${{ matrix.os }}
+          path: |
+            *.log
+            ~/.npu-caption/logs/
+          if-no-files-found: ignore

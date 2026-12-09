@@ -497,8 +497,14 @@ class Recorder:
 def move_to_recycle_bin(folders: list[Path]) -> list[tuple[Path, str]]:
     """기록 폴더들을 휴지통으로 옮긴다 (Windows 휴지통에서 되살릴 수 있다). 실패한 것만 (폴더, 이유) 로 돌려준다."""
     failed: list[tuple[Path, str]] = []
-    if sys.platform != "win32":
-        return [(Path(f), "휴지통은 Windows 에서만 지원합니다") for f in folders]
+    if sys.platform != "win32":  # macOS, Linux 휴지통 (app/osutil.py)
+        from .osutil import move_to_trash
+
+        for f in folders:
+            why = move_to_trash(f)
+            if why:
+                failed.append((Path(f), why))
+        return failed
     import ctypes
     from ctypes import wintypes
 

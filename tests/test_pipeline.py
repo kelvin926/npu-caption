@@ -494,6 +494,7 @@ class NoisyRoomTest(unittest.TestCase):
         self.assertFalse(SpeechRecognizer._is_hallucination("발표 들어 주셔서 감사합니다.", long))
         self.assertFalse(SpeechRecognizer._is_hallucination("Thank you for the question.", long))
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows 마이크 원음(WASAPI RAW) 시험")
     def test_room_mic_falls_back_when_raw_capture_fails(self):
         from unittest import mock
 
@@ -1407,6 +1408,7 @@ def types_ns(**kw):
     return types.SimpleNamespace(**kw)
 
 
+@unittest.skipUnless(sys.platform == "win32", "Windows 앱 소리 받기(WASAPI) 시험")
 class AppCaptureChoiceTest(unittest.TestCase):
     """앱 소리 받기 방식 고르기 (실제 장치 없이 winaudio 를 가짜로 바꿔 확인)."""
 

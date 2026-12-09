@@ -266,7 +266,9 @@ class HistoryWindow(QWidget):
     def _folder_selected(self) -> None:
         sel = self._selected()
         if sel:
-            os.startfile(sel[0])
+            from .osutil import open_path
+
+            open_path(sel[0])
 
     def _rename_selected(self) -> None:
         sel = self._selected()

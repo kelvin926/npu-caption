@@ -159,7 +159,9 @@ class SpeechRecognizer:
         self.glossary = glossary
         path = model_dir(cfg.stt_model)
         if not path.exists():
-            raise FileNotFoundError(f"Whisper 모델이 없습니다: {path}\n먼저 setup.ps1 을 실행하세요.")
+            from .osutil import SETUP_NAME
+
+            raise FileNotFoundError(f"Whisper 모델이 없습니다: {path}\n먼저 {SETUP_NAME} 을 실행하세요.")
         cache = CACHE_DIR / f"{path.name}-{cfg.stt_device.replace('.', '_')}"
         cache.mkdir(parents=True, exist_ok=True)
         self.pipe = ov_genai.WhisperPipeline(str(path), cfg.stt_device, CACHE_DIR=str(cache))

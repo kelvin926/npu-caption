@@ -100,6 +100,15 @@ class SettingsDialog(QDialog):
         hint.setObjectName("Muted")
         hint.setWordWrap(True)
         v.addWidget(hint)
+        import sys
+
+        if sys.platform != "win32":  # 앱 하나의 소리만 받기는 Windows 에서만 (macOS, Linux 는 PC 전체 소리)
+            for wdg in (self.r_app, self.app, btn, hint):
+                wdg.setVisible(False)
+            if self.r_app.isChecked():
+                self.r_system.setChecked(True)
+            if sys.platform.startswith("linux"):
+                self.r_system.setText("PC 전체 소리 (기본 출력 장치)")
         v.addWidget(self.r_room)
         v.addSpacing(10)
         # 내 마이크('나') 옵션: PC 소리, 특정 앱 모드에서만 (마이크만 모드는 마이크가 이미 주 입력)

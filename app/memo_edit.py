@@ -48,7 +48,9 @@ class MemoEdit(QPlainTextEdit):
         self._loading = False
         self.setPlaceholderText("여기에 메모하세요. 줄마다 녹음 시각이 자동으로 붙습니다.\n"
                                 "Ctrl+Alt+B: 다른 창을 보면서도 '★ 중요' 표시 추가")
-        f = QFont("Malgun Gothic")
+        from .osutil import UI_FONT
+
+        f = QFont(UI_FONT)
         f.setPixelSize(14)
         self.setFont(f)
         self.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
@@ -90,7 +92,9 @@ class MemoEdit(QPlainTextEdit):
     def paint_gutter(self, e) -> None:
         p = QPainter(self._gutter)
         p.fillRect(e.rect(), C_GUTTER_BG)
-        small = QFont("Consolas")  # 기록의 시각과 같은 고정폭 11px, 왼쪽 맞춤
+        from .osutil import MONO_FONT
+
+        small = QFont(MONO_FONT)  # 기록의 시각과 같은 고정폭 11px, 왼쪽 맞춤
         small.setPixelSize(11)
         p.setFont(small)
         block = self.firstVisibleBlock()

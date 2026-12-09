@@ -3,7 +3,9 @@
 - LoopbackCapture: Windows WASAPI 루프백으로 '지금 스피커/헤드셋으로 나가는 소리'를 받는다.
   (Zoom, Teams, Chrome 등 모든 앱 소리가 섞여 들어온다)
 - FileSource: WAV 파일을 실시간처럼 흘려보낸다 (테스트, 녹음 파일 자막용).
-- MicCapture: 기본 마이크 (PortAudio). RoomMic: 대면 모드 마이크 (원음을 먼저 시도, 안 되면 MicCapture).
+- MicCapture: 기본 마이크 (PortAudio, Linux 는 parec). RoomMic: 대면 모드 마이크 (원음을 먼저 시도, 안 되면 MicCapture).
+- SystemCapture: PC 소리. Windows 는 WASAPI (앱 단위, 장치 루프백), macOS 는 ScreenCaptureKit (app/mac_audio.py),
+  Linux 는 PipeWire/PulseAudio 모니터 (app/posix_audio.py).
 
 둘 다 콜백으로 (16 kHz mono float32 배열, 마지막 샘플의 세션 시각)을 넘긴다.
 """
@@ -165,14 +167,18 @@ class MicCapture:
     잘 받고 있는 동안에는 기본 마이크가 바뀌어도(이어폰을 새로 연결) 옮기지 않는다: 블루투스 이어폰 마이크를 열면
     이어폰이 통화용 낮은 음질로 바뀌어, 회의 소리를 듣는 음질이 나빠진다."""
 
-    def __init__(self, on_audio: AudioCallback, clock: Callable[[], float], on_status: Callable[[str], None] | None = None):
+    def __init__(self, on_audio: AudioCallback, clock: Callable[[], float], on_status: Callable[[str], None] | None = None,
+                 device_index: int | None = None, label: str = ""):
         self.on_audio = on_audio
         self.clock = clock
         self.on_status = on_status or (lambda s: None)
         self.paused = False
         self.device_name = ""
+        self.device_index = device_index  # 정해진 입력 장치 (macOS 의 BlackHole 등). None 이면 기본 마이크
+        self.label = label
         self._pa = None
         self._stream = None
+        self._parec = None  # Linux: parec 로 받는 중
         self._ch = 1
         self._rs: soxr.ResampleStream | None = None
         self._stop = threading.Event()
@@ -180,6 +186,8 @@ class MicCapture:
 
     @property
     def alive(self) -> bool:
+        if self._parec is not None:
+            return self._parec.alive
         try:
             return self._stream is not None and self._stream.is_active()
         except Exception:  # noqa: BLE001
@@ -192,11 +200,26 @@ class MicCapture:
         self._watch.start()
 
     def _open(self) -> None:
-        import pyaudiowpatch as pyaudio
+        from .osutil import IS_LINUX, IS_WIN
+        from .osutil import pyaudio as pyaudio_module
 
+        if IS_LINUX and self.device_index is None:
+            from .posix_audio import linux_mic_capture, parec_available
+
+            if parec_available():  # PipeWire, PulseAudio 의 기본 입력을 그대로 (ALSA 를 거치지 않게)
+                self._parec = linux_mic_capture(self._feed, self.clock, self.on_status)
+                self.device_name = self._parec.device_name
+                self.on_status(f"마이크: {self.device_name}")
+                return
+        pyaudio = pyaudio_module()
         self._pa = pyaudio.PyAudio()
-        wasapi = self._pa.get_host_api_info_by_type(pyaudio.paWASAPI)
-        dev = self._pa.get_device_info_by_index(wasapi["defaultInputDevice"])
+        if self.device_index is not None:
+            dev = self._pa.get_device_info_by_index(self.device_index)
+        elif IS_WIN:
+            wasapi = self._pa.get_host_api_info_by_type(pyaudio.paWASAPI)
+            dev = self._pa.get_device_info_by_index(wasapi["defaultInputDevice"])
+        else:
+            dev = self._pa.get_default_input_device_info()
         rate = int(dev["defaultSampleRate"])
         self._ch = max(1, min(2, int(dev["maxInputChannels"])))
         self._rs = soxr.ResampleStream(rate, SR, 1, dtype="float32")
@@ -204,10 +227,17 @@ class MicCapture:
                                      input_device_index=dev["index"], frames_per_buffer=int(rate * 0.03),
                                      stream_callback=self._callback)
         self._stream.start_stream()
-        self.device_name = dev["name"]
-        self.on_status(f"마이크: {self.device_name}")
+        self.device_name = self.label or dev["name"]
+        self.on_status(("입력: " if self.label else "마이크: ") + self.device_name)
+
+    def _feed(self, x: np.ndarray, t: float) -> None:
+        if not self.paused:
+            self.on_audio(x, t)
 
     def _close(self) -> None:
+        if self._parec is not None:
+            self._parec.stop()
+            self._parec = None
         if self._stream is not None:
             try:
                 self._stream.stop_stream()
@@ -237,8 +267,6 @@ class MicCapture:
             self.on_status(f"마이크를 다시 찾는 중: {e}")
 
     def _callback(self, in_data, frame_count, time_info, status):
-        import pyaudiowpatch as pyaudio
-
         if not self.paused and in_data:
             x = np.frombuffer(in_data, np.float32)
             if self._ch > 1:
@@ -246,7 +274,7 @@ class MicCapture:
             y = self._rs.resample_chunk(x)
             if y.size:
                 self.on_audio(y, self.clock())
-        return (None, pyaudio.paContinue)
+        return (None, 0)  # paContinue (PyAudio, app/pa_compat.py 모두 0)
 
     def stop(self) -> None:
         self._stop.set()
@@ -385,12 +413,17 @@ class SystemCapture:
     def _start_inner(self) -> None:
         import os
 
-        from . import winaudio
+        from .osutil import IS_WIN
 
         self.excludes_self = False
         self._device = None
         self._pid = None
         self._follow_pid = None
+        if not IS_WIN:
+            self._start_posix()
+            return
+        from . import winaudio
+
         if self.mode == "app" and self.app_exe and winaudio.is_supported():
             exe = self.app_exe.lower()
             pid = winaudio.find_app_pid(exe)
@@ -441,6 +474,36 @@ class SystemCapture:
         cap.start()
         self.inner = cap
 
+    def _start_posix(self) -> None:
+        """macOS: ScreenCaptureKit (안 되면 BlackHole 같은 가상 장치), Linux: 기본 출력 장치의 모니터."""
+        from .osutil import IS_MAC
+
+        if IS_MAC:
+            from .mac_audio import ScreenAudioCapture
+            from .posix_audio import find_loopback_input
+
+            try:
+                cap = ScreenAudioCapture(self.on_audio, self.clock, on_status=self.on_status)
+                cap.start()
+                self.inner, self.excludes_self = cap, True
+                return
+            except Exception as e:  # noqa: BLE001
+                why = str(e)
+            lb = find_loopback_input()
+            if lb is None:
+                raise RuntimeError(f"{why} (또는 BlackHole 같은 가상 오디오 장치를 설치해 회의 앱 소리를 그리로 보내세요)")
+            cap = MicCapture(self.on_audio, self.clock, on_status=self.on_status, device_index=lb[0],
+                             label=f"PC 소리 ({lb[1]})")
+            cap.start()
+            self.inner = cap
+            self.on_status(f"PC 소리를 바로 받지 못해 {lb[1]} 로 받습니다: {why}")
+            return
+        from .posix_audio import linux_system_capture
+
+        cap, sink = linux_system_capture(self.on_audio, self.clock, self.on_status)
+        self.inner, self._device = cap, sink
+        self.on_status(f"소리 입력: {cap.device_name}")
+
     @staticmethod
     def _blind_pid() -> int | None:
         """켜져 있는, 앱 단위로 소리가 잡히지 않는 앱(새 Teams 등)의 프로세스."""
@@ -472,15 +535,24 @@ class SystemCapture:
 
     def _tick(self) -> None:
         """3초마다: 받던 장치가 사라졌거나, 회의 앱이 켜졌거나, 앱이 소리 내는 장치를 바꿨으면(이어폰 연결) 다시 연다."""
-        import psutil
-
-        from . import winaudio
+        from .osutil import IS_LINUX, IS_WIN
 
         inner = self.inner
         if inner is not None and not getattr(inner, "alive", True):
             self.on_status("소리 장치가 바뀌어 다시 연결합니다")
             self._switch()
             return
+        if not IS_WIN:
+            if IS_LINUX and self._device is not None:  # 기본 출력을 바꿨다 (이어폰 연결 등): 그 장치의 모니터로
+                from .posix_audio import default_pulse
+
+                now = default_pulse("sink")
+                if now and now != self._device:
+                    self._switch()
+            return
+        import psutil
+
+        from . import winaudio
         if self.mode == "app" and self.app_exe:
             pid = winaudio.find_app_pid(self.app_exe)
             if pid is not None and pid != self._pid:

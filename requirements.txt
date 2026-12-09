@@ -1,10 +1,17 @@
 openvino-genai>=2026.5
 numpy
 PySide6-Essentials
-PyAudioWPatch
 soxr
 onnxruntime
 huggingface_hub
-comtypes
-pycaw
 psutil
+# Windows: WASAPI 루프백, 장치 조회
+PyAudioWPatch; sys_platform == "win32"
+comtypes; sys_platform == "win32"
+pycaw; sys_platform == "win32"
+# macOS, Linux: 마이크, 재생 (Linux 는 libportaudio2 필요)
+sounddevice; sys_platform != "win32"
+# macOS: PC 소리 받기 (ScreenCaptureKit)
+pyobjc-framework-ScreenCaptureKit; sys_platform == "darwin"
+pyobjc-framework-CoreMedia; sys_platform == "darwin"
+pyobjc-framework-libdispatch; sys_platform == "darwin"

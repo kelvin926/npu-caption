@@ -174,7 +174,21 @@ def run_headless(args, cfg: Config) -> int:
 
 
 def _already_running() -> bool:
-    """두 번 실행하면 NPU, 단축키를 서로 잡으려 하므로 하나만 띄운다 (Windows 이름 있는 뮤텍스)."""
+    """두 번 실행하면 NPU, 단축키를 서로 잡으려 하므로 하나만 띄운다 (Windows 이름 있는 뮤텍스, 다른 OS 는 잠금 파일)."""
+    if sys.platform != "win32":
+        import fcntl
+
+        from .config import DATA_DIR
+
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        f = open(DATA_DIR / "app.lock", "w")  # noqa: SIM115  프로세스가 끝날 때까지 쥐고 있는다
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            f.close()
+            return True
+        globals()["_lock_file"] = f
+        return False
     import ctypes
 
     kernel32 = ctypes.windll.kernel32
@@ -211,7 +225,10 @@ _no_console = False  # pythonw 로 실행돼 출력을 logs/app.log 로 돌렸�
 
 def _windowless() -> bool:
     """pythonw 로 실행됐는가 (바로가기, 작업 표시줄 아이콘). 이때는 콘솔이 없어 출력이 사라진다."""
-    return sys.stdout is None or sys.stderr is None
+    import os
+
+    # macOS 의 .app, Linux 의 바로가기(.desktop)는 실행기 스크립트가 LIVE_TRANSLATOR_GUI=1 을 넣어 알려 준다
+    return sys.stdout is None or sys.stderr is None or os.environ.get("LIVE_TRANSLATOR_GUI") == "1"
 
 
 def _prepare_gui_process() -> None:
@@ -241,12 +258,23 @@ def _startup_failed() -> None:
     from .config import LOG_DIR
 
     traceback.print_exc()
-    if _no_console and sys.platform == "win32":
+    if not _no_console:
+        return
+    if sys.platform == "win32":
         import ctypes
 
         ctypes.windll.user32.MessageBoxW(
             None, f"시작하지 못했습니다.\n자세한 내용: {LOG_DIR / 'app.log'}\n\n"
             "run.bat 으로 실행하면 콘솔에서 오류를 볼 수 있습니다.", APP_NAME, 0x10)
+        return
+    try:  # macOS, Linux: Qt 알림 창 (Dock, 메뉴에서 실행해 콘솔이 없을 때)
+        from PySide6.QtWidgets import QApplication, QMessageBox
+
+        _app = QApplication.instance() or QApplication(sys.argv[:1])  # noqa: F841
+        QMessageBox.critical(None, APP_NAME, f"시작하지 못했습니다.\n자세한 내용: {LOG_DIR / 'app.log'}\n\n"
+                             "터미널에서 run.sh 로 실행하면 오류를 볼 수 있습니다.")
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def main(argv=None) -> int:
@@ -262,8 +290,9 @@ def main(argv=None) -> int:
         # 작업 표시줄 아이콘을 다시 누른 경우 등: 새로 띄우지 않고 실행 중인 쪽의 노트 창을 보여 준다
         if _tell_running("quit" if args.quit else "show") or args.quit:
             return 0
-        QMessageBox.information(None, APP_NAME,
-                                "이미 실행 중입니다. 작업 표시줄 오른쪽의 파란 '자' 아이콘을 눌러 보세요.")
+        where = ("작업 표시줄 오른쪽" if sys.platform == "win32" else
+                 "메뉴 막대 오른쪽" if sys.platform == "darwin" else "화면 위쪽 상태 표시줄")
+        QMessageBox.information(None, APP_NAME, f"이미 실행 중입니다. {where}의 Live Translator 아이콘을 눌러 보세요.")
         return 0
     if args.quit:
         return 0  # 종료할 프로그램이 없다

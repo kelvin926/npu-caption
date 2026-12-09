@@ -12,6 +12,9 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+if sys.platform != "win32":
+    raise unittest.SkipTest("Windows 소리 장치(WASAPI) 시험")
+
 from app import audio_io, winaudio  # noqa: E402
 
 
