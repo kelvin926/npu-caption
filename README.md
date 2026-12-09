@@ -52,11 +52,11 @@ Zoom, Teams, 브라우저 회의처럼 PC 에서 나는 소리를 이 PC 안에�
 
 ## 설치
 
-1. [릴리즈](https://github.com/kelvin926/npu-caption/releases/latest)에서 `LiveTranslator-1.0-Setup.exe` 를 받아 실행합니다.
+1. [릴리즈](https://github.com/kelvin926/npu-caption/releases/latest)에서 `LiveTranslator-<판>-Setup.exe` 를 받아 실행합니다 (예: `LiveTranslator-1.0.1-Setup.exe`).
    서명하지 않은 프로그램이라 Windows 가 "PC 보호" 창을 띄우면 **추가 정보** 를 누른 뒤 **실행** 을 누르세요.
 2. 콘솔 창이 열리고 설치가 이어집니다. Python 3.12 가 없으면 설치할지 묻습니다.
    이 PC 에 맞는 모델을 받느라 5~20GB, 인터넷 속도에 따라 10분~1시간 걸립니다 (NPU 가 있으면 NPU 용 번역 모델 변환에 20~40분 더).
-3. 끝나면 시작 메뉴의 **Live Translator** 를 누릅니다. 작업 표시줄에 두려면 시작 메뉴에서 오른쪽 클릭한 뒤 **작업 표시줄에 고정** 을 누르세요.
+3. 끝나면 '설치를 마쳤습니다' 창에서 바로 실행하거나, 나중에 시작 메뉴의 **Live Translator** 를 누릅니다. 작업 표시줄에 두려면 시작 메뉴에서 오른쪽 클릭한 뒤 **작업 표시줄에 고정** 을 누르세요.
 
 - 프로그램과 모델은 `%USERPROFILE%\.npu-caption` 아래에 들어갑니다. 관리자 권한은 필요 없습니다.
 - 새 판의 설치 파일을 실행하면 받은 모델은 그대로 두고 프로그램만 바뀝니다. 설치 기록은 `%USERPROFILE%\.npu-caption\logs\install.log` 에 남습니다.
