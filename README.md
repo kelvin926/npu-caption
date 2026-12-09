@@ -114,8 +114,8 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 | | Windows | macOS (Apple Silicon) | Ubuntu |
 |---|---|---|---|
 | PC 소리 받기 | 이 프로그램 소리를 뺀 PC 전체, 또는 앱 하나 | 이 프로그램 소리를 뺀 PC 전체 (화면 녹화 권한) | 기본 출력 장치의 소리 (PipeWire, PulseAudio) |
-| 받아 적기 | Intel GPU, NPU, CPU | CPU | Intel GPU, CPU |
-| 번역 | 내장, 외장 GPU (Vulkan), NPU, CPU | Apple GPU (Metal), CPU | GPU (Vulkan), CPU |
+| 받아 적기 | Intel GPU, NPU, CPU | Apple GPU (Metal, whisper.cpp), 안 되면 CPU | Intel GPU, CPU |
+| 번역 | 내장, 외장 GPU (Vulkan), NPU, CPU | Apple GPU (Metal), 안 되면 CPU | GPU (Vulkan), CPU |
 | 요약 | NPU, Intel GPU | 요약 모델을 따로 받으면 CPU | Intel GPU, CPU |
 | 단축키 | 어디서나 (전역) | 이 프로그램 창이 앞에 있을 때 | 이 프로그램 창이 앞에 있을 때 |
 | 회의 소리 켬/끔 (VB-CABLE) | 있음 | 없음 | 없음 |
@@ -151,8 +151,8 @@ macOS, Ubuntu 판은 GitHub 의 빌드 기계(macOS Apple Silicon, Ubuntu 24.04)
 | 하는 일 | 모델 | 장치 |
 |---|---|---|
 | 말소리 구간 찾기 | [Silero VAD](https://github.com/snakers4/silero-vad) | CPU |
-| 받아 적기 | [Whisper large-v3-turbo](https://huggingface.co/OpenVINO/whisper-large-v3-turbo-int8-ov) (OpenVINO int8) | Intel GPU, NPU 또는 CPU |
-| 번역 | [Gemma 4 E4B](https://huggingface.co/google/gemma-4-E4B-it-qat-q4_0-gguf) (Google 공식 QAT 4비트 GGUF) + [MTP](https://huggingface.co/ggml-org/gemma-4-E4B-it-GGUF), [llama.cpp](https://github.com/ggml-org/llama.cpp) Vulkan | 내장 GPU, 외장 GPU 또는 CPU |
+| 받아 적기 | [Whisper large-v3-turbo](https://huggingface.co/OpenVINO/whisper-large-v3-turbo-int8-ov) (OpenVINO int8), macOS 는 [whisper.cpp 8비트](https://huggingface.co/ggerganov/whisper.cpp) | Intel GPU, NPU 또는 CPU, macOS 는 Apple GPU |
+| 번역 | [Gemma 4 E4B](https://huggingface.co/google/gemma-4-E4B-it-qat-q4_0-gguf) (Google 공식 QAT 4비트 GGUF) + [MTP](https://huggingface.co/ggml-org/gemma-4-E4B-it-GGUF), [llama.cpp](https://github.com/ggml-org/llama.cpp) Vulkan, Metal | 내장 GPU, 외장 GPU 또는 CPU, macOS 는 Apple GPU |
 | 번역 (NPU 를 고를 때) | [A.X 4.0 Light](https://huggingface.co/skt/A.X-4.0-Light) (OpenVINO int4 로 변환) | NPU |
 | 요약, 제목 | [Qwen3-8B](https://huggingface.co/OpenVINO/Qwen3-8B-int4-cw-ov) (OpenVINO int4) | NPU, Intel GPU 또는 CPU |
 | 사람 구분 | [WeSpeaker ResNet34-LM](https://huggingface.co/Wespeaker/wespeaker-voxceleb-resnet34-LM) | Intel GPU 또는 CPU |
