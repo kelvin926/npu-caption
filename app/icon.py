@@ -1,6 +1,6 @@
-"""앱 아이콘 '귀띔': 흑연색 둥근 사각형 위의 귀, 그 귀에 속삭이는 파란 말풍선.
-영어 회의에서 오가는 말을 옆에서 한국어로 귀띔해 준다는 뜻. 트레이·창·작업 표시줄·바로가기(.ico)가 모두 이 그림을 쓴다.
-색은 노트 창과 같은 흑연·파랑 (app/panel.py). 16·20·24 처럼 작은 크기에서는 선을 굵게, 말풍선의 점은 뺀다."""
+"""앱 아이콘 (Live Translator): 흑연색 둥근 사각형 위의 귀, 그 귀에 속삭이는 파란 말풍선.
+영어 회의에서 오가는 말을 옆에서 한국어로 속삭여 준다는 뜻. 트레이, 창, 작업 표시줄, 바로가기(.ico)가 모두 이 그림을 쓴다.
+색은 노트 창과 같은 흑연, 파랑 (app/panel.py). 16, 20, 24 처럼 작은 크기에서는 선을 굵게, 말풍선의 점은 뺀다."""
 from __future__ import annotations
 
 import struct
@@ -73,7 +73,7 @@ def draw(size: int, font_family: str = "Malgun Gothic", badge: QColor | None = N
     return img
 
 
-REC = QColor("#e5484d")  # 노트 창·자막 창 REC 와 같은 빨강
+REC = QColor("#e5484d")  # 노트 창, 자막 창 REC 와 같은 빨강
 PAUSED = QColor(245, 180, 40)
 
 

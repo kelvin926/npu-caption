@@ -170,7 +170,7 @@ class GpuLLM:
             raise FileNotFoundError(why)
         dev = find_device(device)
         if dev is None:
-            raise RuntimeError("NVIDIA 그래픽카드를 찾지 못했습니다 (드라이버·전원 설정을 확인하세요)" if is_nvidia(device)
+            raise RuntimeError("NVIDIA 그래픽카드를 찾지 못했습니다 (드라이버, 전원 설정을 확인하세요)" if is_nvidia(device)
                                else "내장 GPU 를 llama.cpp(Vulkan)에서 찾지 못했습니다 (그래픽 드라이버를 확인하세요)")
         self.device = IGPU if is_igpu(device) else NVIDIA
         # 말하는 도중의 중간 결과도 매번 번역해 보여 준다 (내장 GPU 도). 실제 회의 3분으로 잰 결과(2026-12-09)
@@ -231,7 +231,7 @@ class GpuLLM:
         self._wait_ready(timeout)
 
     def _revive(self) -> bool:
-        """엔진이 죽었으면 (그래픽 드라이버 재시작·메모리 부족 등) 한 번 다시 띄운다. 10분에 두 번까지만."""
+        """엔진이 죽었으면 (그래픽 드라이버 재시작, 메모리 부족 등) 한 번 다시 띄운다. 10분에 두 번까지만."""
         if self._closed or (self.proc is not None and self.proc.poll() is None):
             return False
         now = time.monotonic()

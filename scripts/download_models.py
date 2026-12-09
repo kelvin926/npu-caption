@@ -40,7 +40,7 @@ def main() -> None:
     print(f"[화자 구분] OK  {SPEAKER_PATH}")
 
     repos = [cfg.stt_model]
-    for repo in (cfg.mt_model, cfg.summary_model):  # 번역·요약 (기본은 같은 모델 하나)
+    for repo in (cfg.mt_model, cfg.summary_model):  # 번역, 요약 (기본은 같은 모델 하나)
         if repo not in repos:
             repos.append(repo)
     for repo in repos:

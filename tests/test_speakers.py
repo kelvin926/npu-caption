@@ -1,4 +1,4 @@
-"""사람(화자) 구분: 묶기 · 문장 안에서 나누기 · 파이프라인 · 기록·내보내기 · 자막 이름표.
+"""사람(화자) 구분: 묶기, 문장 안에서 나누기, 파이프라인, 기록, 내보내기, 자막 이름표.
 
 진짜 목소리 모델 없이 가짜 목소리 벡터로 확인한다 (256차원 무작위 벡터는 서로 거의 직교: 다른 사람).
 
@@ -124,7 +124,7 @@ class DiarizerTest(unittest.TestCase):
     def test_short_new_voice_not_split_and_numbers_shared_across_inputs(self):
         d = Diarizer(FakeEmbedder())
         d.process("other", speech((1, 3)))
-        # 끝에 처음 듣는 목소리 2초 (웃음·흉내일 수 있음): 나누지 않고 하던 사람으로
+        # 끝에 처음 듣는 목소리 2초 (웃음, 흉내일 수 있음): 나누지 않고 하던 사람으로
         self.assertEqual(d.process("other", speech((1, 4), (3, 2))), [(6 * SAMPLE_RATE, 1)])
         self.assertEqual(d.process("room", speech((5, 3))), [(3 * SAMPLE_RATE, 2)])  # 입력이 달라도 번호는 이어서
         self.assertEqual(d.count(), 2)
@@ -355,11 +355,11 @@ class OverlayLabelTest(unittest.TestCase):
         ov.on_final(1, "Hello.", "en", 0, 1, "other", False, 1)
         self.assertEqual(ov._blocks(ov.rows[1], f, c)[0][2], "Hello.")  # 한 사람뿐: 이름표 없음
         ov.on_final(3, "Hi there.", "en", 1, 2, "other", False, 2)
-        self.assertEqual(ov._blocks(ov.rows[1], f, c)[0][2], "화자 1 · Hello.")
+        self.assertEqual(ov._blocks(ov.rows[1], f, c)[0][2], "화자 1, Hello.")
         ov.set_names({"2": "민수"})
-        self.assertEqual(ov._blocks(ov.rows[3], f, c)[0][2], "민수 · Hi there.")
+        self.assertEqual(ov._blocks(ov.rows[3], f, c)[0][2], "민수, Hi there.")
         ov.on_final(5, "제 생각에는", "ko", 2, 3, "me", False, 0)
-        self.assertEqual(ov._blocks(ov.rows[5], f, c)[0][2], "나 · 제 생각에는")
+        self.assertEqual(ov._blocks(ov.rows[5], f, c)[0][2], "나, 제 생각에는")
         ov.resize(600, 200)
         for outline in (0, 2):  # 그리기 (테두리 있음/없음) 에서 오류가 나지 않는지
             cfg.overlay_outline = outline

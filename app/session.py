@@ -1,12 +1,12 @@
-"""회의 한 번(세션)의 기록: 인식·번역 결과, 메모, 요약, 녹음.
+"""회의 한 번(세션)의 기록: 인식, 번역 결과, 메모, 요약, 녹음.
 
 세션마다 폴더 하나 (~/.npu-caption/sessions/20261205_093000/):
-  meta.json          제목, 시작·종료 시각, 입력 장치, 화자 이름 {"1": "김 교수"}
-  transcript.jsonl   인식·번역 결과 (추가만 하는 로그, 다시 읽으면 재구성)
+  meta.json          제목, 시작, 종료 시각, 입력 장치, 화자 이름 {"1": "김 교수"}
+  transcript.jsonl   인식, 번역 결과 (추가만 하는 로그, 다시 읽으면 재구성)
   memo.json          메모 [{t, text}]  (t = 녹음 시작 기준 초)
   summary.md         최신 요약
   audio.wav          녹음 (16 kHz mono, 세션 시각과 1:1 로 맞춰 무음 구간도 채운다)
-  notes.md           읽기용으로 정리한 회의록 (종료·내보내기 때 생성)
+  notes.md           읽기용으로 정리한 회의록 (종료, 내보내기 때 생성)
 """
 from __future__ import annotations
 
@@ -159,7 +159,7 @@ class Session:
             f.write(json.dumps(obj, ensure_ascii=False) + "\n")
 
     def save_meta(self) -> None:
-        """여러 스레드(정리·제목 붙이기와 화면)가 함께 써도 깨지지 않게: 잠그고, 임시 파일에 쓴 뒤 바꿔 끼운다."""
+        """여러 스레드(정리, 제목 붙이기와 화면)가 함께 써도 깨지지 않게: 잠그고, 임시 파일에 쓴 뒤 바꿔 끼운다."""
         with self._lock:
             meta = {"title": self.title, "started": self.started.isoformat(timespec="seconds"), "source": self.source,
                     "ended": self.ended, "duration": round(self.duration, 1), "summary_at": round(self.summary_at, 1),
@@ -167,7 +167,7 @@ class Session:
             text = json.dumps(meta, ensure_ascii=False, indent=2)
             tmp = self.folder / "meta.json.tmp"
             tmp.write_text(text, encoding="utf-8")
-            for attempt in range(5):  # 다른 프로그램(목록 창·백신)이 잠깐 열고 있으면 바꿔 끼우기가 실패한다
+            for attempt in range(5):  # 다른 프로그램(목록 창, 백신)이 잠깐 열고 있으면 바꿔 끼우기가 실패한다
                 try:
                     os.replace(tmp, self.folder / "meta.json")
                     return
@@ -176,7 +176,7 @@ class Session:
             (self.folder / "meta.json").write_text(text, encoding="utf-8")  # 그래도 안 되면 바로 쓴다
             tmp.unlink(missing_ok=True)
 
-    # ------------------------------------------------------------------ 인식·번역
+    # ------------------------------------------------------------------ 인식, 번역
     def add_final(self, seg_id: int, text: str, lang: str, t0: float, t1: float, speaker: str = "other",
                   person: int = 0) -> None:
         if not text:
@@ -211,7 +211,7 @@ class Session:
         return len(people) >= 2
 
     def who(self, e: Entry, multi: bool | None = None) -> str:
-        """기록·내보내기에 적을 말한 사람: 나 / 이름 / 화자 N / 상대."""
+        """기록, 내보내기에 적을 말한 사람: 나 / 이름 / 화자 N / 상대."""
         if e.speaker == "me":
             return SPEAKER_LABEL["me"]
         if e.person > 0:
@@ -270,14 +270,14 @@ class Session:
 
     def _summary_line(self, e: "Entry") -> str:
         # 번역을 앞에 두면 요약 모델이 한국어로 정리한다 (원문을 앞에 두면 영어 문장을 그대로 옮겨 적곤 했다).
-        # 원문은 잘못 들린 말·어색한 번역을 바로잡는 참고용으로 뒤에 붙인다.
+        # 원문은 잘못 들린 말, 어색한 번역을 바로잡는 참고용으로 뒤에 붙인다.
         who = self.summary_who(e)
         line = f"[{fmt_ts(e.t0)}] " + (f"{who}: " if who else "")
         if e.ko and e.ko.strip() != e.text.strip():
             return line + f"{e.ko} (원문: {e.text})"
         return line + e.text
 
-    # ------------------------------------------------------------------ 메모·요약
+    # ------------------------------------------------------------------ 메모, 요약
     def set_memo(self, lines: list[MemoLine]) -> None:
         with self._lock:
             self.memo = list(lines)
@@ -296,7 +296,7 @@ class Session:
                 f.write(json.dumps({"at": round(at, 1), "summary": text}, ensure_ascii=False) + "\n")
             self.save_meta()
 
-    # ------------------------------------------------------------------ 종료·내보내기
+    # ------------------------------------------------------------------ 종료, 내보내기
     def finish(self, duration: float) -> None:
         with self._lock:
             self.duration = duration
@@ -307,7 +307,7 @@ class Session:
         with self._lock:
             out = [f"# {self.title}", ""]
             dur = fmt_ts(self.duration) if self.duration else ""
-            out.append(f"- 시작: {self.started:%Y-%m-%d %H:%M}" + (f" · 길이 {dur}" if dur else ""))
+            out.append(f"- 시작: {self.started:%Y-%m-%d %H:%M}" + (f", 길이 {dur}" if dur else ""))
             if self.source:
                 out.append(f"- 입력: {self.source}")
             out.append("")
@@ -332,7 +332,7 @@ class Session:
 
     def display_rows(self) -> list[tuple[float, str, "Entry"]]:
         """화면용 줄: (시작 시각, 원문, 대표 문장). 뒤 문장과 합쳐 번역한 앞 조각들은 그 문장 줄에 원문을 이어 붙인다
-        (따로 보이면 앞 조각에 번역이 없어 보인다). 번역·화자는 대표(합쳐진 뒤) 문장 것."""
+        (따로 보이면 앞 조각에 번역이 없어 보인다). 번역, 화자는 대표(합쳐진 뒤) 문장 것."""
         rows: list[tuple[float, str, Entry]] = []
         pending: dict[int, list[Entry]] = {}
         for e in self.ordered_entries():

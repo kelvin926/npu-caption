@@ -1,4 +1,4 @@
-"""설정 창: 일반 · 소리 입력 · 자막 · 장치 · 용어집."""
+"""설정 창: 일반, 소리 입력, 자막, 장치, 용어집."""
 from __future__ import annotations
 
 import copy
@@ -14,12 +14,12 @@ from .glossary import Glossary
 from .panel import ACCENT, BG, STYLE
 
 DEVICES = ["NPU", "GPU.0", "CPU"]
-# 번역: IGPU·NVIDIA = llama.cpp 로 Gemma 4 E4B (app/gpu_llm.py), NPU·GPU.0·CPU = OpenVINO 로 A.X 4.0 Light
+# 번역: IGPU, NVIDIA = llama.cpp 로 Gemma 4 E4B (app/gpu_llm.py), NPU, GPU.0, CPU = OpenVINO 로 A.X 4.0 Light
 MT_DEVICES = ["IGPU", "NPU", "NVIDIA", "GPU.0", "CPU"]
 DEVICE_NAMES = {"NPU": "NPU (전력 적게)", "GPU.0": "내장 GPU (GPU.0)", "NVIDIA": "RTX 5070 외장 GPU (빠름, 번역만)",
-                "CPU": "CPU (느림)", "IGPU": "내장 GPU · Gemma 4 (기본, 번역만)"}
-MT_DEVICE_NAMES = {**DEVICE_NAMES, "NPU": "NPU · A.X (절전)", "GPU.0": "내장 GPU · A.X (OpenVINO)",
-                   "NVIDIA": "RTX 5070 · Gemma 4 (빠름)"}
+                "CPU": "CPU (느림)", "IGPU": "내장 GPU, Gemma 4 (기본, 번역만)"}
+MT_DEVICE_NAMES = {**DEVICE_NAMES, "NPU": "NPU, A.X (절전)", "GPU.0": "내장 GPU, A.X (OpenVINO)",
+                   "NVIDIA": "RTX 5070, Gemma 4 (빠름)"}
 
 
 class SettingsDialog(QDialog):
@@ -51,7 +51,7 @@ class SettingsDialog(QDialog):
         self.mt_extra.setFixedHeight(64)
         f.addRow("번역 지시 추가", self.mt_extra)
         self.mt_live = QCheckBox("즉시 번역 (받아 적는 대로 바로 띄우고, 문장이 끝나면 고침)")
-        self.mt_live.setToolTip("끄면 짧은 문장·끊긴 말을 다음 말과 묶어 번역합니다 (조금 더 매끄럽지만 한두 문장 늦게 뜸)")
+        self.mt_live.setToolTip("끄면 짧은 문장, 끊긴 말을 다음 말과 묶어 번역합니다 (조금 더 매끄럽지만 한두 문장 늦게 뜸)")
         self.mt_live.setChecked(cfg.mt_live)
         f.addRow("", self.mt_live)
         self.sum_on = QCheckBox("실시간 요약")
@@ -68,7 +68,7 @@ class SettingsDialog(QDialog):
         self.auto_start = QCheckBox("실행하면 바로 기록 시작")
         self.auto_start.setChecked(cfg.auto_start)
         f.addRow("", self.auto_start)
-        self.panel_on = QCheckBox("노트 창 (요약·메모) 함께 열기")
+        self.panel_on = QCheckBox("노트 창 (요약, 메모) 함께 열기")
         self.panel_on.setChecked(cfg.panel_enabled)
         f.addRow("", self.panel_on)
         self.top = QCheckBox("노트 창 항상 위")
@@ -81,7 +81,7 @@ class SettingsDialog(QDialog):
         v = QVBoxLayout(w)
         self.r_system = QRadioButton("PC 전체 소리 (이 프로그램 소리 제외)")
         self.r_app = QRadioButton("특정 앱 소리만")
-        self.r_room = QRadioButton("마이크만 (대면 회의·강의실 — 노트북 마이크로 방 안의 여러 사람을 듣고 구분)")
+        self.r_room = QRadioButton("마이크만 (대면 회의, 강의실 — 노트북 마이크로 방 안의 여러 사람을 듣고 구분)")
         {"app": self.r_app, "mic": self.r_room}.get(cfg.capture_mode, self.r_system).setChecked(True)
         v.addWidget(self.r_system)
         v.addWidget(self.r_app)
@@ -102,7 +102,7 @@ class SettingsDialog(QDialog):
         v.addWidget(hint)
         v.addWidget(self.r_room)
         v.addSpacing(10)
-        # 내 마이크('나') 옵션: PC 소리·특정 앱 모드에서만 (마이크만 모드는 마이크가 이미 주 입력)
+        # 내 마이크('나') 옵션: PC 소리, 특정 앱 모드에서만 (마이크만 모드는 마이크가 이미 주 입력)
         me_box = QWidget()
         mv = QVBoxLayout(me_box)
         mv.setContentsMargins(0, 0, 0, 0)
@@ -130,7 +130,7 @@ class SettingsDialog(QDialog):
         room_box = QWidget()
         rv = QVBoxLayout(room_box)
         rv.setContentsMargins(0, 0, 0, 0)
-        self.mic_raw = QCheckBox("원음으로 받기 (Windows 잡음 제거·목소리 보정 끔)")
+        self.mic_raw = QCheckBox("원음으로 받기 (Windows 잡음 제거, 목소리 보정 끔)")
         self.mic_raw.setChecked(cfg.mic_raw)
         rv.addWidget(self.mic_raw)
         hint_r = QLabel("노트북 마이크의 보정은 잡음과 함께 목소리 특징도 깎아 사람 구분이 잘 안 됩니다. "
@@ -147,7 +147,7 @@ class SettingsDialog(QDialog):
         h.addWidget(self.gate)
         h.addStretch(1)
         rv.addLayout(h)
-        hint_g = QLabel("대화 소리보다 이만큼 넘게 작은 말(옆자리 말소리·음악)은 받아 적지 않습니다. 기본 12, 0 은 끔. "
+        hint_g = QLabel("대화 소리보다 이만큼 넘게 작은 말(옆자리 말소리, 음악)은 받아 적지 않습니다. 기본 12, 0 은 끔. "
                         "마이크에서 먼 사람 말이 빠지면 키우고, 옆 테이블 말이 적히면 줄이세요.")
         hint_g.setObjectName("Muted")
         hint_g.setWordWrap(True)
@@ -158,7 +158,7 @@ class SettingsDialog(QDialog):
         self.r_room.toggled.connect(room_box.setVisible)
         self.r_room.toggled.connect(lambda on: me_box.setVisible(not on))
         v.addSpacing(10)
-        self.dia = QCheckBox("목소리로 사람 구분 (자막·기록에 '화자 1, 2 …', 노트 창에서 이름 붙이기)")
+        self.dia = QCheckBox("목소리로 사람 구분 (자막, 기록에 '화자 1, 2 …', 노트 창에서 이름 붙이기)")
         self.dia.setChecked(cfg.diarize)
         v.addWidget(self.dia)
         h = QHBoxLayout()
@@ -171,7 +171,7 @@ class SettingsDialog(QDialog):
         h.addWidget(self.dia_th)
         h.addStretch(1)
         v.addLayout(h)
-        hint3 = QLabel("PC 소리(유튜브 강연·세미나·줌·팀즈)와 '마이크만' 입력에 적용됩니다. 기본 45. "
+        hint3 = QLabel("PC 소리(유튜브 강연, 세미나, 줌, 팀즈)와 '마이크만' 입력에 적용됩니다. 기본 45. "
                        "한 사람을 여러 명으로 나누면 낮추고, 다른 사람을 한 사람으로 묶으면 높이세요.")
         hint3.setObjectName("Muted")
         hint3.setWordWrap(True)
@@ -220,7 +220,7 @@ class SettingsDialog(QDialog):
         f.addRow("굵게", self.bold)
         self.fade = QCheckBox("지난 문장은 흐리게")
         self.fade.setChecked(cfg.overlay_fade)
-        self.stats = QCheckBox("머리줄에 인식·번역 시간 표시")
+        self.stats = QCheckBox("머리줄에 인식, 번역 시간 표시")
         self.stats.setChecked(cfg.overlay_show_stats)
         self.on_top = QCheckBox("자막 창 항상 위")
         self.on_top.setChecked(cfg.overlay_on_top)
@@ -251,8 +251,8 @@ class SettingsDialog(QDialog):
         f.addRow("요약", self.dev_sum)
         f.addRow("사람 구분", self.dev_dia)
         note = QLabel("번역 장치는 저장하면 바로 바뀝니다 (메뉴 '번역 장치'와 같음). 나머지는 다시 시작하면 적용됩니다.\n"
-                      "권장: 인식 = 내장 GPU (NPU 보다 6배 빠름), 번역 = 내장 GPU · Gemma 4 (기본) · NPU (절전) · "
-                      "RTX 5070 (빠름). 번역을 내장 GPU·RTX 5070 으로 하면 요약은 놀고 있는 NPU 에서 돕니다.")
+                      "권장: 인식 = 내장 GPU (NPU 보다 6배 빠름), 번역 = 내장 GPU, Gemma 4 (기본), NPU (절전), "
+                      "RTX 5070 (빠름). 번역을 내장 GPU, RTX 5070 으로 하면 요약은 놀고 있는 NPU 에서 돕니다.")
         note.setObjectName("Muted")
         note.setWordWrap(True)
         f.addRow(note)
@@ -261,7 +261,7 @@ class SettingsDialog(QDialog):
         # ---- 용어집
         w = QWidget()
         v = QVBoxLayout(w)
-        g_hint = QLabel("한 줄에 하나씩 \"원어 = 번역어\" 또는 원어만 적습니다. 번역·요약에 반영되고,\n"
+        g_hint = QLabel("한 줄에 하나씩 \"원어 = 번역어\" 또는 원어만 적습니다. 번역, 요약에 반영되고,\n"
                         "비슷한 발음으로 잘못 인식된 단어(예: LiDAR → rider)를 바로잡는 데 쓰입니다.")
         g_hint.setObjectName("Muted")
         g_hint.setWordWrap(True)
@@ -270,7 +270,7 @@ class SettingsDialog(QDialog):
         v.addWidget(self.gloss, 1)
         tabs.addTab(w, "용어집")
 
-        # 일반·자막·장치 탭: 줄 간격이 벌어지지 않게 아래를 비워 둔다 (QFormLayout 은 늘어날 줄이 없으면 칸을 벌린다)
+        # 일반, 자막, 장치 탭: 줄 간격이 벌어지지 않게 아래를 비워 둔다 (QFormLayout 은 늘어날 줄이 없으면 칸을 벌린다)
         for i in range(tabs.count()):
             lay_i = tabs.widget(i).layout()
             if isinstance(lay_i, QFormLayout):
@@ -280,7 +280,7 @@ class SettingsDialog(QDialog):
                 lay_i.addRow(filler)
         lay = QVBoxLayout(self)
         lay.addWidget(tabs)
-        # 스타일시트를 입히면 위/아래 화살표가 빈 칸으로 보여서 숫자만 직접 적게 한다 (휠·방향키로도 바뀜).
+        # 스타일시트를 입히면 위/아래 화살표가 빈 칸으로 보여서 숫자만 직접 적게 한다 (휠, 방향키로도 바뀜).
         # 탭들이 이 창에 붙은 뒤에 찾아야 한다 (그 전에는 이 창의 자식이 아니라 하나도 안 찾아진다)
         for sb in self.findChildren(QAbstractSpinBox):
             sb.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
@@ -323,7 +323,7 @@ class SettingsDialog(QDialog):
             apps = []
         self.app.addItem("앱을 고르세요", "")
         for a in apps:
-            label = f"{a['name']} ({a['exe']})" + (" · 소리 나는 중" if a["active"] else "")
+            label = f"{a['name']} ({a['exe']})" + (", 소리 나는 중" if a["active"] else "")
             self.app.addItem(label, a["exe"])
         if current and self.app.findData(current) < 0:
             self.app.addItem(current, current)

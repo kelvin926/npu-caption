@@ -41,7 +41,7 @@ def load_wav_16k(path: str) -> np.ndarray:
 
 
 def same_device(a: str, b: str) -> bool:
-    """두 장치 이름이 같은 장치인가 (Windows 이름과 PortAudio 이름은 길이·꼬리표가 조금 다르다)."""
+    """두 장치 이름이 같은 장치인가 (Windows 이름과 PortAudio 이름은 길이, 꼬리표가 조금 다르다)."""
     a, b = (a or "").replace(" [Loopback]", "").strip(), (b or "").replace(" [Loopback]", "").strip()
     return bool(a and b) and (a[:20] in b or b[:20] in a)
 
@@ -296,7 +296,7 @@ class RoomMic:
         self._watch.start()
 
     def _watch_dead(self) -> None:
-        """원음 마이크가 사라지면(이어폰 연결·해제로 장치가 바뀌는 등) 2초 안에 그때의 기본 마이크로 다시 연다.
+        """원음 마이크가 사라지면(이어폰 연결, 해제로 장치가 바뀌는 등) 2초 안에 그때의 기본 마이크로 다시 연다.
         보통 방식(MicCapture)은 스스로 다시 연다."""
         while not self._stop.wait(2.0):
             self._check()
@@ -348,7 +348,7 @@ class SystemCapture:
                      통째로 받고 Teams 가 장치를 바꾸면 따라간다. 녹음 중에 Teams 가 켜져도 3초 안에 바꾼다.
     - 위 방식이 안 되면: 기본 출력 장치 루프백 (LoopbackCapture, 기본 장치가 바뀌면 따라감)
 
-    블루투스 이어폰(버즈 등)을 중간에 연결·해제해도 이어지게: 3초마다 받던 장치가 살아 있는지 보고, 사라졌으면
+    블루투스 이어폰(버즈 등)을 중간에 연결, 해제해도 이어지게: 3초마다 받던 장치가 살아 있는지 보고, 사라졌으면
     (장치가 없어져 읽기가 끝남) 그때 알맞은 장치로 다시 연다. 회의 앱이 이어폰으로 소리를 옮기면 그 장치로 따라간다.
     """
 
@@ -502,7 +502,7 @@ class SystemCapture:
         try:
             import comtypes
 
-            comtypes.CoInitializeEx(comtypes.COINIT_MULTITHREADED)  # 장치·세션 조회 (app_output_device)
+            comtypes.CoInitializeEx(comtypes.COINIT_MULTITHREADED)  # 장치, 세션 조회 (app_output_device)
             com = True
         except Exception:  # noqa: BLE001
             pass

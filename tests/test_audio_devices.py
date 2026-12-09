@@ -1,4 +1,4 @@
-"""소리 장치가 바뀌어도(블루투스 이어폰을 중간에 연결·해제) 받아 적기가 이어지는지: 가짜 장치로 확인한다.
+"""소리 장치가 바뀌어도(블루투스 이어폰을 중간에 연결, 해제) 받아 적기가 이어지는지: 가짜 장치로 확인한다.
 
   python -m unittest discover -s tests -v
 """
@@ -140,7 +140,7 @@ class FakeStream:
 
 
 def fake_pyaudio(names: list[str]):
-    """기본 마이크·기본 출력 루프백 이름을 차례로 돌려주는 가짜 pyaudiowpatch."""
+    """기본 마이크, 기본 출력 루프백 이름을 차례로 돌려주는 가짜 pyaudiowpatch."""
     opened: list[str] = []
 
     class PyAudio:

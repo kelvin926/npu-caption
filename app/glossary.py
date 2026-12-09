@@ -2,13 +2,13 @@
 
 한 줄에 하나씩:
     LiDAR = 라이다          ← 원어 = 번역어 (번역할 때 이 번역어를 쓴다)
-    closed-loop             ← 원어만 (정확한 철자로 인식·번역하도록 힌트. 번역할지는 모델이 문맥으로 정한다)
+    closed-loop             ← 원어만 (정확한 철자로 인식, 번역하도록 힌트. 번역할지는 모델이 문맥으로 정한다)
     # 로 시작하면 주석
 
 - 번역 LLM 에 "용어집" 으로 넘겨 번역어를 맞추고, 음성 인식이 비슷한 소리로 잘못 적은 단어
   (예: LiDAR → "rider")를 문맥에 맞게 바로잡게 한다.
 - 음성 인식 장치가 NPU 가 아니면 Whisper 의 initial_prompt 로도 넘겨 인식 자체를 돕는다
-  (NPU 의 Whisper 는 initial_prompt 를 지원하지 않는다). 다만 한국어·일본어·중국어를 받아 적을 때는
+  (NPU 의 Whisper 는 initial_prompt 를 지원하지 않는다). 다만 한국어, 일본어, 중국어를 받아 적을 때는
   넣지 않는다: 영어 힌트에 끌려 영어 문장을 지어낸다 (app/stt.py 의 _NO_HINT_LANGS).
 - 요약 LLM 에도 같은 용어집을 넘긴다.
 """
@@ -22,7 +22,7 @@ from .config import GLOSSARY_PATH
 
 
 def _norm(text: str) -> str:
-    """하이픈·밑줄·여러 칸 띄어쓰기를 한 칸으로."""
+    """하이픈, 밑줄, 여러 칸 띄어쓰기를 한 칸으로."""
     return re.sub(r"[-‐–—_\s]+", " ", text).strip()
 
 EXAMPLE = """# 용어집: 한 줄에 하나씩. "원어 = 번역어" 또는 원어만 적으세요.

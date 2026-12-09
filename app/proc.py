@@ -63,7 +63,7 @@ def start_exit_watchdog(seconds: float = 25.0) -> None:
 
 
 def hard_exit(rc: int = 0) -> None:
-    """프로세스를 곧바로 끝낸다. 기록·설정을 모두 저장한 뒤에만 부른다."""
+    """프로세스를 곧바로 끝낸다. 기록, 설정을 모두 저장한 뒤에만 부른다."""
     exit_step(f"hard_exit({rc})")
     for f in (sys.stdout, sys.stderr):
         try:

@@ -1,7 +1,7 @@
 """NPU 실시간 번역 자막 + 회의 노트 — 진입점.
 
-  python -m app.main                         # PC 소리를 실시간 자막으로 + 노트 창(요약·메모)
-  python -m app.main --file lecture.wav      # WAV 파일을 실시간처럼 재생하며 자막·요약
+  python -m app.main                         # PC 소리를 실시간 자막으로 + 노트 창(요약, 메모)
+  python -m app.main --file lecture.wav      # WAV 파일을 실시간처럼 재생하며 자막, 요약
   python -m app.main --headless --file x.wav # 화면 없이 콘솔에 결과만 (테스트용)
 """
 from __future__ import annotations
@@ -73,7 +73,7 @@ def run_headless(args, cfg: Config) -> int:
             print(f"[{fmt_ts(t0)}] #{i} {who} ({lang}) {text}", flush=True)
 
     first_seen: dict[int, float] = {}  # 합쳐 번역한 줄: 가장 앞 조각이 확정된 시각
-    shown: dict[int, float] = {}  # 번역(임시·생성 중 포함)이 처음 화면에 보인 시각
+    shown: dict[int, float] = {}  # 번역(임시, 생성 중 포함)이 처음 화면에 보인 시각
 
     def on_translation(i, text, done):
         now = time.monotonic()
@@ -161,7 +161,7 @@ def run_headless(args, cfg: Config) -> int:
 
 
 def _already_running() -> bool:
-    """두 번 실행하면 NPU·단축키를 서로 잡으려 하므로 하나만 띄운다 (Windows 이름 있는 뮤텍스)."""
+    """두 번 실행하면 NPU, 단축키를 서로 잡으려 하므로 하나만 띄운다 (Windows 이름 있는 뮤텍스)."""
     import ctypes
 
     kernel32 = ctypes.windll.kernel32
@@ -197,7 +197,7 @@ _no_console = False  # pythonw 로 실행돼 출력을 logs/app.log 로 돌렸�
 
 
 def _windowless() -> bool:
-    """pythonw 로 실행됐는가 (바로가기·작업 표시줄 아이콘). 이때는 콘솔이 없어 출력이 사라진다."""
+    """pythonw 로 실행됐는가 (바로가기, 작업 표시줄 아이콘). 이때는 콘솔이 없어 출력이 사라진다."""
     return sys.stdout is None or sys.stderr is None
 
 
@@ -263,7 +263,7 @@ def main(argv=None) -> int:
         _startup_failed()
         hard_exit(1)
     rc = app.run()
-    # 기록·설정은 종료 처리(_on_quit)에서 모두 저장했다. 파이썬·네이티브 라이브러리 정리 단계를 건너뛰고 바로 끝낸다.
+    # 기록, 설정은 종료 처리(_on_quit)에서 모두 저장했다. 파이썬, 네이티브 라이브러리 정리 단계를 건너뛰고 바로 끝낸다.
     hard_exit(rc)
 
 

@@ -1,4 +1,4 @@
-"""NPU 없이 파이프라인·세션·녹음 흐름을 확인하는 테스트 (가짜 인식기/번역기 사용).
+"""NPU 없이 파이프라인, 세션, 녹음 흐름을 확인하는 테스트 (가짜 인식기/번역기 사용).
 
   python -m unittest discover -s tests -v
 """
@@ -120,7 +120,7 @@ class PipelineFlowTest(unittest.TestCase):
         slow = p.translator.translate
         p.translator.translate = lambda *a, **k: (time.sleep(0.4), slow(*a, **k))[1]
         p._on_segment(seg(1))
-        time.sleep(0.15)  # 1번을 번역하는 동안 2·3·4번이 밀려 들어온다
+        time.sleep(0.15)  # 1번을 번역하는 동안 2, 3, 4번이 밀려 들어온다
         p._on_segment(seg(2))
         p._on_segment(seg(3))
         p._on_segment(seg(4, speaker="me"))
@@ -252,7 +252,7 @@ class PipelineFlowTest(unittest.TestCase):
                          "KO(We tested the new planner on the highway last week.) KO(And the reason was…)")
 
     def test_short_head_stays_with_its_tail(self):
-        # 끝난 문장이 짧으면 꼬리와 떼어 따로 번역하지 않는다 (짧은 문장 홀로는 주어·시제를 잘못 짚는다)
+        # 끝난 문장이 짧으면 꼬리와 떼어 따로 번역하지 않는다 (짧은 문장 홀로는 주어, 시제를 잘못 짚는다)
         p = self.make({1: ("We tested it last week. And the reason was", "en")})
         p._on_segment(seg(1))
         time.sleep(0.5)
@@ -540,7 +540,7 @@ class NoisyRoomTest(unittest.TestCase):
         for lv in (-15, -18, -20):
             g.add(lv)
         self.assertTrue(g.accept(-26))  # 조금 먼 사람
-        self.assertFalse(g.accept(-35))  # 옆자리 말소리·음악
+        self.assertFalse(g.accept(-35))  # 옆자리 말소리, 음악
         g.margin = 0
         self.assertTrue(g.accept(-60))  # 0 이면 끔
         g.reset()
@@ -830,15 +830,15 @@ class SummaryCleanTest(unittest.TestCase):
                "- [00:33] 우리 차량도 같은지 확인 (메모)\n- [00:40] 민수가 월요일에 보고 (메모)")
         out = ensure_sections(raw).replace("\n\n", "\n")
         heads = [ln for ln in out.splitlines() if ln.startswith("### ")]
-        self.assertEqual(heads, ["### 핵심 요약", "### 주요 내용", "### 할 일", "### 질문·확인할 것"])
+        self.assertEqual(heads, ["### 핵심 요약", "### 주요 내용", "### 할 일", "### 질문과 확인할 것"])
         main = out.split("### 할 일")[0]
         self.assertNotIn("(메모)", main)
         self.assertIn("### 할 일\n- 민수가 월요일에 보고 (메모) [00:40]", out)
-        self.assertIn("### 질문·확인할 것\n- 우리 차량도 같은지 확인 (메모) [00:33]", out)
+        self.assertIn("### 질문과 확인할 것\n- 우리 차량도 같은지 확인 (메모) [00:33]", out)
         self.assertNotIn("결정 사항", out)  # 내용 없는 칸은 제목째 뺀다
-        # '아직 없음'·'없음'·'확정된 것은 없다' 같은 줄만 있는 칸도 뺀다
+        # '아직 없음', '없음', '확정된 것은 없다' 같은 줄만 있는 칸도 뺀다
         ok = ("### 핵심 요약\n요약.\n### 주요 내용\n- **내용**: 설명. [00:08]\n### 결정 사항\n- 아직 없음\n"
-              "### 할 일\n- 보고하기\n- 없음\n### 질문·확인할 것\n- 현재 확정된 것은 없다.")
+              "### 할 일\n- 보고하기\n- 없음\n### 질문과 확인할 것\n- 현재 확정된 것은 없다.")
         self.assertEqual(ensure_sections(ok).replace("\n\n", "\n"),
                          "### 핵심 요약\n요약.\n### 주요 내용\n- **내용**: 설명. [00:08]\n### 할 일\n- 보고하기")
         from app.summarizer import _is_none_bullet
@@ -858,7 +858,7 @@ class SummaryCleanTest(unittest.TestCase):
                "- [02:36] Code Point\n"
                "### 결정 사항\n- 아직 없음\n"
                "### 할 일\n- [02:18] 법무팀 결과 공유받기 (메모)\n"
-               "### 질문·확인할 것\n- [02:18] 법무팀 결과 공유받기 (메모)")
+               "### 질문과 확인할 것\n- [02:18] 법무팀 결과 공유받기 (메모)")
         out = ensure_sections(raw)
         self.assertIn("- 법무팀에 확인하겠습니다. [02:38]", out)
         self.assertIn("- 데이터 2,000장 추가 수집 [02:40]\n", out)
@@ -866,17 +866,17 @@ class SummaryCleanTest(unittest.TestCase):
         self.assertNotIn("I will", out)
         self.assertIn("### 결정 사항\n- 요소 그래프 업데이트를 최우선 과제로 결정했습니다. [01:04]", out)
         self.assertEqual(out.count("법무팀 결과 공유받기"), 1)
-        self.assertNotIn("질문·확인할 것", out)
+        self.assertNotIn("질문과 확인할 것", out)
 
     def test_memo_tags_carry_over_and_spoken_decisions(self):
         from app.summarizer import ensure_sections
 
         memos = ["[01:23] 민수 담당, 월요일 진행 보고"]
         prev = ("### 한 줄 요약\n.\n### 주요 내용\n- [00:08] 내용\n### 결정 사항\n- [01:04] 요소 그래프 업데이트를 최우선으로\n"
-                "### 할 일\n- 민수: 월요일까지 진행 보고 (메모)\n### 질문·확인할 것\n- 아직 없음")
+                "### 할 일\n- 민수: 월요일까지 진행 보고 (메모)\n### 질문과 확인할 것\n- 아직 없음")
         new = ("### 한 줄 요약\n.\n### 주요 내용\n- [02:18] 밤 데이터 추가 수집\n### 결정 사항\n- 아직 없음\n"
                "### 할 일\n- 민소 담당, 월요일까지 진행 보고 (메모)\n- 밤 데이터 2,000개 수집 요청 (메모)\n"
-               "### 질문·확인할 것\n- 아직 없음")
+               "### 질문과 확인할 것\n- 아직 없음")
         out = ensure_sections(new, memos=memos, previous=prev)
         self.assertIn("- 밤 데이터 2,000개 수집 요청\n", out + "\n")           # 메모와 상관없어 (메모) 를 뗌
         self.assertIn("- 민소 담당, 월요일까지 진행 보고 (메모)", out)           # 비슷한 메모는 그대로
@@ -894,7 +894,7 @@ class SummaryCleanTest(unittest.TestCase):
         known = [8.0, 51.0, 57.2, 71.0, 73.2, 103.8, 138.1]
         raw = ("### 한 줄 요약\n.\n### 주요 내용\n- [00:51] 가\n- [00:57] 나\n- [00:11] 다\n- [00:13] 라\n- [01:43] 마\n"
                "### 결정 사항\n- 아직 없음\n### 할 일\n- [02:18] 밤 데이터 수집을 데이터 팀에 요청\n"
-               "### 질문·확인할 것\n- [02:18] 밤 데이터 수집, 데이터 팀에 요청\n- [00:33] 우리 차량도 같은지 (메모)")
+               "### 질문과 확인할 것\n- [02:18] 밤 데이터 수집, 데이터 팀에 요청\n- [00:33] 우리 차량도 같은지 (메모)")
         out = ensure_sections(raw, memos=["[00:33] 우리 차량도 같은지"], known_times=known)
         self.assertIn("- 다 [01:11]\n- 라 [01:13]\n- 마 [01:43]", out)
         self.assertIn("- 우리 차량도 같은지 (메모) [00:33]", out)  # 메모 시각은 그대로
@@ -918,7 +918,7 @@ class SummaryCleanTest(unittest.TestCase):
                "- [00:21] GPS 신호 중단으로 인한 차량 이동에 대해 세부적인 설명을 진행했습니다.\n"
                "- [01:43] 낮 팀 92%에서 밤 팀 71%로 회복율 감소, 데이터 부족으로 추정.\n"
                "- [02:06] 트레이닝 세트에 밤 이미지 300개만 있어, 데이터 부족으로 인한 문제.\n"
-               "### 결정 사항\n- 아직 없음\n### 할 일\n- 아직 없음\n### 질문·확인할 것\n- 아직 없음")
+               "### 결정 사항\n- 아직 없음\n### 할 일\n- 아직 없음\n### 질문과 확인할 것\n- 아직 없음")
         out = ensure_sections(raw)
         self.assertEqual(count_main_items(out), 4)
         for gone in ("[00:08]", "인사를", "설명을 진행"):
@@ -931,7 +931,7 @@ class SummaryCleanTest(unittest.TestCase):
 
         long = ("### 핵심 요약\n긴 요약.\n### 주요 내용\n"
                 + "\n".join(f"- 문장 {i} (메모: 적은 것) [00:{i:02d}]" for i in range(10, 26))
-                + "\n### 결정 사항\n- 결정 하나 [00:20]\n### 할 일\n- 할 일 하나 (메모)\n### 질문·확인할 것\n- 질문 하나")
+                + "\n### 결정 사항\n- 결정 하나 [00:20]\n### 할 일\n- 할 일 하나 (메모)\n### 질문과 확인할 것\n- 질문 하나")
 
         class FakeLLM:
             def __init__(self, reply):
@@ -1044,19 +1044,19 @@ class SummaryCleanTest(unittest.TestCase):
                "- **결정된 내용**: 실무가 없다는 말로 현재 상태를 확인했다. [01:04]\n"
                "### 결정 사항\n- \"할까 생각해. 최고 100mm\"라는 말로 기준이 제시되었다. [01:05]\n"
                "- 다음 회의는 목요일 오후 두 시. [02:41]\n"
-               "### 질문·확인할 것\n- 한 두 달 차 어떤지에 대한 구체적인 내용은 논의되지 않았다.\n")
+               "### 질문과 확인할 것\n- 한 두 달 차 어떤지에 대한 구체적인 내용은 논의되지 않았다.\n")
         out = ensure_sections(raw)
         self.assertIn("### 핵심 요약\n노트북 이야기를 했다.\n\n", out)
         self.assertIn("- **장비**: 노트북만 들고 다닌다고 했다.\n", out)
         self.assertIn("### 결정 사항\n- 다음 회의는 목요일 오후 두 시. [02:41]", out)
-        for gone in ("화자", "감사합니다", "결정된 내용", "100mm", "논의되지", "질문·확인할 것"):
+        for gone in ("화자", "감사합니다", "결정된 내용", "100mm", "논의되지", "질문과 확인할 것"):
             self.assertNotIn(gone, out)
         # '정리할 내용이 없다' 는 핵심 요약에만 (불릿으로 남으면 주제처럼 계속 되살아난다)
         empty = ("### 핵심 요약\n알아들을 내용이 거의 없어 정리할 것이 없다.\n### 주요 내용\n"
                  "- **음성 인식 오류**: 대부분 오류라 정리할 내용이 부족하다.\n- **메모**: 메모가 없어 추가 내용 없음.\n"
                  "- **결론**: 내용이 부족하여 요약할 내용이 없음.\n- **과학과 종교**: 같은 진리를 좇는다고 봤다. [02:05]\n"
                  "- **짧은 대화**: 간단한 말들이 오갔으나, 구체적인 내용은 없어 요약 대상이 되지 않는다. [02:01]\n"
-                 "### 질문·확인할 것\n- 내용이 불충분하여 추가할 것이 없음.")
+                 "### 질문과 확인할 것\n- 내용이 불충분하여 추가할 것이 없음.")
         self.assertEqual(ensure_sections(empty).replace("\n\n", "\n"),
                          "### 핵심 요약\n알아들을 내용이 거의 없어 정리할 것이 없다.\n### 주요 내용\n"
                          "- **과학과 종교**: 같은 진리를 좇는다고 봤다. [02:05]")
@@ -1305,7 +1305,7 @@ class LiveTranslationTest(PipelineFlowTest.__base__):
         p = self.make({1: ("This sentence hits a dead engine.", "en")}, mt_live=True)
         dead = p.translator
         dead.fast = True
-        dead.external = True  # 따로 띄운 llama.cpp 엔진 (외장 GPU·내장 GPU)
+        dead.external = True  # 따로 띄운 llama.cpp 엔진 (외장 GPU, 내장 GPU)
         def boom(*a, **k):
             raise RuntimeError("engine gone")
         dead.translate = boom
@@ -1460,7 +1460,7 @@ class AppCaptureChoiceTest(unittest.TestCase):
         return c
 
     def test_new_teams_is_taken_from_its_output_device(self):
-        # 새 Teams 는 프로세스 루프백(INCLUDE·EXCLUDE)에 소리가 잡히지 않아 -90 dB 빈 소리만 왔다
+        # 새 Teams 는 프로세스 루프백(INCLUDE, EXCLUDE)에 소리가 잡히지 않아 -90 dB 빈 소리만 왔다
         c = self._cap("app", "ms-teams.exe")
         self.assertEqual(c.inner.kind, "장치")
         self.assertEqual(c.inner.args[0], "{cable}")

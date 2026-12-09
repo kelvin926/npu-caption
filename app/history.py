@@ -1,8 +1,8 @@
-"""지난 기록 창: 저장된 기록(세션) 목록 보기·열기·이름 바꾸기·삭제, 그리고 모든 기록의 내용 검색.
+"""지난 기록 창: 저장된 기록(세션) 목록 보기, 열기, 이름 바꾸기, 삭제, 그리고 모든 기록의 내용 검색.
 
-- '기록 목록' 탭: 날짜·제목·길이·문장 수·녹음 크기. 더블클릭하면 그 기록을 연다. 여러 개를 골라 휴지통으로
+- '기록 목록' 탭: 날짜, 제목, 길이, 문장 수, 녹음 크기. 더블클릭하면 그 기록을 연다. 여러 개를 골라 휴지통으로
   보낼 수 있다 (Windows 휴지통에서 되살릴 수 있음). 지금 기록 중인 것은 지울 수 없다.
-- '내용 검색' 탭: 원문·번역에서 낱말을 찾아 표로 보여 준다. 줄을 더블클릭하면 그 기록을 열고 '전체 기록' 탭에서
+- '내용 검색' 탭: 원문, 번역에서 낱말을 찾아 표로 보여 준다. 줄을 더블클릭하면 그 기록을 열고 '전체 기록' 탭에서
   찾은 낱말을 표시한다. 찾은 결과를 CSV(엑셀에서 바로 열림)로 내보낼 수 있다.
 """
 from __future__ import annotations
@@ -129,7 +129,7 @@ class HistoryWindow(QWidget):
         self.setStyleSheet(_STYLE)
         self.setWindowTitle(f"지난 기록 — {APP_NAME}")
         self.settings = QSettings("NpuCaption", "History")
-        # 바깥(컨트롤러)이 정해 주는 것: 지울 수 없는 이유("" 이면 지워도 됨), 지우기 전에 열린 창·재생 정리
+        # 바깥(컨트롤러)이 정해 주는 것: 지울 수 없는 이유("" 이면 지워도 됨), 지우기 전에 열린 창, 재생 정리
         self.why_keep: Callable[[Path], str] = lambda f: ""
         self.release: Callable[[list[Path]], None] = lambda folders: None
         self._cache: dict[Path, tuple[float, Session]] = {}
@@ -155,7 +155,7 @@ class HistoryWindow(QWidget):
         v.setContentsMargins(0, 8, 0, 0)
         top = QHBoxLayout()
         self.filter = QLineEdit()
-        self.filter.setPlaceholderText("제목·날짜로 거르기 (예: 12-08, 연구실)")
+        self.filter.setPlaceholderText("제목, 날짜로 거르기 (예: 12-08, 연구실)")
         self.filter.setClearButtonEnabled(True)
         self.filter.textChanged.connect(lambda _: self._fill_sessions())
         top.addWidget(self.filter, 1)
@@ -220,7 +220,7 @@ class HistoryWindow(QWidget):
             title = s.title
             if s.default_title and s.preview:  # 날짜만 되풀이하는 제목 대신 첫 번역 문장을 흐리게
                 title = f"“{s.preview}…”"
-            tag = ("  · 정리 중" if "정리" in keep else "  · 기록 중") if keep else ""
+            tag = (", 정리 중" if "정리" in keep else ", 기록 중") if keep else ""
             cells = (_when(s.started), title + tag,
                      fmt_ts(s.duration), str(s.sentences), _size(audio), "✓" if s.has_summary else "")
             for col, val in enumerate(cells):
@@ -235,8 +235,8 @@ class HistoryWindow(QWidget):
                     if s.default_title and s.preview:
                         item.setForeground(QColor(MUTED))
                 t.setItem(i, col, item)
-        more = f" · '{self.filter.text().strip()}'로 거름" if q else ""
-        self.list_info.setText(f"기록 {len(shown)}개 · 녹음 {_size(total)}{more}. 여러 개를 고르려면 Ctrl·Shift+클릭.")
+        more = f", '{self.filter.text().strip()}'로 거름" if q else ""
+        self.list_info.setText(f"기록 {len(shown)}개, 녹음 {_size(total)}{more}. 여러 개를 고르려면 Ctrl, Shift+클릭.")
         if shown and not t.selectedItems():
             t.selectRow(0)  # 맨 위(가장 최근) 기록을 골라 둔다
         self._update_buttons()
@@ -302,13 +302,13 @@ class HistoryWindow(QWidget):
         titles = []
         names = {i.folder: i.title for i in self._sessions}
         for f in targets[:8]:
-            titles.append(f"· {names.get(f, f.name)}")
+            titles.append(f", {names.get(f, f.name)}")
         if len(targets) > 8:
-            titles.append(f"· … 외 {len(targets) - 8}개")
+            titles.append(f", … 외 {len(targets) - 8}개")
         extra = f"\n\n(기록 중인 {len(blocked)}개는 빼고 지웁니다)" if blocked else ""
         r = QMessageBox.question(
             self, "기록 삭제",
-            f"기록 {len(targets)}개를 휴지통으로 옮길까요? (녹음·메모·요약 포함)\n\n" + "\n".join(titles)
+            f"기록 {len(targets)}개를 휴지통으로 옮길까요? (녹음, 메모, 요약 포함)\n\n" + "\n".join(titles)
             + "\n\nWindows 휴지통에서 되살릴 수 있습니다." + extra)
         if r != QMessageBox.StandardButton.Yes:
             return
@@ -324,7 +324,7 @@ class HistoryWindow(QWidget):
             self.deleted.emit(done)
         if failed:
             QMessageBox.warning(self, "삭제", "지우지 못한 기록이 있습니다:\n" +
-                                "\n".join(f"· {f.name}: {why}" for f, why in failed))
+                                "\n".join(f", {f.name}: {why}" for f, why in failed))
         else:
             self.list_info.setText(f"기록 {len(done)}개를 휴지통으로 옮겼습니다.")
 
@@ -335,7 +335,7 @@ class HistoryWindow(QWidget):
         root.setContentsMargins(0, 8, 0, 0)
         top = QHBoxLayout()
         self.query = QLineEdit()
-        self.query.setPlaceholderText("찾을 낱말 (원문·번역, 비우면 최근 기록 전체)")
+        self.query.setPlaceholderText("찾을 낱말 (원문, 번역, 비우면 최근 기록 전체)")
         self.query.returnPressed.connect(self.search)
         self._search_timer = QTimer(self)  # 입력이 0.3초 멈추면 바로 찾는다
         self._search_timer.setSingleShot(True)

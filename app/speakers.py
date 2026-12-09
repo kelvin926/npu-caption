@@ -25,7 +25,7 @@ _WIN, _HOP, _NFFT, _NMEL = 400, 160, 512, 80
 _EPS = float(np.finfo(np.float32).eps)
 
 # 목소리를 견줄 때 쓰는 기준 (코사인 유사도). 3분 인터뷰 녹음에서 같은 사람 문장은 0.55~0.94,
-# 다른 사람은 -0.07~0.35 였다. 영상·회의 소리는 잡음·압축 때문에 같은 사람도 낮게 나올 수 있어 여유를 둔다.
+# 다른 사람은 -0.07~0.35 였다. 영상, 회의 소리는 잡음, 압축 때문에 같은 사람도 낮게 나올 수 있어 여유를 둔다.
 MATCH = 0.45  # 이 이상이면 그 사람
 WEAK = 0.30  # 짧은 문장은 이 이상이면 가장 가까운 사람, 아니면 바로 앞 사람
 MIN_EMBED_S = 0.6  # 이보다 짧으면 목소리 특징을 뽑지 않는다 (바로 앞 사람으로)
@@ -35,14 +35,14 @@ BATCH = 8  # 한 번에 넣는 창 수 (모양 고정)
 WIN_SAMPLES = int(1.5 * SAMPLE_RATE)  # 창 길이 1.5초
 WIN_FRAMES = 1 + (WIN_SAMPLES - _WIN) // _HOP  # 148
 HOP_SAMPLES = int(0.5 * SAMPLE_RATE)
-_CENTROID_MAX = 40  # 사람마다 최근 문장 몇 개의 목소리로 중심을 잡는다 (목소리·마이크 상태가 바뀌어도 따라가게)
+_CENTROID_MAX = 40  # 사람마다 최근 문장 몇 개의 목소리로 중심을 잡는다 (목소리, 마이크 상태가 바뀌어도 따라가게)
 
 # 한 문장 안에서 사람이 바뀌었는지 볼 때
 SPLIT_MIN_S = 4.5  # 이보다 짧은 문장은 나누지 않는다
 SPLIT_SIDE_S = 1.5  # 나눈 앞뒤가 각각 이 이상
 SPLIT_SIM = 0.25  # 앞쪽과 뒤쪽 평균 목소리가 이보다 다르면 (그리고 각 쪽은 고르면) 나눌 후보
 SPLIT_SIDE_SIM = 0.45  # 한쪽 안의 창들은 서로 이만큼은 비슷해야 (한 사람이어야) 한다
-SPLIT_NEW_S = 3.0  # 처음 듣는 목소리 쪽이 이보다 짧으면 나누지 않는다 (웃음·흉내·감탄을 새 사람으로 오해)
+SPLIT_NEW_S = 3.0  # 처음 듣는 목소리 쪽이 이보다 짧으면 나누지 않는다 (웃음, 흉내, 감탄을 새 사람으로 오해)
 # 대면 모드(노트북 마이크): 카페에서 두 사람이 3분 이야기한 녹음은 같은 사람끼리도 목소리 유사도가 0.3~0.5 로
 # 흩어져 (다른 사람과는 0.28 안팎), 기준(0.45) 아래면 곧 새 사람으로 만들던 방식으로는 9~13명이 됐다.
 # 마이크에서는 가장 닮은 사람과도 (기준 - 0.15) 보다 덜 닮고 2.5초 넘게 말했을 때만 새 사람으로 만들고,
@@ -242,7 +242,7 @@ class SpeakerTracker:
         return p.num
 
     def undo(self, person: int) -> None:
-        """마지막 assign 을 되돌린다: 그 문장은 받아 적어 보니 비었다 (잡음·음악)."""
+        """마지막 assign 을 되돌린다: 그 문장은 받아 적어 보니 비었다 (잡음, 음악)."""
         if self.last != person:
             return
         if self.created == person and self.people and self.people[-1].num == person:
@@ -278,7 +278,7 @@ def find_change(starts: list[int], embs: np.ndarray, win: int, n: int, side: int
                 [i for i, s in enumerate(starts) if s >= c - win // 3]):
         m = embs[idx]
         if len(idx) >= 2 and float(np.mean(m @ _unit(m.mean(0)))) < SPLIT_SIDE_SIM:
-            return None  # 한쪽이 고르지 않음 (잡음·음악·여러 사람): 나누지 않는다
+            return None  # 한쪽이 고르지 않음 (잡음, 음악, 여러 사람): 나누지 않는다
     return best
 
 
@@ -307,7 +307,7 @@ class Diarizer:
         self._next_num = 1
 
     def reset(self) -> None:
-        """새 기록: 사람·번호를 처음부터."""
+        """새 기록: 사람, 번호를 처음부터."""
         with self._lock:
             self.trackers.clear()
             self._next_num = 1
@@ -382,7 +382,7 @@ class Diarizer:
         return None
 
     def discard(self, source: str, person: int) -> None:
-        """방금 person 으로 정한 문장이 받아 적어 보니 비었다 (잡음·음악·옆자리 소리).
+        """방금 person 으로 정한 문장이 받아 적어 보니 비었다 (잡음, 음악, 옆자리 소리).
         그 목소리를 그 사람에게서 빼고, 그 문장으로 새로 만든 사람이면 없던 일로 한다 (번호도 돌려 쓴다:
         글이 없으니 아직 어느 줄에도 그 번호가 붙지 않았다). 잡음마다 '화자 N' 이 늘어나던 것을 막는다."""
         with self._lock:

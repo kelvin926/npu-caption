@@ -7,7 +7,7 @@
    (받은 파일의 SHA-256 을 Hugging Face 가 알려 주는 값과 맞춰 본다).
 3) --ax: 예전 번역 모델 A.X 4.0 Light 를 GGUF 로 직접 만든다 (원본 약 15GB 를 받아 변환, 4비트 약 4.2GB).
    변환에는 llama.cpp 소스(약 41MB, SHA-256 확인)의 convert_hf_to_gguf.py 와 별도 가상환경(gguf-venv: torch CPU 등
-   약 1GB)을 쓴다. 다 끝나면 중간 파일(bf16 GGUF 약 15GB)·소스·가상환경은 지운다.
+   약 1GB)을 쓴다. 다 끝나면 중간 파일(bf16 GGUF 약 15GB), 소스, 가상환경은 지운다.
 
 사용법:  python scripts/setup_dgpu.py            (setup.ps1 -DGpu 가 부른다)
          python scripts/setup_dgpu.py --ax       예전 A.X 4.0 Light GGUF 도 만든다
@@ -81,7 +81,7 @@ def install_engine() -> None:
         with zipfile.ZipFile(z) as zf:
             zf.extractall(unpacked)
         (unpacked / "VERSION.txt").write_text(LLAMA_TAG)
-        if LLAMA_DIR.exists():  # 반쯤 풀린 것·예전 버전은 통째로 바꾼다
+        if LLAMA_DIR.exists():  # 반쯤 풀린 것, 예전 버전은 통째로 바꾼다
             shutil.rmtree(LLAMA_DIR)
         unpacked.replace(LLAMA_DIR)
     print(f"[엔진] 설치 완료: {LLAMA_DIR}")
@@ -93,7 +93,7 @@ def _tools_python() -> Path:
         print(f"[변환 도구] 가상환경 만드는 중… ({TOOLS_VENV})", flush=True)
         subprocess.check_call([sys.executable, "-m", "venv", str(TOOLS_VENV)])
         subprocess.check_call([str(py), "-m", "pip", "install", "-q", "--upgrade", "pip"])
-    print("[변환 도구] 패키지 확인·설치 중… (torch CPU 약 110MB 등)", flush=True)
+    print("[변환 도구] 패키지 확인, 설치 중… (torch CPU 약 110MB 등)", flush=True)
     subprocess.check_call([str(py), "-m", "pip", "install", "-q", "torch==2.11.0",
                            "--index-url", "https://download.pytorch.org/whl/cpu"])
     subprocess.check_call([str(py), "-m", "pip", "install", "-q", *TOOLS_PKGS])
@@ -189,7 +189,7 @@ def main() -> int:
     try:
         install_engine()
         nv, ig = find_nvidia_device(), find_device(IGPU)
-        print(f"[엔진] 내장 GPU: {ig or '찾지 못함'} · NVIDIA: {nv or '없음'}")
+        print(f"[엔진] 내장 GPU: {ig or '찾지 못함'}, NVIDIA: {nv or '없음'}")
         if nv is None and ig is None and not args.force:
             raise SetupError("llama.cpp 가 쓸 그래픽 장치를 찾지 못했습니다 (그래픽 드라이버 확인). 번역은 NPU 로 하므로 "
                              "번역 모델(약 5GB)은 받지 않습니다. 그래도 하려면 --force.")
@@ -199,7 +199,7 @@ def main() -> int:
     except (SetupError, subprocess.CalledProcessError) as e:
         print(f"\n[실패] {e}", file=sys.stderr)
         return 1
-    print("\n준비 완료. 번역은 기본으로 내장 GPU 에서 돌고, 메뉴 '번역 장치' 에서 NPU(절전)·RTX 5070(빠름)으로 바꿀 수 있습니다.")
+    print("\n준비 완료. 번역은 기본으로 내장 GPU 에서 돌고, 메뉴 '번역 장치' 에서 NPU(절전), RTX 5070(빠름)으로 바꿀 수 있습니다.")
     return 0
 
 

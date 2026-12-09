@@ -1,4 +1,4 @@
-"""노트 창: 실시간 요약 · 전체 기록 · 타임스탬프 메모 · 녹음 재생.
+"""노트 창: 실시간 요약, 전체 기록, 타임스탬프 메모, 녹음 재생.
 
 mode
   "idle"   : 프로그램을 켜고 아직 기록을 시작하지 않음 ('● 기록 시작' 버튼)
@@ -27,8 +27,8 @@ from .memo_edit import MemoEdit
 from .session import Session, fmt_ts, person_color, person_label
 
 # 디자인 (unslop): 밤의 동시통역 부스. 화면 틀은 조용한 흑연색, 색은 한국어 번역(주인공)과 콘솔 표시등에만.
-# 색 단계 하나 (graphite): 가장 깊은 면 #0f0f10 · 바탕 #141415 · 카드 #19191b · 올린 면 #232325 · 가는 선 8%
-# 글자 세 단계: 주 #ededed · 보조 #a1a1a6 · 흐림 #85858b. 강조색 하나 (코발트 #3b82f6), 녹음은 빨강 #e5484d.
+# 색 단계 하나 (graphite): 가장 깊은 면 #0f0f10, 바탕 #141415, 카드 #19191b, 올린 면 #232325, 가는 선 8%
+# 글자 세 단계: 주 #ededed, 보조 #a1a1a6, 흐림 #85858b. 강조색 하나 (코발트 #3b82f6), 녹음은 빨강 #e5484d.
 BG, DEEP, CARD, RAISED = "#141415", "#0f0f10", "#19191b", "#232325"
 LINE = "rgba(237,237,237,0.08)"
 TEXT, TEXT2, MUTED = "#ededed", "#a1a1a6", "#85858b"
@@ -90,7 +90,7 @@ QScrollBar::sub-page:vertical {{ background: none; height: 0; }}
 QToolTip {{ background: {CARD}; color: {TEXT}; border: 1px solid rgba(237,237,237,0.12); padding: 4px 6px; }}
 """
 
-# 트레이·자막 창 메뉴와 말풍선도 같은 모양으로 (프로그램 전체에 입힌다)
+# 트레이, 자막 창 메뉴와 말풍선도 같은 모양으로 (프로그램 전체에 입힌다)
 MENU_STYLE = f"""
 QMenu {{ background: {CARD}; border: 1px solid rgba(237,237,237,0.12); border-radius: 10px; padding: 6px;
     color: {TEXT}; font-family: 'Malgun Gothic'; font-size: 13px; }}
@@ -103,7 +103,7 @@ QToolTip {{ background: {CARD}; color: {TEXT}; border: 1px solid rgba(237,237,23
 
 ICON_FONT = "Segoe Fluent Icons"  # Windows 11 의 선 아이콘 (한 벌, 같은 굵기)
 ICONS = {"more": 0xE712, "history": 0xE81C, "sound": 0xE767, "mute": 0xE74F, "play": 0xE768, "pause": 0xE769,
-         "stop": 0xE71A, "mic": 0xE720, "star": 0xE734}
+         "stop": 0xE71A, "mic": 0xE720, "star": 0xE734, "refresh": 0xE72C, "caption": 0xE7F0}
 
 
 def glyph_icon(name: str, color: str = TEXT2, size: int = 16):
@@ -206,7 +206,7 @@ class ConsoleCell(QToolButton):
         dot = f"<span style='color:{lamp_color}'>●</span>&nbsp;" if lamp_color else ""
         self._value.setText(f"{dot}{html.escape(value)}")
 
-    def text(self) -> str:  # 시험·접근성용: 보이는 글
+    def text(self) -> str:  # 시험, 접근성용: 보이는 글
         return f"{self._label.text()} {self._value.text()}"
 
 
@@ -220,8 +220,8 @@ def is_korean(text: str, lang: str = "") -> bool:
 
 def _log_row(t0: float | None, who_html: str, source: str, ko: str, partial: bool = False,
              native: bool = False) -> str:
-    """기록 한 줄: 왼쪽 칸에 시각(누르면 그 자리부터 재생)·화자, 오른쪽에 한국어 번역(주인공)과 원문(작게).
-    native: 한국어로 말한 문장. 번역이 없으니 원문을 번역과 같은 크기·밝기로."""
+    """기록 한 줄: 왼쪽 칸에 시각(누르면 그 자리부터 재생), 화자, 오른쪽에 한국어 번역(주인공)과 원문(작게).
+    native: 한국어로 말한 문장. 번역이 없으니 원문을 번역과 같은 크기, 밝기로."""
     when = (f"<a href='t:{t0}' style='color:{MUTED};text-decoration:none;font-family:{MONO};font-size:11px'>"
             f"{fmt_ts(t0)}</a>" if t0 is not None else "")
     if native:
@@ -248,6 +248,8 @@ class NotePanel(QWidget):
     pause_toggled = Signal(bool)
     end_requested = Signal()
     new_requested = Signal()
+    restart_requested = Signal()  # '새 녹음': 지금 기록을 버리고 바로 새로
+    live_only_requested = Signal()  # '자막만': 녹음, 저장 없이 실시간 받아 적기, 번역만
     memo_saved = Signal()
     names_changed = Signal()  # 화자 이름을 바꿈 (자막 창 이름표도 바꾸게)
 
@@ -278,7 +280,7 @@ class NotePanel(QWidget):
         root.setContentsMargins(16, 16, 16, 12)
         root.setSpacing(12)
 
-        # ---- 머리: 녹음 표시등 + 시계 / 기록 단추 · 메뉴  (아래 줄에 제목)
+        # ---- 머리: 녹음 표시등 + 시계 / 기록 단추, 메뉴  (아래 줄에 제목)
         head = QHBoxLayout()
         head.setSpacing(8)
         self.rec = QLabel("● REC")
@@ -293,7 +295,7 @@ class NotePanel(QWidget):
         self.btn_history.setText("지난 기록")
         self.btn_history.setIcon(glyph_icon("history"))
         self.btn_history.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
-        self.btn_history.setToolTip("기록 목록 · 열기 · 이름 바꾸기 · 삭제 · 내용 검색")
+        self.btn_history.setToolTip("기록 목록, 열기, 이름 바꾸기, 삭제, 내용 검색")
         self.btn_history.clicked.connect(self.history_requested.emit)
         self.btn_play0 = QPushButton("처음부터 듣기")
         self.btn_play0.setIcon(glyph_icon("play"))
@@ -310,6 +312,22 @@ class NotePanel(QWidget):
         self.btn_new = QPushButton("● 기록 시작")
         self.btn_new.setObjectName("Primary")
         self.btn_new.clicked.connect(self.new_requested.emit)
+        self.btn_restart = QToolButton()
+        self.btn_restart.setObjectName("Quiet")
+        self.btn_restart.setText("새 녹음")
+        self.btn_restart.setIcon(glyph_icon("refresh"))
+        self.btn_restart.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.btn_restart.setToolTip("지금 기록을 저장하지 않고 버린 뒤 바로 새로 기록합니다 (버린 기록은 휴지통으로)")
+        self.btn_restart.clicked.connect(self.restart_requested.emit)
+        self.btn_live_only = QToolButton()
+        self.btn_live_only.setObjectName("Quiet")
+        self.btn_live_only.setText("자막만")
+        self.btn_live_only.setIcon(glyph_icon("caption"))
+        self.btn_live_only.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.btn_live_only.setToolTip("녹음, 저장, 요약 없이 실시간으로 받아 적고 번역만 합니다 (끝내면 아무것도 남지 않음)")
+        self.btn_live_only.clicked.connect(self.live_only_requested.emit)
+        self.live_only = False
+        self._rec_word = "REC"
         self.btn_menu = QToolButton()
         self.btn_menu.setObjectName("Quiet")
         self.btn_menu.setIcon(glyph_icon("more", TEXT2, 18))
@@ -317,7 +335,8 @@ class NotePanel(QWidget):
         self.btn_menu.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         if menu is not None:
             self.btn_menu.setMenu(menu)
-        for w in (self.btn_history, self.btn_play0, self.btn_pause, self.btn_end, self.btn_new, self.btn_menu):
+        for w in (self.btn_history, self.btn_play0, self.btn_restart, self.btn_pause, self.btn_end, self.btn_live_only,
+                  self.btn_new, self.btn_menu):
             head.addWidget(w)
         root.addLayout(head)
 
@@ -326,7 +345,7 @@ class NotePanel(QWidget):
         self.title.editingFinished.connect(self._title_changed)
         root.addWidget(self.title)
 
-        # ---- 콘솔: 회의 중에 바로 바꾸는 네 가지 (입력 · 회의 소리 · 회의 언어 · 번역 장치). 표시등은 지금 상태
+        # ---- 콘솔: 회의 중에 바로 바꾸는 네 가지 (입력, 회의 소리, 회의 언어, 번역 장치). 표시등은 지금 상태
         self.console = QWidget()
         self.console.setObjectName("ConsoleBar")
         cl = QHBoxLayout(self.console)
@@ -335,8 +354,8 @@ class NotePanel(QWidget):
         self.btn_source = self._console_button("입력", "PC 소리")
         self.btn_sound = self._console_button("회의 소리", "끔")
         self.btn_sound.clicked.connect(lambda: self.sound_toggled.emit(not self._sound_on))
-        self.btn_sound.setToolTip("끔 = 소리 없이 자막만, 켬 = 이어폰·스피커로도 듣기\n"
-                                  "(Teams·Zoom 의 스피커를 'CABLE Input' 으로 정해 두었을 때)")
+        self.btn_sound.setToolTip("끔 = 회의 소리를 내지 않고 글로만 보기, 켬 = 이어폰이나 스피커로도 듣기\n"
+                                  "(Teams, Zoom 의 스피커를 'CABLE Input' 으로 정해 두었을 때)")
         self.btn_lang = self._console_button("언어", "영어 → 한국어")
         self.btn_lang.setToolTip("회의에서 쓰는 말\n영어 = 한국어로 번역해서 보여 줌, 한국어 = 번역 없이 받아 적기만")
         self.btn_device = self._console_button("모드", "절전")
@@ -404,7 +423,7 @@ class NotePanel(QWidget):
         self.btn_summary.clicked.connect(self.summarize_requested.emit)
         self.btn_sum_onoff = QPushButton("요약 끄기")
         self.btn_sum_onoff.setObjectName("Quiet")
-        self.btn_sum_onoff.setToolTip("실시간 요약을 끄면 요약 모델을 메모리에서 내려 그래픽 자원·전력을 아낍니다")
+        self.btn_sum_onoff.setToolTip("실시간 요약을 끄면 요약 모델을 메모리에서 내려 그래픽 자원, 전력을 아낍니다")
         self.btn_sum_onoff.clicked.connect(lambda: self.summary_toggled.emit(not self._summary_on))
         sh.addWidget(self.summary_info, 1)
         sh.addWidget(self.btn_sum_onoff)
@@ -422,7 +441,7 @@ class NotePanel(QWidget):
         # 회의 중 주로 보는 것은 기록이므로 '기록' 을 먼저 (TAB_LOG = 0, TAB_SUMMARY = 1)
         self.tabs.addTab(tr_box, "기록")
         self.tabs.addTab(sum_box, "요약")
-        # 모서리 자리는 탭 줄 높이에 딱 맞춰 잘리므로, 여백 상자에 넣어 오른쪽 테두리·아래 간격이 살아 있게
+        # 모서리 자리는 탭 줄 높이에 딱 맞춰 잘리므로, 여백 상자에 넣어 오른쪽 테두리, 아래 간격이 살아 있게
         corner = QWidget()
         cl = QHBoxLayout(corner)
         cl.setContentsMargins(0, 0, 2, 6)
@@ -491,7 +510,7 @@ class NotePanel(QWidget):
         self._restore_geometry()
         self.memo.setFocus()  # 제목 칸이 아니라 메모에 바로 쓸 수 있게
 
-    # ------------------------------------------------------------------ 콘솔 (입력 · 회의 소리 · 번역 장치)
+    # ------------------------------------------------------------------ 콘솔 (입력, 회의 소리, 번역 장치)
     def _console_button(self, label: str, value: str) -> "ConsoleCell":
         return ConsoleCell(label, value)
 
@@ -509,7 +528,7 @@ class NotePanel(QWidget):
 
     def set_sound(self, on: bool) -> None:
         self._sound_on = on
-        self.btn_sound.set_value("켬 · 이어폰·스피커" if on else "끔 · 자막만", OK_GREEN if on else "#4a4a4e")
+        self.btn_sound.set_value("켬 (이어폰으로 듣기)" if on else "끔 (소리 내지 않음)", OK_GREEN if on else "#4a4a4e")
 
     # ------------------------------------------------------------------ 창 위치
     def _restore_geometry(self) -> None:
@@ -525,7 +544,7 @@ class NotePanel(QWidget):
     def save_geometry(self) -> None:
         key = "review" if self.mode == "review" else "live"
         self.settings.setValue(f"geometry_{key}", self.saveGeometry())
-        self.settings.setValue(f"split_{key}", self._split.saveState())  # 기록·메모 나눔 비율도
+        self.settings.setValue(f"split_{key}", self._split.saveState())  # 기록, 메모 나눔 비율도
         self.settings.sync()
 
     def set_always_on_top(self, on: bool) -> None:
@@ -542,14 +561,23 @@ class NotePanel(QWidget):
         self.btn_pause.setVisible(live)
         self.btn_end.setVisible(live)
         self.btn_new.setVisible(mode in ("ended", "idle"))
-        self.btn_new.setText("● 기록 시작")  # 자막 창·메뉴와 같은 말
+        self.btn_new.setText("● 기록 시작")  # 자막 창, 메뉴와 같은 말
+        self.btn_live_only.setVisible(mode in ("ended", "idle"))
+        if not live:
+            self.live_only = False
+        self.btn_restart.setVisible(live and not self.live_only)
+        self.btn_end.setText("끝내기" if self.live_only else "기록 종료")
+        self._rec_word = "자막만" if self.live_only else "REC"
+        self.tabs.setTabEnabled(self.TAB_SUMMARY, not self.live_only)
+        if self.live_only:
+            self.tabs.setCurrentIndex(self.TAB_LOG)
         self.btn_star.setVisible(live)
         has_sum = bool(self._summary_text.strip())
         self.btn_summary.setText("지금 요약" if live else ("요약 다시 만들기" if has_sum else "요약 만들기"))
         self.btn_summary.updateGeometry()  # 글이 길어져도 잘리지 않게 자리를 다시 잡는다
         self.btn_play0.setVisible(mode in ("review", "ended") and self.session is not None
                                   and self.session.audio_path.exists())
-        self.btn_summary.setVisible(mode != "idle")
+        self.btn_summary.setVisible(mode != "idle" and not self.live_only)
         self.btn_history.setVisible(mode in ("idle", "ended"))
         # 기록 중이 아닐 때 큰 시계는 뜻이 없다: 작고 흐리게
         self.clock_label.setStyleSheet("" if live else f"font-family: 'Malgun Gothic'; font-size: 12px; color: {MUTED};")
@@ -560,8 +588,8 @@ class NotePanel(QWidget):
             self.setWindowTitle(f"{APP_NAME} 노트 — {s.title} (지난 기록)")
             self.clock_label.setText(f"길이 {fmt_ts(s.duration)}")
             day = "월화수목금토일"[s.started.weekday()]
-            self.status.setText(f"{s.started:%Y-%m-%d} ({day}) {s.started:%H:%M} · 길이 {fmt_ts(s.duration)}"
-                                + (f" · {s.source}" if s.source else ""))
+            self.status.setText(f"{s.started:%Y-%m-%d} ({day}) {s.started:%H:%M}, 길이 {fmt_ts(s.duration)}"
+                                + (f", {s.source}" if s.source else ""))
         elif mode == "ended":
             self.status.setText("기록이 끝났습니다. 타임스탬프를 누르면 녹음을 들을 수 있습니다.")
         elif mode == "idle":
@@ -572,7 +600,13 @@ class NotePanel(QWidget):
         idle = mode == "idle" or self.session is None
         self.memo.setReadOnly(idle)
         self.title.setReadOnly(idle)
+        if self.live_only:  # 자막만: 메모, 제목은 저장되지 않으니 받지 않는다
+            self.memo.setReadOnly(True)
+            self.title.setReadOnly(True)
+            self.btn_star.setVisible(False)
         self.memo.setPlaceholderText(
+            "자막만 보는 중입니다. 녹음, 기록, 메모, 요약을 저장하지 않습니다 ('● 기록 시작' 을 누르면 저장하며 기록)."
+            if self.live_only else
             "'● 기록 시작'을 누르면 여기에 메모할 수 있습니다. 줄마다 녹음 시각이 자동으로 붙습니다." if idle else
             "이 기록에 메모를 더할 수 있습니다 (녹음을 들으며 쓰면 그 시각이 붙습니다)." if mode == "review" else
             "여기에 메모하세요. 줄마다 녹음 시각이 자동으로 붙습니다.\n"
@@ -603,9 +637,9 @@ class NotePanel(QWidget):
         self.set_mode("idle")
 
     def _update_sum_onoff_visible(self) -> None:
-        # 기록 중·대기 중에는 늘, 끝난 기록에서는 요약이 꺼져 있을 때만 ('요약 켜기' 를 눌러야 '요약 만들기' 가 된다)
-        self.btn_sum_onoff.setVisible(self.mode in ("live", "idle")
-                                      or (self.mode == "ended" and not self._summary_on))
+        # 기록 중, 대기 중에는 늘, 끝난 기록에서는 요약이 꺼져 있을 때만 ('요약 켜기' 를 눌러야 '요약 만들기' 가 된다)
+        self.btn_sum_onoff.setVisible(not self.live_only and (self.mode in ("live", "idle")
+                                      or (self.mode == "ended" and not self._summary_on)))
 
     def set_summary_enabled(self, on: bool, loading: bool = False) -> None:
         """실시간 요약이 켜졌는지(요약 모델이 올라가 있는지) 보여 준다."""
@@ -622,7 +656,7 @@ class NotePanel(QWidget):
     def set_saved(self, path: str) -> None:
         """기록을 저장한 뒤: 긴 경로 대신 '폴더 열기' 링크 (경로는 말풍선)."""
         self._saved_folder = str(Path(path).parent) if Path(path).suffix else str(path)
-        self.status.setText(f"저장했습니다 · <a href='open' style='color:{ACCENT};text-decoration:none'>폴더 열기</a>")
+        self.status.setText(f"저장했습니다, <a href='open' style='color:{ACCENT};text-decoration:none'>폴더 열기</a>")
         self.status.setToolTip(str(path))
 
     def _open_saved(self, _link: str) -> None:
@@ -644,8 +678,8 @@ class NotePanel(QWidget):
         self._paused = paused
         self.btn_pause.setText("계속" if paused else "일시정지")
         self.btn_pause.setIcon(glyph_icon("play" if paused else "pause"))
-        self.rec.setText("일시정지" if paused else "● REC")
-        self.rec.setStyleSheet(f"color: {TEXT2};" if paused else f"color: {REC_RED};")
+        self.rec.setText("일시정지" if paused else f"● {self._rec_word}")
+        self.rec.setStyleSheet(f"color: {TEXT2};" if paused else f"color: {ACCENT if self.live_only else REC_RED};")
 
     def _toggle_pause(self) -> None:
         self.pause_toggled.emit(not self._paused)
@@ -657,7 +691,8 @@ class NotePanel(QWidget):
                 self.clock_label.setText(fmt_ts(t))
             if not self._paused:  # 글은 늘 빨강, 점만 깜빡인다 (어두운 쪽에서 '녹음 안 함' 으로 읽히지 않게)
                 on = int(t or 0) % 2 == 0
-                self.rec.setText(f"<span style='color:{REC_RED if on else '#4a4a4e'}'>●</span> REC")
+                lamp = ACCENT if self.live_only else REC_RED  # 자막만(저장 안 함)은 파랑, 녹음은 빨강
+                self.rec.setText(f"<span style='color:{lamp if on else '#4a4a4e'}'>●</span> {self._rec_word}")
         if self._dirty_transcript and self.tabs.currentIndex() == self.TAB_LOG:
             self._render_transcript()
         elif (self._recent_dirty and self.tabs.currentIndex() == self.TAB_SUMMARY and self.mode == "live"
@@ -728,7 +763,7 @@ class NotePanel(QWidget):
             parts.insert(0, f"<p style='color:{MUTED};font-size:12px;margin:0 0 12px 0'>목소리로 사람을 나눴습니다. "
                             "'화자' 이름을 누르면 이름을 붙일 수 있습니다</p>")
         if pat is not None:
-            parts.insert(0, f"<p style='color:{MUTED};font-size:12px;margin:0 0 12px 0'>‘{html.escape(query)}’ · {hits}개 문장</p>")
+            parts.insert(0, f"<p style='color:{MUTED};font-size:12px;margin:0 0 12px 0'>‘{html.escape(query)}’, {hits}개 문장</p>")
             at_bottom = False
             old = 0
         if not parts:
@@ -754,7 +789,7 @@ class NotePanel(QWidget):
         sb = self.summary_view.verticalScrollBar()
         old = sb.value()
         if self.mode in ("live", "idle") and not self._summary_on and not self._summary_loading:
-            msg = ("요약을 꺼 두었습니다. 요약 모델을 내려 그래픽·NPU 를 쓰지 않습니다.<br>"
+            msg = ("요약을 꺼 두었습니다. 요약 모델을 내려 그래픽, NPU 를 쓰지 않습니다.<br>"
                    "'요약 켜기'를 누르면 꺼 둔 동안의 내용까지 이어서 요약합니다.")
             self.summary_view.setHtml(f"<p style='color:{MUTED}'>{msg}</p>")
         elif self._summary_text.strip():
@@ -803,7 +838,7 @@ class NotePanel(QWidget):
         if self.mode == "live":  # 초를 세는 글은 회의 중 눈을 끌어서 고정된 말로
             n = int(self.summary_interval_s)
             parts.append(f"{n}초마다 자동 갱신" if n < 60 else f"약 {round(n / 60)}분마다 자동 갱신")
-        self.summary_info.setText(" · ".join(parts))
+        self.summary_info.setText(", ".join(parts))
 
     # ------------------------------------------------------------------ 재생
     def set_playing(self, playing: bool) -> None:
@@ -825,7 +860,7 @@ class NotePanel(QWidget):
             self.rename_person(int(s[2:]))
 
     def rename_person(self, person: int) -> None:
-        """화자 N 에 이름 붙이기 (이 기록의 자막·기록·내보내기에 모두 반영)."""
+        """화자 N 에 이름 붙이기 (이 기록의 자막, 기록, 내보내기에 모두 반영)."""
         if self.session is None:
             return
         cur = self.session.speaker_names.get(str(person), "")
@@ -860,6 +895,6 @@ class NotePanel(QWidget):
                 self.stop_requested.emit()
             super().closeEvent(e)
         else:
-            # 실시간 노트 창은 닫지 않고 숨긴다 (트레이·단축키로 다시 열기)
+            # 실시간 노트 창은 닫지 않고 숨긴다 (트레이, 단축키로 다시 열기)
             e.ignore()
             self.hide()

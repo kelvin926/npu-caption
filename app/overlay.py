@@ -3,9 +3,9 @@
 - 이번 기록의 문장을 모두(최대 MAX_ROWS 개) 들고 있어서, 마우스 휠로 지난 문장을 거슬러 올라가 볼 수 있다.
   올려 보는 동안에는 새 문장이 와도 화면이 움직이지 않고, 아래에 '최신 문장으로' 단추가 뜬다.
 - 창 높이만큼 문장을 채워 보여 준다 (설정의 '표시할 문장 수'로 줄일 수 있다).
-- 네 변·모서리 어디를 끌어도 크기가 바뀐다. 마우스를 올리면 위쪽에 조절 단추가 나타난다.
+- 네 변, 모서리 어디를 끌어도 크기가 바뀐다. 마우스를 올리면 위쪽에 조절 단추가 나타난다.
 - 문장을 더블클릭하면 그 문장(원문과 번역)을 복사한다.
-- 목소리로 두 사람 이상을 나눴으면 문장 앞에 사람마다 다른 색으로 '화자 1 · ' (또는 붙인 이름)을 단다.
+- 목소리로 두 사람 이상을 나눴으면 문장 앞에 사람마다 다른 색으로 '화자 1, ' (또는 붙인 이름)을 단다.
 """
 from __future__ import annotations
 
@@ -39,10 +39,11 @@ BOLD = {"target": "번역만 굵게", "both": "모두 굵게", "none": "굵게 �
 C_HEADER = QColor(255, 255, 255, 150)
 LAG_COLORS = {1: QColor(245, 180, 60), 2: QColor(255, 105, 97)}  # 번역 밀림: 주황, 빨강
 C_ME = QColor(120, 200, 190)  # 내 마이크 문장 표시
-# 상태 점: 기록 중 = 빨강(노트 창 ● REC 와 같은 색), 일시정지·경고 = 주황, 대기·정리 = 회색
+# 상태 점: 기록 중 = 빨강(노트 창 ● REC 와 같은 색), 일시정지, 경고 = 주황, 대기, 정리 = 회색
 DOT = {"loading": QColor(240, 180, 60), "live": QColor(235, 70, 60), "paused": QColor(240, 170, 60),
        "warn": QColor(240, 170, 60), "idle": QColor(150, 150, 150), "error": QColor(235, 90, 80)}
 C_REC = QColor("#e5484d")  # 노트 창 REC 와 같은 빨강
+C_LIVE = QColor("#3b82f6")  # 자막만 (저장 안 함): 노트 창 파랑
 _HANGUL = re.compile(r"[가-힣]")
 
 
@@ -81,12 +82,13 @@ class Row:
 class CaptionOverlay(QWidget):
     toggled_click_through = Signal(bool)
     start_requested = Signal()  # 기록을 시작하지 않았을 때 가운데 '● 기록 시작' 단추
+    live_requested = Signal()  # 그 옆 '자막만' 단추 (녹음, 저장 없이 실시간 자막만)
     device_requested = Signal()  # 머리줄 '번역 장치' 단추 (번역이 밀릴 때 빠른 장치로 바꾸기)
     language_requested = Signal()  # 머리줄 회의 언어 단추 (영어 ↔ 한국어)
     pause_requested = Signal()  # 머리줄 '일시정지 / 계속'
     end_requested = Signal()  # 머리줄 '■ 종료'
-    sound_requested = Signal()  # 머리줄 '소리 켬/끔' (회의 소리를 이어폰·스피커로)
-    style_changed = Signal()  # 글자 크기·배경·표시 내용을 바꿈 → 설정 저장
+    sound_requested = Signal()  # 머리줄 '소리 켬/끔' (회의 소리를 이어폰, 스피커로)
+    style_changed = Signal()  # 글자 크기, 배경, 표시 내용을 바꿈 → 설정 저장
 
     def __init__(self, cfg: Config):
         super().__init__(None)
@@ -102,7 +104,8 @@ class CaptionOverlay(QWidget):
         self.level_db = -90.0  # 들어오는 소리 크기 (머리줄 막대)
         self.device_label = ""  # 머리줄 '번역 장치' 단추 글 (예: "NPU", "5070")
         self.clock = None  # 기록 중이면 세션 시계 (머리줄 'REC 12:34')
-        self.sound_on = False  # 회의 소리를 이어폰·스피커로 듣는 중
+        self.live_only = False  # 자막만 (녹음, 저장 안 함): 머리줄에 'REC' 대신 '자막' (파랑)
+        self.sound_on = False  # 회의 소리를 이어폰, 스피커로 듣는 중
         self.lang_label = ""  # 회의 언어 단추 글 (예: 영어→한국어, 한국어)
         self.paused = False
         self._last_sec = -1
@@ -140,7 +143,7 @@ class CaptionOverlay(QWidget):
         self._restore_geometry()
 
     def _migrate_qsettings(self) -> None:
-        """예전에는 불투명도·원문 표시를 QSettings 에 따로 두었다 → 설정(config.json)으로 옮긴다."""
+        """예전에는 불투명도, 원문 표시를 QSettings 에 따로 두었다 → 설정(config.json)으로 옮긴다."""
         s = self.settings
         if s.contains("show_source"):
             if s.value("show_source") in (False, "false", "0", 0) and self.cfg.overlay_mode == "both":
@@ -186,8 +189,8 @@ class CaptionOverlay(QWidget):
         backlog = stt_q + mt_q
         if backlog >= 2:
             parts.append(f"대기 {backlog}")
-        self.stats_text = " · ".join(parts)
-        # 번역이 밀리면 지연 표시를 주황·빨강으로 (마우스를 올리면 '번역 장치' 단추로 빠른 장치를 고를 수 있다)
+        self.stats_text = ", ".join(parts)
+        # 번역이 밀리면 지연 표시를 주황, 빨강으로 (마우스를 올리면 '번역 장치' 단추로 빠른 장치를 고를 수 있다)
         self.lag = 2 if (mt_s > 5 or backlog >= 6) else 1 if (mt_s > 2.5 or backlog >= 3) else 0
         self.update()
 
@@ -211,7 +214,7 @@ class CaptionOverlay(QWidget):
         if seg_id not in self.rows:
             out_of_order = bool(self.rows) and seg_id < next(reversed(self.rows))
             self.rows[seg_id] = Row()
-            if out_of_order:  # 마이크·PC 소리 문장이 엇갈려 끝나면: 순서 보장 (seg_id 오름차순)
+            if out_of_order:  # 마이크, PC 소리 문장이 엇갈려 끝나면: 순서 보장 (seg_id 오름차순)
                 self.rows = OrderedDict(sorted(self.rows.items()))
             while len(self.rows) > MAX_ROWS:
                 self.rows.popitem(last=False)
@@ -248,7 +251,7 @@ class CaptionOverlay(QWidget):
             self._lines_cache.clear()  # 두 번째 사람이 나오면 앞 문장들에도 이름표가 붙는다
         row.translating = will_translate
         if not will_translate:
-            row.target = ""  # 말하는 도중 띄운 미리 번역이 남지 않게 (번역 멈춤·한국어 문장)
+            row.target = ""  # 말하는 도중 띄운 미리 번역이 남지 않게 (번역 멈춤, 한국어 문장)
         row.korean = not will_translate and _korean(text, lang)
         row.no_mt = not will_translate and not row.korean
         self.update()
@@ -286,14 +289,14 @@ class CaptionOverlay(QWidget):
         self.update()
 
     def _label(self, row: Row) -> tuple[str, QColor] | None:
-        """문장 앞 이름표 ('화자 2 · ', 색): 두 사람 이상 나왔거나 이름을 붙인 사람만."""
+        """문장 앞 이름표 ('화자 2, ', 색): 두 사람 이상 나왔거나 이름을 붙인 사람만."""
         if row.person <= 0 or row.speaker == "me":
             return None
         if len(self._people) < 2 and str(row.person) not in self.names:
             return None
-        return person_label(row.person, self.names) + " · ", QColor(person_color(row.person))
+        return person_label(row.person, self.names) + ", ", QColor(person_color(row.person))
 
-    # ------------------------------------------------------------------ 모양 바꾸기 (단추·메뉴·설정 창)
+    # ------------------------------------------------------------------ 모양 바꾸기 (단추, 메뉴, 설정 창)
     def _changed(self) -> None:
         self._lines_cache.clear()
         self.update()
@@ -460,6 +463,8 @@ class CaptionOverlay(QWidget):
             self.set_click_through(True)
         elif key == "start":
             self.start_requested.emit()
+        elif key == "live":
+            self.live_requested.emit()
         elif key == "device":
             self.device_requested.emit()
         elif key == "sound":
@@ -567,7 +572,7 @@ class CaptionOverlay(QWidget):
         if not base.isValid():
             base = QColor(255, 255, 255)
         gray = QColor(150, 158, 170)
-        # 아직 쓰는 중(임시·미리 번역)인 번역은 확정된 것보다 확실히 흐리게
+        # 아직 쓰는 중(임시, 미리 번역)인 번역은 확정된 것보다 확실히 흐리게
         return {"tgt": base, "tgt_pending": _mix(base, gray, 0.5), "src": _mix(base, gray, 0.3),
                 "src_partial": _mix(base, gray, 0.55)}
 
@@ -601,7 +606,7 @@ class CaptionOverlay(QWidget):
             blocks = self._foreign_blocks(row, fonts, colors, last)
         if blocks and row.speaker == "me":  # 내 말은 앞에 '나' 를 붙이고 색을 달리한다
             f0, _, t0 = blocks[0]
-            blocks[0] = (f0, C_ME, "나 · " + t0)
+            blocks[0] = (f0, C_ME, "나, " + t0)
         label = self._label(row) if blocks else None
         if label is not None:  # 이름표 글자는 _draw_lines 가 사람 색으로 칠한다
             f0, c0, t0 = blocks[0]
@@ -714,7 +719,7 @@ class CaptionOverlay(QWidget):
 
     def set_idle(self, idle: bool) -> None:
         self.idle = idle
-        if idle:  # 지난 기록의 '번역 밀림' 경고·시간을 다음 기록까지 들고 가지 않는다
+        if idle:  # 지난 기록의 '번역 밀림' 경고, 시간을 다음 기록까지 들고 가지 않는다
             self.lag, self.stats_text = 0, ""
         self.update()
 
@@ -740,9 +745,22 @@ class CaptionOverlay(QWidget):
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(QColor(255, 80, 80))
         p.drawEllipse(QPoint(cx, rect.center().y() + 1), dot_r, dot_r)
+        # 옆에 '자막만' (녹음, 저장 없이): 조용한 단추
+        lf = self._font(font.pixelSize() * 1.1, QFont.Weight.DemiBold)
+        live_label = "자막만"
+        lw = QFontMetrics(lf).horizontalAdvance(live_label) + 28
+        live_rect = QRect(rect.right() + 10, rect.top(), lw, h)
+        hot2 = live_rect.contains(self.mapFromGlobal(QCursor.pos()))
+        p.setPen(QPen(QColor(255, 255, 255, 70), 1))
+        p.setBrush(QColor(70, 76, 92, 235) if hot2 else QColor(28, 31, 38, 215))
+        p.drawRoundedRect(live_rect, 8, 8)
+        p.setFont(lf)
+        p.setPen(QColor(255, 255, 255, 235))
+        p.drawText(live_rect, Qt.AlignmentFlag.AlignCenter, live_label)
+        self._buttons.append(("live", live_rect, "녹음, 저장 없이 실시간으로 받아 적고 번역만 합니다"))
         p.setFont(font)
         hw = QFontMetrics(font).horizontalAdvance(hint) + 16
-        hint_rect = QRect(rect.right() + 8, rect.center().y() - QFontMetrics(font).height() // 2 - 3, hw,
+        hint_rect = QRect(live_rect.right() + 8, rect.center().y() - QFontMetrics(font).height() // 2 - 3, hw,
                           QFontMetrics(font).height() + 6)
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(QColor(14, 16, 22, 200))
@@ -760,16 +778,18 @@ class CaptionOverlay(QWidget):
         ]
         if self.idle:
             items.insert(0, ("start", "● 기록 시작", "녹음과 받아 적기를 시작합니다"))
+            items.insert(1, ("live", "자막만", "녹음, 저장 없이 실시간으로 받아 적고 번역만 합니다"))
         elif self.clock is not None:
-            items += [("end", "■ 기록 종료", "기록을 끝내고 회의록을 저장합니다"),
+            items += [("end", "■ 끝내기" if self.live_only else "■ 기록 종료",
+                       "자막만 보기를 끝냅니다 (저장하지 않음)" if self.live_only else "기록을 끝내고 회의록을 저장합니다"),
                       ("pause", "▶ 계속" if self.paused else "❚❚ 일시정지",
                        f"듣기를 잠시 멈춥니다 ({fmt_hotkey(self.cfg.hotkey_pause)})")]
         items.append(("sound", "소리 켬" if self.sound_on else "소리 끔",
-                      "회의 소리를 이어폰·스피커로 듣기 / 소리 없이 자막만 (Teams·Zoom 스피커가 'CABLE Input' 일 때)"))
+                      "회의 소리를 이어폰이나 스피커로 듣기 / 소리 내지 않기 (Teams, Zoom 스피커가 'CABLE Input' 일 때)"))
         if self.lang_label:
             items.append(("lang", self.lang_label, "회의 언어 바꾸기 (영어 = 한국어로 번역, 한국어 = 받아 적기만)"))
         if self.device_label:
-            warn = " · 번역이 밀립니다" if self.lag else ""
+            warn = ", 번역이 밀립니다" if self.lag else ""
             label = self.device_label if self.device_label.endswith("…") else f"{self.device_label} 모드"
             items.append(("device", label, f"모드 바꾸기 (절전 = 내장 GPU+NPU, 고성능 = RTX 5070 함께){warn}"))
         items += [
@@ -819,7 +839,7 @@ class CaptionOverlay(QWidget):
             bg = QColor(14, 16, 22)
         alpha = max(3, int(self.cfg.overlay_opacity * 255))
         if self.idle and not self.rows:
-            alpha = 90 if self._hover else 3  # 기록 전에는 화면을 가리지 않게 (단추·상태 글에는 따로 어두운 바탕)
+            alpha = 90 if self._hover else 3  # 기록 전에는 화면을 가리지 않게 (단추, 상태 글에는 따로 어두운 바탕)
         bg.setAlpha(alpha)
         p.fillPath(path, bg)
         edge_alpha = 14 if self.click_through else (60 if self._hover else 26)
@@ -841,14 +861,15 @@ class CaptionOverlay(QWidget):
         if self.clock is not None and not self.idle:  # 기록 중: 'REC 12:34' (노트 창과 같은 빨강)
             rf = self._font(hfont.pixelSize(), QFont.Weight.DemiBold)
             p.setFont(rf)
-            rec = ("❚❚ " if self.paused else "REC ") + _fmt_clock(self.clock())
-            p.setPen(DOT["paused"] if self.paused else C_REC)
+            word = "자막 " if self.live_only else "REC "
+            rec = ("❚❚ " if self.paused else word) + _fmt_clock(self.clock())
+            p.setPen(DOT["paused"] if self.paused else (C_LIVE if self.live_only else C_REC))
             p.drawText(QRect(left, inner.top(), 200, hh), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
                        rec)
             left += QFontMetrics(rf).horizontalAdvance(rec) + 8
             p.setFont(hfont)
             p.setPen(Qt.PenStyle.NoPen)
-        if self.state == "live":  # 들어오는 소리 크기: 막대 4개 (-50·-40·-30·-20 dB 를 넘으면 하나씩)
+        if self.state == "live":  # 들어오는 소리 크기: 막대 4개 (-50, -40, -30, -20 dB 를 넘으면 하나씩)
             bw, gap = 3, 2
             for i, th in enumerate((-50, -40, -30, -20)):
                 bh = int(hh * (0.35 + 0.15 * i))
@@ -860,16 +881,16 @@ class CaptionOverlay(QWidget):
         if time.monotonic() < self._toast_until:
             status = self._toast
         elif self.click_through:
-            status += f"   ·   클릭 통과 중 ({fmt_hotkey(self.cfg.hotkey_click_through)}로 해제)"
+            status += f", 클릭 통과 중 ({fmt_hotkey(self.cfg.hotkey_click_through)}로 해제)"
         if self._hover and not self.click_through:
             right_end = self._draw_buttons(p, inner.right(), inner.top(), hh, hfont)
         elif self.idle and not self.click_through and self.rows:
             # 기록이 끝난 뒤(자막이 남아 있을 때)에도 머리줄 오른쪽에서 바로 새 기록을 시작할 수 있게
             self._buttons = []
-            right_end = self._draw_buttons(p, inner.right(), inner.top(), hh, hfont, only=("start",))
+            right_end = self._draw_buttons(p, inner.right(), inner.top(), hh, hfont, only=("start", "live"))
         else:
             self._buttons = []
-            # 인식·번역 시간은 늘 보이면 눈을 끈다: 켜 두었거나 번역이 밀릴 때만 (주황·빨강)
+            # 인식, 번역 시간은 늘 보이면 눈을 끈다: 켜 두었거나 번역이 밀릴 때만 (주황, 빨강)
             stats = self.stats_text if (self.cfg.overlay_show_stats or self.lag) else ""
             right_end = inner.right() - (hfm.horizontalAdvance(stats) + 8 if stats else 0)
             if stats:

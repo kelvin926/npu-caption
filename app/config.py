@@ -1,10 +1,10 @@
 """설정과 경로.
 
-모델·가상환경·NPU 컴파일 캐시·회의 기록은 용량이 커서 프로젝트 폴더가 아니라
+모델, 가상환경, NPU 컴파일 캐시, 회의 기록은 용량이 커서 프로젝트 폴더가 아니라
 사용자 폴더 아래 `~/.npu-caption` 에 둔다 (환경변수 NPU_CAPTION_HOME 으로 변경 가능).
 
 설정은 `~/.npu-caption/config.json` 에 저장된다 (설정 창에서 바꾸면 자동 저장).
-프로젝트 폴더에 `config.json` 이 있으면 그 값이 마지막으로 덮어쓴다 (개발·테스트용).
+프로젝트 폴더에 `config.json` 이 있으면 그 값이 마지막으로 덮어쓴다 (개발, 테스트용).
 """
 from __future__ import annotations
 
@@ -18,15 +18,16 @@ DATA_DIR = Path(os.environ.get("NPU_CAPTION_HOME", Path.home() / ".npu-caption")
 MODELS_DIR = DATA_DIR / "models"
 CACHE_DIR = DATA_DIR / "cache"
 SESSIONS_DIR = DATA_DIR / "sessions"
+LIVE_DIR = DATA_DIR / "live-tmp"  # '자막만' 의 임시 폴더: 끝내면 지운다 (지난 기록 목록에 나오지 않게 따로)
 CONFIG_PATH = DATA_DIR / "config.json"
 GLOSSARY_PATH = DATA_DIR / "glossary.txt"
 PROJECT_CONFIG = PROJECT_DIR / "config.json"
 LOG_DIR = DATA_DIR / "logs"
 
 # 작업 표시줄에서 이 프로그램의 창을 고정한 바로가기와 한 단추로 묶는 이름 (install.ps1 의 바로가기에도 같은 값)
-# 프로그램 이름: 영어 회의에서 오가는 말을 옆에서 한국어로 '귀띔' 해 준다는 뜻 (2026-12-09, 예전 이름 'NPU 실시간 자막').
-# 작업 표시줄 묶음 이름(APP_ID)·저장 위치·QSettings 이름은 예전 그대로 둔다 (고정해 둔 아이콘·창 위치가 이어지게)
-APP_NAME = "귀띔"
+# 프로그램 이름 (2026-12-09 사용자가 정함. 예전 'NPU 실시간 자막').
+# 작업 표시줄 묶음 이름(APP_ID), 저장 위치, QSettings 이름은 예전 그대로 둔다 (고정해 둔 아이콘, 창 위치가 이어지게)
+APP_NAME = "Live Translator"
 APP_TAGLINE = "영어 회의 실시간 통역 자막"
 APP_ID = "NpuCaption.RealtimeCaption"
 # 이미 실행 중인 프로그램에 "노트 창 보여 줘" / "종료" 를 전하는 통로 이름
@@ -55,7 +56,7 @@ LANGUAGES = {  # 자주 쓰는 순서: 영어 회의가 대부분, 한국어 회
 
 
 def fmt_hotkey(key: str) -> str:
-    """단축키를 사람이 읽는 꼴로: 'ctrl+alt+s' → 'Ctrl+Alt+S' (메뉴·자막 창·노트 창 모두 같은 모양)."""
+    """단축키를 사람이 읽는 꼴로: 'ctrl+alt+s' → 'Ctrl+Alt+S' (메뉴, 자막 창, 노트 창 모두 같은 모양)."""
     return "+".join(k.strip().capitalize() for k in (key or "").split("+") if k.strip())
 
 
@@ -96,7 +97,7 @@ class Config:
     mt_model: str = MT_MODEL
     # "IGPU" (기본: 내장 GPU 에서 llama.cpp 로 Gemma 4 E4B, 문장당 0.8초 안팎),
     # "NPU" (절전: A.X 4.0 Light, 1.3초), "NVIDIA" (빠름: 외장 RTX 에서 Gemma 4 E4B, 0.4초, 전력은 더 씀).
-    # 메뉴 '번역 장치' 에서 기록 중에도 바꿀 수 있다 (app/gpu_llm.py). 엔진·모델이 없으면 NPU 로 대신한다.
+    # 메뉴 '번역 장치' 에서 기록 중에도 바꿀 수 있다 (app/gpu_llm.py). 엔진, 모델이 없으면 NPU 로 대신한다.
     mt_device: str = "IGPU"
     # 모드: 고성능 = 번역 NVIDIA (+ 요약 NPU), 절전 = 번역을 아래 장치로 (요약 끔). 메뉴 '모드' 가 이 둘을 오간다
     mt_device_saver: str = "IGPU"
@@ -106,7 +107,7 @@ class Config:
     mt_gguf: str = MT_GGUF
     mt_gguf_draft: str = MT_GGUF_DRAFT  # 함께 올리는 MTP 머리 (추측 디코딩, 문장당 0.49 → 0.34초). "" 이면 끔
     # 즉시 번역: 문장이 끝나기를 기다리지 않고 받아 적는 대로 바로 (임시) 번역을 띄우고, 문장이 끝나면 고친다.
-    # 끄면 짧은 문장·끊긴 말을 다음 말과 묶어 번역해 조금 더 정확하지만 한두 문장 늦게 뜬다.
+    # 끄면 짧은 문장, 끊긴 말을 다음 말과 묶어 번역해 조금 더 정확하지만 한두 문장 늦게 뜬다.
     mt_live: bool = True
     # 번역을 만들어지는 대로 글자마다 흘려 보일지. 끄면(기본) 다 만들어진 번역으로 한 번에 바꾼다:
     # 미리 번역이 갱신될 때마다 앞에서부터 다시 써 내려가 정신없다는 의견 (2026-12-09)
@@ -120,7 +121,7 @@ class Config:
     summary_enabled: bool = False  # 기본은 절전 모드라 끔. 고성능 모드로 바꾸면 켜고(NPU), 절전으로 오면 끈다
     summary_model: str = "OpenVINO/Qwen3-8B-int4-cw-ov"
     # NPU 는 번역이 계속 쓰고 있으므로, 가끔 길게 도는 요약은 내장 GPU 에서 돌린다
-    # (번역·인식이 도는 동안에는 잠깐씩 멈춰 양보한다: SummaryWorker.yield_to).
+    # (번역, 인식이 도는 동안에는 잠깐씩 멈춰 양보한다: SummaryWorker.yield_to).
     summary_device: str = "GPU.0"
     # 외장 GPU(RTX)로 번역할 때 요약 장치: NPU 가 놀고 있으므로 요약을 NPU 로 보내 내장 GPU 는 인식만 한다
     # (인식 = 내장 GPU, 번역 = RTX, 요약 = NPU: 세 장치가 서로 기다리지 않는다). 빈 값이면 summary_device 그대로
@@ -138,24 +139,24 @@ class Config:
 
     # --- 소리 입력 ---
     # "system" = PC 전체 소리(이 앱 제외), "app" = 특정 앱만,
-    # "mic" = 마이크만 (대면 회의·강의실: 노트북 마이크로 방 안의 여러 사람을 듣는다)
+    # "mic" = 마이크만 (대면 회의, 강의실: 노트북 마이크로 방 안의 여러 사람을 듣는다)
     capture_mode: str = "system"
     capture_app: str = ""  # capture_mode == "app" 일 때 실행 파일 이름 (예: zoom.exe)
     mic_enabled: bool = False  # 내 마이크도 기록 ('나' 로 표시)
     mic_translate: bool = True
     show_mic_in_overlay: bool = True
     record_audio: bool = True  # 타임스탬프 재생을 위해 녹음 저장
-    # 소리 켬: 가상 오디오 장치(VB-CABLE)로 받은 회의 소리를 이어폰·스피커로도 내보낸다 (app/speaker_relay.py).
-    # Teams·Zoom 스피커를 'CABLE Input' 으로 정해 두면, 끔 = 소리 없이 자막만, 켬 = 들으면서 자막
+    # 소리 켬: 가상 오디오 장치(VB-CABLE)로 받은 회의 소리를 이어폰, 스피커로도 내보낸다 (app/speaker_relay.py).
+    # Teams, Zoom 스피커를 'CABLE Input' 으로 정해 두면, 끔 = 소리 없이 자막만, 켬 = 들으면서 자막
     speaker_monitor: bool = False
-    # 마이크만(대면) 모드: 지금 대화보다 이만큼(dB) 넘게 작은 문장은 주변 소리(옆자리 말소리·음악)로 보고 버린다. 0 = 끔
+    # 마이크만(대면) 모드: 지금 대화보다 이만큼(dB) 넘게 작은 문장은 주변 소리(옆자리 말소리, 음악)로 보고 버린다. 0 = 끔
     room_gate_db: float = 12.0
-    # 마이크만(대면) 모드: Windows 소리 보정(잡음 제거·목소리 집중·자동 음량) 없이 마이크 원음으로 받는다.
+    # 마이크만(대면) 모드: Windows 소리 보정(잡음 제거, 목소리 집중, 자동 음량) 없이 마이크 원음으로 받는다.
     # 보정이 목소리 특징까지 깎아 사람 구분이 안 되던 것을 위해 (장치가 지원하지 않으면 보정된 소리로)
     mic_raw: bool = True
 
     # --- 사람 구분 (화자 분리) ---
-    # PC 소리·마이크만 입력의 문장마다 목소리로 '화자 1, 2 …' 를 붙인다 (두 사람 이상 나오면 자막·기록에 표시)
+    # PC 소리, 마이크만 입력의 문장마다 목소리로 '화자 1, 2 …' 를 붙인다 (두 사람 이상 나오면 자막, 기록에 표시)
     diarize: bool = True
     diarize_device: str = "GPU.0"  # 문장당 평균 30~40ms (CPU 는 몇 배 느리다)
     diarize_threshold: float = 0.45  # 같은 사람으로 볼 목소리 유사도 (높이면 더 잘게, 낮추면 더 뭉뚱그려 나눈다)
@@ -171,7 +172,7 @@ class Config:
     overlay_bold: str = "target"  # target = 번역만 굵게, both, none
     overlay_outline: int = 0  # 글자 테두리 두께 (배경을 투명하게 하고 영상 위에 띄울 때)
     overlay_fade: bool = True  # 지난 문장일수록 흐리게
-    overlay_show_stats: bool = False  # 오른쪽 위에 인식·번역 시간 늘 보이기 (끄면 번역이 밀릴 때만 주황·빨강으로)
+    overlay_show_stats: bool = False  # 오른쪽 위에 인식, 번역 시간 늘 보이기 (끄면 번역이 밀릴 때만 주황, 빨강으로)
     overlay_show_partial: bool = True  # 말하는 중인(아직 확정 안 된) 문장과 그 미리 번역도 보이기
     overlay_on_top: bool = True
     font_family: str = "Malgun Gothic"
@@ -183,7 +184,7 @@ class Config:
     # --- 노트 창 ---
     panel_enabled: bool = True
     panel_always_on_top: bool = False
-    auto_start: bool = False  # 실행하면 바로 기록 시작 (끄면 '기록 시작' 을 눌러야 녹음·받아 적기를 시작)
+    auto_start: bool = False  # 실행하면 바로 기록 시작 (끄면 '기록 시작' 을 눌러야 녹음, 받아 적기를 시작)
 
     # --- 단축키 ---
     hotkey_click_through: str = "ctrl+alt+c"
@@ -216,7 +217,7 @@ class Config:
                 if version < 5 and path == CONFIG_PATH:
                     data["overlay_show_stats"] = False  # 지연 시간은 밀릴 때만 (늘 보이면 회의 중 눈을 끈다)
                 if version < 6 and data.get("partial_interval_s") == 1.2:
-                    data["partial_interval_s"] = 0.6  # 말하는 도중 자막·미리 번역을 더 자주 (예전 기본값만)
+                    data["partial_interval_s"] = 0.6  # 말하는 도중 자막, 미리 번역을 더 자주 (예전 기본값만)
                 if version < 7 and data.get("mt_gguf") == "A.X-4.0-Light-Q4_K_M.gguf":
                     data["mt_gguf"] = MT_GGUF  # 외장 GPU 번역 모델을 Gemma 4 로 (파일이 없으면 A.X 를 그대로 씀)
                 if version < 8 and data.get("mt_device") == "NPU":

@@ -1,7 +1,7 @@
 """소리 → 문장 분할 → 음성 인식 → 번역 을 스레드로 묶는 파이프라인.
 
 입력은 여러 개일 수 있다: "other"(PC 소리 = 상대), "me"(내 마이크), "room"(마이크만: 대면 회의).
-"other"·"room" 은 문장마다 목소리로 사람을 나눠 화자 번호(1, 2, …; 0 = 모름)를 붙인다 (app/speakers.py).
+"other", "room" 은 문장마다 목소리로 사람을 나눠 화자 번호(1, 2, …; 0 = 모름)를 붙인다 (app/speakers.py).
 UI 와는 콜백(Events)으로만 연결되므로, 화면 없이(콘솔) 실행하거나 테스트하기 쉽다.
 """
 from __future__ import annotations
@@ -30,7 +30,7 @@ _FILLERS = {"um", "umm", "uh", "uhh", "er", "erm", "ah", "hmm", "mm", "mhm", "oh
             "but", "or", "i", "mean", "you", "know", "okay", "ok", "right"}
 # 끝나지 않은 말 뒤로 이 시간 동안 말이 이어지지 않으면 (말을 멈췄으면) 끊긴 그대로 번역한다
 _HOLD_WAIT_S = 1.8
-# 끝난 문장이라도 짧으면 홀로 번역할 때 주어·시제를 잘못 짚기 쉽다 ("That would drive me crazy." →
+# 끝난 문장이라도 짧으면 홀로 번역할 때 주어, 시제를 잘못 짚기 쉽다 ("That would drive me crazy." →
 # "그렇게 하면 짜증나실 것 같아요", "Read continuously from morning till night." → "계속 읽으세요").
 # 말이 바로 이어지면 다음 문장과 묶어 번역하고, 이만큼 조용하면 그대로 번역한다.
 _SHORT_WAIT_S = 0.6
@@ -155,7 +155,7 @@ class _MTJob:
     speaker: str = "other"
     # 앞 문장에서 넘어온 꼬리만 남아 혼자 번역할 때: 그 번역을 이 문장(id) 번역 뒤에 이어 붙인다
     append_to: int | None = None
-    # 끝나지 않은 말을 기다리는 동안 먼저 보여 줄 임시 번역 (확정하지 않고, 맥락·기록에도 넣지 않는다)
+    # 끝나지 않은 말을 기다리는 동안 먼저 보여 줄 임시 번역 (확정하지 않고, 맥락, 기록에도 넣지 않는다)
     draft: bool = False
     retried: bool = False  # 엔진이 죽어 실패한 뒤 새 엔진으로 다시 하는 번역
     # 말하는 도중의 중간 결과를 미리 번역 (외장 GPU 는 매번, NPU 는 번역이 놀 때만). draft 와 함께 참
@@ -201,7 +201,7 @@ class Pipeline:
         self._last_partial_at: dict[str, float] = {}
         self._live_partial: dict[str, tuple[int, str]] = {}  # 입력별 지금 말하는 중인 문장 (미리 번역용)
         self._levels: dict[str, tuple[float, float]] = {}  # 입력별 (시각, 마지막 조각 소리 크기 dB)
-        self._closed: dict[str, int] = {}  # 입력별 마지막으로 끝난(확정·버림) 문장 id — 늦게 온 중간 결과 무시
+        self._closed: dict[str, int] = {}  # 입력별 마지막으로 끝난(확정, 버림) 문장 id — 늦게 온 중간 결과 무시
         self._mt_using = None  # 번역 스레드가 지금 쓰는 번역기 (엔진을 바꿀 때 다 쓸 때까지 기다린다)
         self.mt_fell_back = False  # 외장 GPU 를 못 써서 NPU 로 대신 번역하는 중 (설정은 그대로 둠)
         self.summary_device: str | None = None  # 지금 요약이 도는 장치 (화면이 정한다. 없으면 설정 값)
@@ -224,7 +224,7 @@ class Pipeline:
 
     # ------------------------------------------------------------------ 시계
     def clock(self) -> float:
-        """세션 시작 기준 경과 초 (메모 타임스탬프·녹음 위치와 공통)."""
+        """세션 시작 기준 경과 초 (메모 타임스탬프, 녹음 위치와 공통)."""
         return time.monotonic() - self._t0
 
     def reset_clock(self) -> None:
@@ -254,7 +254,7 @@ class Pipeline:
 
                 if not is_llama(self.cfg.mt_device):
                     raise
-                # llama.cpp 엔진을 못 쓰면 (엔진·모델이 없거나 그래픽카드가 꺼져 있으면) NPU 로 번역한다
+                # llama.cpp 엔진을 못 쓰면 (엔진, 모델이 없거나 그래픽카드가 꺼져 있으면) NPU 로 번역한다
                 where = "내장 GPU" if is_igpu(self.cfg.mt_device) else "외장 GPU"
                 self.ev.error(f"{where} 로 번역할 수 없어 NPU 로 번역합니다: {e}")
                 self.translator = Translator(self.cfg, self.glossary, device="NPU", on_status=self.ev.status)
@@ -303,7 +303,7 @@ class Pipeline:
 
     @staticmethod
     def _chip(dev: str) -> str:
-        """장치가 실제로 도는 칩: 내장 GPU(OpenVINO GPU.0 · llama.cpp IGPU) / NPU / 외장 GPU / CPU."""
+        """장치가 실제로 도는 칩: 내장 GPU(OpenVINO GPU.0, llama.cpp IGPU) / NPU / 외장 GPU / CPU."""
         d = (dev or "").strip().upper()
         if d in ("IGPU", "GPU") or d.startswith("GPU"):
             return "GPU"
@@ -318,7 +318,7 @@ class Pipeline:
         return self._chip(getattr(t, "device", None) or self.cfg.mt_device) == self._chip(self.cfg.stt_device)
 
     def _mt_shares_memory(self) -> bool:
-        """번역 장치가 인식·요약과 메모리를 나눠 쓰는가 (NPU·내장 GPU 는 같은 메모리, 외장 GPU 는 따로)."""
+        """번역 장치가 인식, 요약과 메모리를 나눠 쓰는가 (NPU, 내장 GPU 는 같은 메모리, 외장 GPU 는 따로)."""
         t = self.translator
         dev = getattr(t, "device", None) or self.cfg.mt_device
         from .gpu_llm import is_nvidia
@@ -431,7 +431,7 @@ class Pipeline:
                 self._audio_q.put((sp, np.zeros(0, np.float32), -1.0))
 
     def set_mt_paused(self, paused: bool) -> None:
-        """번역만 멈춘다 (NPU 를 쉬게). 받아 적기·기록은 계속한다. 기다리던 말은 마저 번역한다."""
+        """번역만 멈춘다 (NPU 를 쉬게). 받아 적기, 기록은 계속한다. 기다리던 말은 마저 번역한다."""
         self.mt_paused = paused
         self._stt_wake.set()  # 기다리던 말은 인식 스레드가 _check_pending 에서 넘긴다
 
@@ -444,7 +444,7 @@ class Pipeline:
         def feed(audio: np.ndarray, t_end: float) -> None:
             if speaker in self.suppress:
                 return
-            if audio.size:  # 들어오는 소리 크기 (자막 창 막대·무음 경고용)
+            if audio.size:  # 들어오는 소리 크기 (자막 창 막대, 무음 경고용)
                 rms = float(np.sqrt(np.mean(np.square(audio, dtype=np.float64))))
                 self._levels[speaker] = (time.monotonic(), 20 * np.log10(rms + 1e-9))
             if self.recorder is not None:
@@ -601,7 +601,7 @@ class Pipeline:
     def _transcribe(self, seg: Segment) -> None:
         level = self._background(seg)
         if seg.final:
-            if level is None:  # 옆자리 말소리·음악: 받아 적지도, 사람으로 세지도 않는다 (떠 있던 중간 결과는 지운다)
+            if level is None:  # 옆자리 말소리, 음악: 받아 적지도, 사람으로 세지도 않는다 (떠 있던 중간 결과는 지운다)
                 self.ev.final(seg.seg_id, "", "", seg.t_start, seg.t_end, seg.speaker, False, 0)
                 return
             parts = self._diarize(seg)
@@ -645,7 +645,7 @@ class Pipeline:
         self._mt_q.put(_MTJob([seg.seg_id], mark_cut(r.text), seg.speaker, draft=True, partial=True))
 
     def _transcribe_final(self, seg: Segment, person: int) -> str:
-        """받아 적고 자막·번역으로 넘긴다. 받아 적은 글을 돌려준다 (잡음이면 "")."""
+        """받아 적고 자막, 번역으로 넘긴다. 받아 적은 글을 돌려준다 (잡음이면 "")."""
         self._live_partial.pop(seg.speaker, None)  # 이 말의 미리 번역은 이제 그만
         r = self.stt.transcribe(seg.audio, self._stt_context(seg, person))
         self._last_stt = r.seconds
@@ -729,7 +729,7 @@ class Pipeline:
         self._carry_from = None
 
     def translation_busy(self) -> bool:
-        """번역 중이거나 번역할 문장이 기다리는 중 (요약·중간 결과가 양보할 때 본다)."""
+        """번역 중이거나 번역할 문장이 기다리는 중 (요약, 중간 결과가 양보할 때 본다)."""
         return self._busy_mt or not self._mt_q.empty()
 
     def summary_should_wait(self) -> bool:
@@ -742,8 +742,8 @@ class Pipeline:
     def _take_backlog(self, job: _MTJob) -> _MTJob:
         """번역이 밀려 대기 중인 문장이 있으면 (같은 화자끼리, 적당한 길이까지) 합쳐 한 번에 번역한다.
 
-        번역 한 번마다 지시문·용어집·앞 문장 맥락을 다시 읽는 시간이 들어서, 하나씩 하면
-        말이 빠른 영상·강의에서 번역이 점점 더 뒤처진다.
+        번역 한 번마다 지시문, 용어집, 앞 문장 맥락을 다시 읽는 시간이 들어서, 하나씩 하면
+        말이 빠른 영상, 강의에서 번역이 점점 더 뒤처진다.
         """
         while len(job.text) < _MT_MERGE_MAX_CHARS and not job.draft:
             with self._mt_q.mutex:
@@ -890,7 +890,7 @@ class Pipeline:
             except Exception as e:  # noqa: BLE001
                 external = getattr(self._mt_using, "external", False)
                 if job.draft:
-                    continue  # 임시·미리 번역 실패는 조용히 넘긴다 (확정 번역이 뒤따른다)
+                    continue  # 임시, 미리 번역 실패는 조용히 넘긴다 (확정 번역이 뒤따른다)
                 self.ev.error(f"번역 오류: {e}")
                 if external and not job.retried and target_id is not None:
                     # llama.cpp 엔진이 죽었다: 이 문장은 엔진을 바꾸면(NPU) 다시 번역한다 (임시 번역은 그대로 둔다)

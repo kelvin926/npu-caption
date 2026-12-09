@@ -1,8 +1,8 @@
-"""회의 소리를 스피커·이어폰으로 흘려보내기 (켜고 끄기).
+"""회의 소리를 스피커, 이어폰으로 흘려보내기 (켜고 끄기).
 
-Teams·Zoom 의 스피커를 가상 오디오 장치 'CABLE Input'(VB-CABLE)으로 한 번 정해 두면, 회의 소리는 스피커로 나가지
+Teams, Zoom 의 스피커를 가상 오디오 장치 'CABLE Input'(VB-CABLE)으로 한 번 정해 두면, 회의 소리는 스피커로 나가지
 않고 자막 프로그램만 받는다 (소리 없이 자막만). 들으면서 보고 싶을 때는 이 중계를 켜면 'CABLE Output' 으로 들어온
-소리를 Windows 기본 출력(이어폰·스피커)으로 그대로 내보낸다. Teams 설정을 회의 때마다 바꿀 필요가 없다.
+소리를 Windows 기본 출력(이어폰, 스피커)으로 그대로 내보낸다. Teams 설정을 회의 때마다 바꿀 필요가 없다.
 
 - 지연: 10ms 단위로 옮겨 50ms 안팎 (말소리를 듣기에는 느끼기 어렵다)
 - 기본 출력을 바꾸면 (이어폰을 꽂는 등) 3초 안에 따라간다
@@ -113,7 +113,7 @@ class SpeakerRelay:
                     self.on_status("가상 오디오 장치(VB-CABLE)가 없어 스피커로 들려줄 수 없습니다")
                     return
                 if out is None:
-                    self.on_status("소리를 내보낼 스피커·이어폰을 찾지 못했습니다")
+                    self.on_status("소리를 내보낼 스피커, 이어폰을 찾지 못했습니다")
                     return
                 self._relay(pa, p, source, out)
             except Exception as e:  # noqa: BLE001

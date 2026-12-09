@@ -21,8 +21,8 @@ _SYSTEM = (
 )
 _SYSTEM_KO = (
     "당신은 사용자가 제공하는 영어 문장들을 한국어로 번역하는 AI 전문가입니다. "
-    "강연·회의에서 통역사가 말하듯 자연스러운 한국어 구어체 존댓말(-요, -습니다)로 옮기세요. "
-    "원문에 없는 말은 덧붙이지 말고, um·you know·I mean 같은 군말은 빼고, 숫자는 아라비아 숫자로 씁니다. "
+    "강연, 회의에서 통역사가 말하듯 자연스러운 한국어 구어체 존댓말(-요, -습니다)로 옮기세요. "
+    "원문에 없는 말은 덧붙이지 말고, um, you know, I mean 같은 군말은 빼고, 숫자는 아라비아 숫자로 씁니다. "
     "번역문만 출력합니다."
 )
 
@@ -43,7 +43,7 @@ _LABEL = re.compile(r"(?:^|\n)\s*(?:번역문?|Translation)\s*[:：]\s*")
 
 
 def _clean(text: str) -> str:
-    text = text.strip()
+    text = re.sub(r"[ \t]*·[ \t]*", ", ", text.strip())  # 가운데 점은 쓰지 않는다 (2026-12-09 요청): 쉼표로
     for tag in ("<source>", "</source>", "<translation>", "</translation>"):
         text = text.replace(tag, "")
     text = text.strip()
@@ -52,7 +52,7 @@ def _clean(text: str) -> str:
     if m:
         text = text[m.end():]
     text = "\n".join(ln for ln in text.splitlines() if not re.match(r"\s*(원문|Source)\s*[:：]", ln))
-    # 번역 한 덩어리 뒤에 빈 줄을 두고 덧붙인 말(설명·다음 내용 지어내기)은 버린다.
+    # 번역 한 덩어리 뒤에 빈 줄을 두고 덧붙인 말(설명, 다음 내용 지어내기)은 버린다.
     # 다만 첫 덩어리가 "…번역하면 다음과 같습니다:" 같은 안내문이면 그다음 덩어리가 번역이다.
     paras = [p for p in re.split(r"\n\s*\n", text.strip()) if p.strip()] or [""]
     text = paras[1] if len(paras) > 1 and _META.search(paras[0]) else paras[0]
@@ -77,7 +77,7 @@ def trim_to_source(out: str, src: str) -> str:
     return " ".join(sents[:keep]) if len(sents) > keep else out
 
 
-# 한국어 번역에 섞이면 안 되는 문자: 태국어, 베트남어 성조 라틴, 키릴, 한자·가나, 아랍, 데바나가리
+# 한국어 번역에 섞이면 안 되는 문자: 태국어, 베트남어 성조 라틴, 키릴, 한자, 가나, 아랍, 데바나가리
 # (작은 모델이 가끔 다른 언어 토큰을 섞어 낸다: "아직 chưaทราบ합니다.")
 _FOREIGN = re.compile("[\u0e00-\u0e7f\u1ea0-\u1eff\u01a0-\u01b0\u0110\u0111\u0400-\u04ff"
                       "\u3040-\u30ff\u4e00-\u9fff\u0600-\u06ff\u0900-\u097f]")
@@ -117,7 +117,7 @@ def token_budget(text: str) -> int:
     return min(MAX_NEW_TOKENS, 32 + len(text) // 2)
 
 
-# NPU 는 프롬프트·응답 길이를 정해 두고 컴파일한다 (정한 길이만큼 늘 계산하므로 짧을수록 빠르다).
+# NPU 는 프롬프트, 응답 길이를 정해 두고 컴파일한다 (정한 길이만큼 늘 계산하므로 짧을수록 빠르다).
 # 번역 프롬프트는 지시문 + 용어 몇 개 + 원문 한두 문장이라 300 토큰을 넘는 일이 드물다.
 # 같은 40문장 기준 (A.X 4.0 Light, NPU): 1024/256 → 평균 1.71초(첫 글자 0.96초),
 # 512/192 → 1.30초(0.59초), 여기에 GENERATE_HINT=BEST_PERF → 1.25초 (첫 컴파일만 1분 정도 더 걸림).

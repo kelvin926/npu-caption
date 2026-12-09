@@ -5,7 +5,7 @@
    - Zoom 만 / Teams 만 / Chrome 만 자막 → INCLUDE
    - PC 전체 소리지만 이 프로그램이 내는 소리(녹음 재생)는 빼기 → EXCLUDE(자기 자신)
    ActivateAudioInterfaceAsync("VAD\\Process_Loopback")로 IAudioClient 를 얻는다.
-2. 마이크 원음 (RawMicCapture): 기본 마이크를 Windows 소리 보정(잡음 제거·목소리 집중·자동 음량 등) 없이
+2. 마이크 원음 (RawMicCapture): 기본 마이크를 Windows 소리 보정(잡음 제거, 목소리 집중, 자동 음량 등) 없이
    받는다 (IAudioClient2::SetClientProperties 의 AUDCLNT_STREAMOPTIONS_RAW).
 """
 from __future__ import annotations
@@ -247,7 +247,7 @@ class _EventCapture:
 
     @property
     def alive(self) -> bool:
-        """받는 중인가. 장치가 사라지면(이어폰 연결·해제로 장치가 바뀌는 등) 읽기가 오류로 끝나 False 가 된다."""
+        """받는 중인가. 장치가 사라지면(이어폰 연결, 해제로 장치가 바뀌는 등) 읽기가 오류로 끝나 False 가 된다."""
         return self._t is not None and self._t.is_alive() and self._error is None
 
     def _open(self) -> tuple[IAudioClient, int, int]:
@@ -372,7 +372,7 @@ def _prop(store, key: tuple[str, int]):
 class RawMicCapture(_EventCapture):
     """Windows 기본 마이크를 소리 보정 없이(원음) 받는다.
 
-    노트북 마이크는 Windows·제조사의 보정(잡음 제거, 목소리 집중, 빔포밍, 자동 음량)을 거친다. 카페 녹음은 바닥 소음이
+    노트북 마이크는 Windows, 제조사의 보정(잡음 제거, 목소리 집중, 빔포밍, 자동 음량)을 거친다. 카페 녹음은 바닥 소음이
     -60 dB 로 지나치게 조용했다: 잡음을 깎으며 목소리 특징도 깎여, 두 사람의 목소리 유사도가 0.28 / 0.34 로 거의 같게
     나왔다 (깨끗한 소리에서는 같은 사람 0.6~0.8). 원음은 잡음이 그대로 들어오지만 목소리는 덜 뭉개진다.
 
@@ -438,7 +438,7 @@ KNOWN_APPS = {
 }
 
 
-# 다른 앱 안에 들어가 소리를 내는 도우미 프로세스 (새 Teams·Outlook 등의 WebView2)
+# 다른 앱 안에 들어가 소리를 내는 도우미 프로세스 (새 Teams, Outlook 등의 WebView2)
 _HOSTED = {"msedgewebview2.exe"}
 
 
@@ -470,7 +470,7 @@ def root_process(pid: int):
 
 
 def list_audio_apps() -> list[dict]:
-    """소리를 내고 있거나(오디오 세션) 잘 알려진 회의·브라우저 앱 목록. [{name, exe, pid, active}]"""
+    """소리를 내고 있거나(오디오 세션) 잘 알려진 회의, 브라우저 앱 목록. [{name, exe, pid, active}]"""
     import psutil
 
     found: dict[str, dict] = {}
@@ -526,7 +526,7 @@ def find_app_pid(exe: str) -> int | None:
 
 # ---------------------------------------------------------------------- 장치 루프백
 # 앱 단위(프로세스 루프백)로는 소리가 잡히지 않는 앱. 새 Teams(26304 빌드, 2026-12 실측)는 회의 소리가
-# INCLUDE(팀즈 트리)·EXCLUDE(PC 전체) 어느 쪽에도 들어오지 않고 -90 dB(1비트) 빈 소리만 왔다.
+# INCLUDE(팀즈 트리), EXCLUDE(PC 전체) 어느 쪽에도 들어오지 않고 -90 dB(1비트) 빈 소리만 왔다.
 # 같은 순간 그 출력 장치의 일반 루프백에는 말소리가 -4 dB 로 들어왔다. 그래서 이 앱들은 '앱이 소리를 내는 장치'를 통째로 받는다.
 NO_PROCESS_LOOPBACK = {"ms-teams.exe"}
 

@@ -13,16 +13,16 @@ import openvino_genai as ov_genai
 from .config import CACHE_DIR, Config, model_dir
 from .glossary import strip_prompt_echo
 
-# 무음·잡음에서 Whisper 가 자주 지어내는 문장들 (문장부호를 뗀 모양). 이것만 단독으로 나오면 버린다.
-# 카페 녹음에서는 옆자리 말소리·음악 구간(3~12초)마다 "감사합니다." 가 나왔다: 구간 길이와 상관없이 버린다.
+# 무음, 잡음에서 Whisper 가 자주 지어내는 문장들 (문장부호를 뗀 모양). 이것만 단독으로 나오면 버린다.
+# 카페 녹음에서는 옆자리 말소리, 음악 구간(3~12초)마다 "감사합니다." 가 나왔다: 구간 길이와 상관없이 버린다.
 _HALLUCINATIONS = {
     "thank you", "thanks for watching", "thank you for watching", "thank you very much", "thank you so much",
     "you", "bye", "so", "okay", "please subscribe",
     "구독과 좋아요 부탁드립니다", "시청해주셔서 감사합니다", "시청해 주셔서 감사합니다", "감사합니다", "감사합니다 감사합니다",
     "ご視聴ありがとうございました", "字幕由amara org社区提供", "请不吝点赞 订阅 转发 打赏支持明镜与点点栏目",
 }
-# 용어 힌트("Glossary: LiDAR, VLA, …")는 영어 문장이다. 한국어·일본어·중국어를 받아 적을 때 넣으면 Whisper 가
-# 작은 소리·잡음 구간에서 그 말투를 따라 영어 문장을 지어낸다 ("Glossary, I'll try to do this." ← 실제로는
+# 용어 힌트("Glossary: LiDAR, VLA, …")는 영어 문장이다. 한국어, 일본어, 중국어를 받아 적을 때 넣으면 Whisper 가
+# 작은 소리, 잡음 구간에서 그 말투를 따라 영어 문장을 지어낸다 ("Glossary, I'll try to do this." ← 실제로는
 # "이거 하나는 깊게 해야겠다"). 그래서 이 언어들에는 넣지 않는다.
 _NO_HINT_LANGS = {"ko", "ja", "zh"}
 _HALLUCINATION_PATTERNS = [
@@ -175,7 +175,7 @@ class SpeechRecognizer:
 
     def _hint_ok(self, language: str | None) -> bool:
         """이 언어로 받아 적을 때 영어 용어 힌트를 넣어도 되는가 (_NO_HINT_LANGS 참고).
-        자동 감지면 최근 문장들이 대부분 한국어·일본어·중국어였는지로 정한다."""
+        자동 감지면 최근 문장들이 대부분 한국어, 일본어, 중국어였는지로 정한다."""
         if language in _NO_HINT_LANGS:
             return False
         if language in (None, "", "auto") and len(self._recent_scripts) >= 2:

@@ -1,4 +1,4 @@
-"""화면 부품 테스트: 지난 기록 창(목록·삭제), 노트 창 대기 상태·요약 끄기, 자막 창 '● 기록 시작' 단추.
+"""화면 부품 테스트: 지난 기록 창(목록, 삭제), 노트 창 대기 상태, 요약 끄기, 자막 창 '● 기록 시작' 단추.
 
   python -m unittest discover -s tests -v
 """
@@ -70,7 +70,7 @@ class HistoryWindowTest(unittest.TestCase):
                 mock.patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
             self.w._delete_selected()
         self.assertEqual(removed, [self.a.folder])  # 기록 중인 것은 남긴다
-        self.assertEqual(released, [self.a.folder])  # 지우기 전에 열린 창·재생 정리
+        self.assertEqual(released, [self.a.folder])  # 지우기 전에 열린 창, 재생 정리
         self.assertEqual(deleted, [self.a.folder])
         self.assertEqual(self.w.list_table.rowCount(), 1)
 
@@ -124,7 +124,7 @@ class PanelIdleTest(unittest.TestCase):
 
 
 class KoreanMeetingTest(unittest.TestCase):
-    """한국어 회의(영어 80%·한국어 20% 중 20%): 번역이 없으니 한국어 원문이 번역과 같은 크기의 주인공."""
+    """한국어 회의(영어 80%, 한국어 20% 중 20%): 번역이 없으니 한국어 원문이 번역과 같은 크기의 주인공."""
 
     def test_korean_line_is_main_text(self):
         from app.panel import TEXT, _log_row, is_korean
@@ -147,8 +147,8 @@ class KoreanMeetingTest(unittest.TestCase):
         menu = QMenu()
         p.set_console_menus(None, None, menu)
         self.assertIs(p.btn_lang.menu(), menu)
-        p.set_console("PC 소리", "쉼 · 한국어 회의", language="한국어 · 받아 적기만")
-        self.assertIn("한국어 · 받아 적기만", p.btn_lang.text())
+        p.set_console("PC 소리", "쉼, 한국어 회의", language="한국어, 받아 적기만")
+        self.assertIn("한국어, 받아 적기만", p.btn_lang.text())
 
     def test_overlay_shows_korean_partial_in_target_mode(self):
         from app.overlay import CaptionOverlay
@@ -162,6 +162,51 @@ class KoreanMeetingTest(unittest.TestCase):
         fonts = {"tgt": "T", "src": "S", "src_i": "I"}
         colors = {"tgt": "c1", "tgt_pending": "c2", "src": "c3", "src_partial": "c4"}
         self.assertEqual(o._blocks(row, fonts, colors)[0][2], "오늘 실험 결과부터")
+
+
+class LiveOnlyAndRestartTest(unittest.TestCase):
+    """'자막만'(녹음, 저장 안 함), '새 녹음' 단추가 상태마다 알맞게 보이는지."""
+
+    def test_panel_buttons_per_mode(self):
+        from app.panel import NotePanel
+
+        p = NotePanel(None, "idle")
+        self.addCleanup(p.deleteLater)
+        p.show()
+        self.addCleanup(p.hide)
+        self.assertTrue(p.btn_live_only.isVisible())  # 기록 전: '● 기록 시작' 옆에 '자막만'
+        self.assertFalse(p.btn_restart.isVisible())
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, True)
+        p.set_session(Session.new(root=root))
+        p.set_mode("live")  # 보통 기록
+        self.assertTrue(p.btn_restart.isVisible())
+        self.assertFalse(p.btn_live_only.isVisible())
+        self.assertEqual(p.btn_end.text(), "기록 종료")
+        self.assertFalse(p.memo.isReadOnly())
+        p.live_only = True  # 자막만: 새 녹음 없음, '끝내기', 메모, 요약 탭 잠금
+        p.set_mode("live")
+        self.assertFalse(p.btn_restart.isVisible())
+        self.assertEqual(p.btn_end.text(), "끝내기")
+        self.assertTrue(p.memo.isReadOnly())
+        self.assertFalse(p.tabs.isTabEnabled(NotePanel.TAB_SUMMARY))
+        p.set_paused(False)
+        self.assertIn("자막만", p.rec.text())
+        p.clear_session()  # 끝내면 빈 화면, 다음 기록은 보통 기록으로
+        self.assertFalse(p.live_only)
+        self.assertTrue(p.tabs.isTabEnabled(NotePanel.TAB_SUMMARY))
+        self.assertIsNone(p.session)
+
+    def test_overlay_offers_live_only_and_labels_it(self):
+        from app.overlay import CaptionOverlay
+
+        o = CaptionOverlay(Config())
+        self.addCleanup(o.deleteLater)
+        got = []
+        o.live_requested.connect(lambda: got.append("live"))
+        o.set_idle(True)
+        o._press_button("live")
+        self.assertEqual(got, ["live"])
 
 
 class OverlayStartButtonTest(unittest.TestCase):

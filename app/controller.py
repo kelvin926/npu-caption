@@ -1,10 +1,11 @@
-"""화면 모드의 전체 흐름: 모델 로딩 → 세션(기록) 시작/종료 → 자막·노트·요약·녹음·재생.
+"""화면 모드의 전체 흐름: 모델 로딩 → 세션(기록) 시작/종료 → 자막, 노트, 요약, 녹음, 재생.
 
 작업 스레드에서 오는 일은 모두 Bridge 의 Signal 을 거쳐 UI 스레드에서 처리한다.
 """
 from __future__ import annotations
 
 import os
+import shutil
 import sys
 import threading
 from dataclasses import fields
@@ -14,7 +15,7 @@ from PySide6.QtGui import QAction, QActionGroup, QCursor, QIcon
 from PySide6.QtNetwork import QLocalServer
 from PySide6.QtWidgets import QApplication, QInputDialog, QMenu, QMessageBox, QSystemTrayIcon, QTabWidget
 
-from .config import APP_NAME, APP_TAGLINE, IPC_NAME, LANGUAGES, SESSIONS_DIR, Config, fmt_hotkey
+from .config import APP_NAME, APP_TAGLINE, IPC_NAME, LANGUAGES, LIVE_DIR, SESSIONS_DIR, Config, fmt_hotkey
 from .glossary import Glossary
 from .hotkeys import GlobalHotkeys
 from .icon import make_qicon
@@ -22,7 +23,7 @@ from .overlay import BG_COLORS, BOLD, MODES, OPACITY_STEPS, OUTLINES, TEXT_COLOR
 from .panel import NotePanel
 from .pipeline import Events, Pipeline
 from .player import Player
-from .session import Recorder, Session, fmt_ts, person_label
+from .session import Recorder, Session, fmt_ts, move_to_recycle_bin, person_label
 
 
 class Bridge(QObject):
@@ -63,11 +64,11 @@ class App:
         self.qapp.setApplicationName(APP_NAME)
         from .panel import MENU_STYLE
 
-        self.qapp.setStyleSheet(MENU_STYLE)  # 메뉴·말풍선은 노트 창과 같은 모양
+        self.qapp.setStyleSheet(MENU_STYLE)  # 메뉴, 말풍선은 노트 창과 같은 모양
         self.icon = make_icon(cfg.font_family)
         from .icon import PAUSED, REC
 
-        # 트레이·노트 창 아이콘에 점을 찍어 기록 중(빨강)·일시정지(노랑)를 한눈에 보이게
+        # 트레이, 노트 창 아이콘에 점을 찍어 기록 중(빨강), 일시정지(노랑)를 한눈에 보이게
         self.icon_rec = make_qicon(cfg.font_family, REC)
         self.icon_paused = make_qicon(cfg.font_family, PAUSED)
         self._tray_state = ""
@@ -77,7 +78,9 @@ class App:
         self.b = Bridge()
         self.loaded = False
         self.session: Session | None = None
-        self.closing: Session | None = None  # 기록 종료 후 남은 인식·번역을 받는 중인 세션
+        self.live_only = False  # 지금 기록이 '자막만' (녹음, 저장 안 함) 인지
+        shutil.rmtree(LIVE_DIR, ignore_errors=True)  # 지난번에 갑자기 꺼져 남은 '자막만' 임시 폴더
+        self.closing: Session | None = None  # 기록 종료 후 남은 인식, 번역을 받는 중인 세션
         self._finish_thread: threading.Thread | None = None
         self.recorder: Recorder | None = None
         self.summary = None  # SummaryWorker
@@ -108,7 +111,7 @@ class App:
         self.player = Player(on_position=self.b.play_pos.emit, on_state=self.b.play_state.emit)
 
         self.overlay = CaptionOverlay(cfg)
-        # 자막 창에서 글자 크기·배경·표시 내용을 바꾸면 잠시 뒤 설정에 저장 (연달아 바꿀 때 한 번만)
+        # 자막 창에서 글자 크기, 배경, 표시 내용을 바꾸면 잠시 뒤 설정에 저장 (연달아 바꿀 때 한 번만)
         self._style_save = QTimer()
         self._style_save.setSingleShot(True)
         self._style_save.setInterval(800)
@@ -124,7 +127,7 @@ class App:
             self.panel.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
         from .speaker_relay import SpeakerRelay
 
-        # 회의 소리 듣기: 가상 케이블로 받은 소리를 이어폰·스피커로 (끄면 소리 없이 자막만)
+        # 회의 소리 듣기: 가상 케이블로 받은 소리를 이어폰, 스피커로 (끄면 소리 없이 자막만)
         self.relay = SpeakerRelay(on_status=self.b.capture_status.emit)
         self._connect()
         # 들어오는 소리 크기 (자막 창 막대) + 오래 조용하면 알림 (입력을 잘못 골랐는지 확인하게)
@@ -164,7 +167,7 @@ class App:
                 self.summarizer = Summarizer(self.cfg, self.glossary, device=dev)
                 self.pipe.summary_device = dev
                 self.summary = self._new_summary_worker(self.summarizer)
-        except Exception as e:  # noqa: BLE001  요약이 안 돼도 자막·번역은 쓸 수 있게
+        except Exception as e:  # noqa: BLE001  요약이 안 돼도 자막, 번역은 쓸 수 있게
             self.summarizer = self.summary = None
             self._summary_load_failed = True
             self.b.error.emit(f"요약 모델을 올리지 못해 요약 없이 시작합니다: {e}")
@@ -177,7 +180,7 @@ class App:
             self.cfg, summarizer, self.pipe.clock,
             on_partial=self.b.summary_partial.emit, on_done=self.b.summary_done.emit,
             on_state=self.b.summary_state.emit, on_error=self.b.error.emit,
-            yield_to=self.pipe.summary_should_wait,  # 번역·인식이 도는 동안 요약은 잠시 멈춘다
+            yield_to=self.pipe.summary_should_wait,  # 번역, 인식이 도는 동안 요약은 잠시 멈춘다
         )
 
     def _on_loaded(self) -> None:
@@ -207,11 +210,11 @@ class App:
             self._show_idle()
 
     def _show_idle(self) -> None:
-        """기록 전: 녹음·받아 적기를 하지 않고 '● 기록 시작' 을 기다린다."""
+        """기록 전: 녹음, 받아 적기를 하지 않고 '● 기록 시작' 을 기다린다."""
         dev = self._mt_label()
         self.overlay.set_idle(True)
         self.overlay.clock = None
-        self.overlay.set_status(f"대기 중 · 녹음하지 않음 · 번역 {dev}", "idle")
+        self.overlay.set_status(f"대기 중, 녹음하지 않음, 번역 {dev}", "idle")
         if self.panel.session is None:
             self.panel.set_mode("idle")
         self.panel.set_status(f"준비 완료. 오른쪽 위 '● 기록 시작'({fmt_hotkey(self.cfg.hotkey_pause)})을 누르면 "
@@ -220,7 +223,7 @@ class App:
 
     # ================================================================== 세션
     def _room_mode(self) -> bool:
-        """마이크만 듣는 대면 모드 (회의실·강의실: 노트북 마이크로 여러 사람)."""
+        """마이크만 듣는 대면 모드 (회의실, 강의실: 노트북 마이크로 여러 사람)."""
         return self.cfg.capture_mode == "mic" and not self.args.file
 
     def _source_desc(self) -> str:
@@ -228,29 +231,36 @@ class App:
             return f"파일: {os.path.basename(self.args.file)}"
         name = self.system_source.device_name if self.system_source else ""
         if self._room_mode():
-            raw = " · 원음" if getattr(self.system_source, "raw", False) else ""
-            return "마이크 (대면)" + (f" · {name}" if name else "") + raw
+            raw = ", 원음" if getattr(self.system_source, "raw", False) else ""
+            return "마이크 (대면)" + (f", {name}" if name else "") + raw
         return name
 
-    def start_session(self) -> None:
+    def start_session(self, live_only: bool = False) -> None:
+        """기록을 시작한다. live_only 면 '자막만': 녹음, 요약 없이 실시간으로 받아 적고 번역만 하고,
+        받아 적은 글은 임시 폴더에 두었다가 끝낼 때 지운다 (지난 기록에도 남지 않는다)."""
         if not self.loaded or self.session is not None or self.finishing:
             return
         self.player.stop()
+        self.live_only = live_only
         self.overlay.set_idle(False)
         self.overlay.clock = self.pipe.clock
         self.overlay.paused = False
+        self.overlay.live_only = live_only
         self.first_id = self.pipe.reset_session()
         self.pipe.reset_clock()
-        self.session = Session.new()
-        if self.cfg.record_audio:
+        self.session = Session.new(root=LIVE_DIR if live_only else SESSIONS_DIR)
+        if live_only:
+            self.session.title = "자막만 (저장하지 않음)"
+        if self.cfg.record_audio and not live_only:
             self.recorder = Recorder(self.session.audio_path, self.pipe.clock)
             self.pipe.recorder = self.recorder
-        if self.summary is not None:
+        if self.summary is not None and not live_only:
             self.summary.attach(self.session)
             self.summary.start()
         self.overlay.clear()
         self.overlay.set_names(self.session.speaker_names)
         self.panel.set_session(self.session)
+        self.panel.live_only = live_only
         self.panel.set_mode("live")
         self.panel.set_summary("", busy=False)
         self.panel._summary_at = ""
@@ -263,6 +273,7 @@ class App:
         self.panel.set_paused(False)
         self._refresh_session_action()
         self._set_live_status()
+        self._refresh_engines()
 
     def _apply_inputs(self) -> None:
         """설정대로 입력을 붙인다: PC 소리(또는 대면 모드의 마이크) + 필요하면 내 마이크('나')."""
@@ -312,9 +323,9 @@ class App:
         self.session = None
         self.closing = s
         self.panel.set_mode("ended")
-        self.panel.set_status("기록을 정리하는 중입니다 (남은 인식·번역과 마지막 요약)…")
+        self.panel.set_status("기록을 정리하는 중입니다 (남은 인식, 번역과 마지막 요약)…")
         self.overlay.clock = None
-        self.overlay.set_status("기록 종료 · 정리 중… (남은 번역과 마지막 요약)", "idle")
+        self.overlay.set_status("기록 종료, 정리 중… (남은 번역과 마지막 요약)", "idle")
         for sp in list(self.pipe.sources):
             self.pipe.detach_source(sp)
         self.system_source = None
@@ -355,7 +366,7 @@ class App:
                         t_sum.join(3 if self._quitting else 60)  # 끌 때는 오래 기다리지 않는다 (저장이 먼저)
                     if not self._quitting:
                         worker._abort = False
-                    spoken = any(e.text for e in s.entries.values())  # 받아 적은 말이 없으면 요약·제목을 만들지 않는다
+                    spoken = any(e.text for e in s.entries.values())  # 받아 적은 말이 없으면 요약, 제목을 만들지 않는다
                     if final_summary and not self._quitting and not worker._abort and spoken:
                         worker.session = s
                         worker.run_once(final=True, at=duration)
@@ -404,12 +415,12 @@ class App:
         if self.panel.session is not None:
             self.panel.title.setText(self.panel.session.title)  # 요약으로 붙인 제목
         if self.history_win is not None and self.history_win.isVisible():
-            self.history_win.refresh()  # 열려 있는 지난 기록 목록에도 새 제목·길이를
+            self.history_win.refresh()  # 열려 있는 지난 기록 목록에도 새 제목, 길이를
         self.panel.set_saved(path)
-        self.overlay.set_status(f"저장했습니다 · 노트 창 {fmt_hotkey(self.cfg.hotkey_panel)}", "idle")
+        self.overlay.set_status(f"저장했습니다, 노트 창 {fmt_hotkey(self.cfg.hotkey_panel)}", "idle")
         self.overlay.set_idle(True)
         self._refresh_tray()
-        self.tray.showMessage(APP_NAME, "회의 기록을 저장했습니다. 노트 창에서 요약·메모·녹음을 볼 수 있습니다.",
+        self.tray.showMessage(APP_NAME, "회의 기록을 저장했습니다. 노트 창에서 요약, 메모, 녹음을 볼 수 있습니다.",
                               QSystemTrayIcon.MessageIcon.Information, 4000)
 
     def _set_live_status(self) -> None:
@@ -418,12 +429,12 @@ class App:
         name = self._source_desc()
         mic = " + 마이크" if "me" in self.pipe.sources else ""
         lang = LANGUAGES.get(self.cfg.source_language, self.cfg.source_language).split(" ")[0]
-        mt = " · 번역 멈춤" if self.mt_paused else ""  # 어느 장치로 번역하는지는 노트 창 아래 줄에
-        text = f"듣는 중 · {name}{mic} · {lang}{mt}"
+        mt = ", 번역 멈춤" if self.mt_paused else ""  # 어느 장치로 번역하는지는 노트 창 아래 줄에
+        text = f"{'자막만 (저장하지 않음)' if self.live_only else '듣는 중'}, {name}{mic}, {lang}{mt}"
         # 자막 창 머리줄은 짧게 (앞에 'REC 12:34' 가 붙는다), 노트 창은 자세히
-        short = f"{name}{mic}" + (" · 번역 멈춤" if self.mt_paused else "")
+        short = f"{name}{mic}" + (", 번역 멈춤" if self.mt_paused else "")
         self.overlay.paused = self.paused
-        self.overlay.set_status("일시정지됨 · 다시 시작하려면 ▶ 계속" if self.paused else short,
+        self.overlay.set_status("일시정지됨, 다시 시작하려면 ▶ 계속" if self.paused else short,
                                 "paused" if self.paused else "live")
         self.panel.set_status(text)
         self._refresh_tray()
@@ -447,12 +458,12 @@ class App:
                 self._set_live_status()
         elif not self._silence_warned and now - self._last_sound > self._SILENCE_WARN_S and not self.args.file:
             self._silence_warned = True
-            msg = f"{int(self._SILENCE_WARN_S)}초째 소리가 들어오지 않습니다 · 메뉴 '소리 입력'을 확인하세요"
+            msg = f"{int(self._SILENCE_WARN_S)}초째 소리가 들어오지 않습니다, 메뉴 '소리 입력'을 확인하세요"
             self.overlay.set_status(msg, "warn")
             self.panel.set_status(msg + f" (지금: {self._source_desc() or '기본 입력'})")
 
     def _copy_recent(self, minutes: int) -> None:
-        """최근 N분(0 = 전체)의 원문·번역을 클립보드로 (메신저·문서에 바로 붙여 넣기)."""
+        """최근 N분(0 = 전체)의 원문, 번역을 클립보드로 (메신저, 문서에 바로 붙여 넣기)."""
         s = self.target or self.panel.session
         if s is None:
             self.overlay.toast("복사할 기록이 없습니다", 2)
@@ -474,17 +485,17 @@ class App:
         self.overlay.toast(f"{what} {len(lines)}문장을 복사했습니다", 2.5)
 
     def _refresh_tray(self) -> None:
-        """트레이 아이콘·툴팁: 기록 중 / 일시정지 / 대기 (켜 두기만 하고 녹음하지 않는 때와 구분되게)."""
+        """트레이 아이콘, 툴팁: 기록 중 / 일시정지 / 대기 (켜 두기만 하고 녹음하지 않는 때와 구분되게)."""
         if not hasattr(self, "tray"):
             return
         if self.session is not None:
-            state = "paused" if self.paused else "rec"
+            state = "paused" if self.paused else ("live" if self.live_only else "rec")
         else:
             state = "finishing" if self.finishing else "idle"
         mt = self._mt_label() if self.loaded else "준비 중"
         tip = {"rec": "기록 중", "paused": "일시정지", "finishing": "기록 정리 중 (녹음은 멈춤)",
-               "idle": "대기 (녹음하지 않음)"}[state]
-        self.tray.setToolTip(f"{APP_NAME} · {tip} · 번역 {mt}")
+               "live": "자막만 (녹음, 저장 안 함)", "idle": "대기 (녹음하지 않음)"}[state]
+        self.tray.setToolTip(f"{APP_NAME}, {tip}, 번역 {mt}")
         if state != self._tray_state:
             self._tray_state = state
             icon = {"rec": self.icon_rec, "paused": self.icon_paused, "finishing": self.icon_paused}.get(state,
@@ -518,6 +529,7 @@ class App:
         b.mt_switched.connect(self._on_mt_switched)
         b.mt_failed.connect(self._on_mt_failed)
         self.overlay.start_requested.connect(self.start_session)
+        self.overlay.live_requested.connect(lambda: self.start_session(live_only=True))
         self.overlay.device_requested.connect(lambda: self.m_mt.exec(QCursor.pos()))
         self.overlay.pause_requested.connect(lambda: self.a_pause.toggle() if self.session is not None else None)
         self.overlay.end_requested.connect(self._confirm_end)
@@ -531,6 +543,8 @@ class App:
         p.pause_toggled.connect(lambda v: self.a_pause.setChecked(v))
         p.end_requested.connect(self._confirm_end)
         p.new_requested.connect(self.start_session)
+        p.live_only_requested.connect(lambda: self.start_session(live_only=True))
+        p.restart_requested.connect(self._confirm_restart)
         p.summary_toggled.connect(self._set_summary_enabled)
         p.sound_toggled.connect(lambda on: self.a_sound.setChecked(on))
         p.set_console_menus(self.m_input, self.m_mt, self.m_lang)
@@ -568,7 +582,7 @@ class App:
         if self.session is not None:
             self._set_live_status()
         elif self.finishing:
-            self.overlay.set_status("기록 종료 · 정리 중…", "idle")
+            self.overlay.set_status("기록 종료, 정리 중…", "idle")
         elif self.loaded:
             self._show_idle()
 
@@ -614,11 +628,12 @@ class App:
         s = self.session
         # 그사이 직접 끝냈거나 새 기록을 시작했으면 그 기록은 건드리지 않는다
         QTimer.singleShot(int(self.cfg.min_silence_ms + 1500),
-                          lambda: self.end_session(final_summary=True) if s is not None and self.session is s else None)
+                          lambda: (self.discard_session() if self.live_only else self.end_session(final_summary=True))
+                          if s is not None and self.session is s else None)
 
-    # ================================================================== 요약 켜기/끄기 · 번역 장치
+    # ================================================================== 요약 켜기/끄기, 번역 장치
     def _set_summary_enabled(self, on: bool, announce: bool = True, save: bool = True) -> None:
-        """실시간 요약을 켜거나 끈다. 끄면 요약 모델을 내려 내장 GPU·메모리를 비운다 (기록 중에도)."""
+        """실시간 요약을 켜거나 끈다. 끄면 요약 모델을 내려 내장 GPU, 메모리를 비운다 (기록 중에도)."""
         if save:
             self.cfg.summary_enabled = on
             self.cfg.save()
@@ -723,7 +738,7 @@ class App:
         self._refresh_engines()
 
     def _summary_device(self) -> str:
-        """요약을 돌릴 장치: llama.cpp 로 번역하면 (내장 GPU·외장 GPU) 놀고 있는 NPU, 아니면 설정의 요약 장치."""
+        """요약을 돌릴 장치: llama.cpp 로 번역하면 (내장 GPU, 외장 GPU) 놀고 있는 NPU, 아니면 설정의 요약 장치."""
         if self._mt_is_llama() and (self.cfg.summary_device_fast or "").strip():
             return self.cfg.summary_device_fast.strip()
         return self.cfg.summary_device
@@ -753,7 +768,7 @@ class App:
         nv = self._mt_is_nvidia()
         t = self.pipe.translator
         dev = (getattr(t, "device", None) or self.cfg.mt_device or "").upper()
-        # 외장 GPU 면 고성능, 아니면 (내장 GPU·NPU·CPU 어느 것이든) 절전
+        # 외장 GPU 면 고성능, 아니면 (내장 GPU, NPU, CPU 어느 것이든) 절전
         for a, want in ((self.a_mode_saver, not nv), (self.a_mode_perf, nv)):
             a.blockSignals(True)
             a.setChecked(want)
@@ -775,11 +790,11 @@ class App:
         if self._mt_switching:
             device = "바꾸는 중…"
         elif not self.cfg.mt_enabled:
-            device = f"{mode} · 번역 꺼짐"
+            device = f"{mode} (번역 꺼짐)"
         elif self.cfg.source_language == "ko":
-            device = f"{mode} · 번역 쉼"  # 한국어는 번역하지 않는다 (모델은 그대로 두어 영어로 바꾸면 바로 번역)
+            device = f"{mode} (번역 쉼)"  # 한국어는 번역하지 않는다 (모델은 그대로 두어 영어로 바꾸면 바로 번역)
         else:
-            device = f"{mode} · {'RTX 5070' if nv else self._mt_label()}"
+            device = f"{mode} ({'RTX 5070' if nv else self._mt_label()})"
         korean = self.cfg.source_language == "ko"
         self.panel.set_console(self._input_label(), device, fast=nv and not self._mt_switching and not korean,
                                language=self._language_label())
@@ -788,7 +803,7 @@ class App:
     def _language_label(self, short: bool = False) -> str:
         code = self.cfg.source_language or "auto"
         if code == "ko":
-            return "한국어 회의" if short else "한국어 · 받아 적기만"
+            return "한국어 회의" if short else "한국어 (받아 적기만)"
         if code == "auto":
             return "언어 자동" if short else "자동 감지"
         name = LANGUAGES.get(code, code).split(" ")[0]
@@ -828,8 +843,10 @@ class App:
         sm = ("올리는 중" if self._summary_loading else
               f"Qwen3-8B({where(getattr(summ.llm, 'device', self.cfg.summary_device))})" if summ is not None
               else "꺼짐")
+        if self.live_only:  # 자막만: 요약 모델이 올라가 있어도 쓰지 않는다
+            sm = "안 함 (자막만)"
         stt_dev = getattr(self.pipe.stt, "device", None) or self.cfg.stt_device
-        self.panel.set_engines(f"인식 Whisper({where(stt_dev)})  ·  번역 {mt}  ·  요약 {sm}")
+        self.panel.set_engines(f"인식 Whisper({where(stt_dev)})   번역 {mt}   요약 {sm}")
 
     def _set_mt_device(self, dev: str, couple_summary: bool = True, fallback: bool = False) -> None:
         """번역 장치를 바꾼다 (기록 중에도). couple_summary 면 외장 GPU 로 번역할 때만 내장 GPU 로 요약을 켠다
@@ -897,8 +914,8 @@ class App:
                 self._set_summary_enabled(False, announce=False, save=False)  # 요약 장치가 바뀌면 내렸다 다시 올린다
             # 고성능 모드는 요약을 NPU 에서 켜고, 절전 모드는 끈다 (노트 창에서 언제든 다시 켤 수 있음)
             self._set_summary_enabled(nv, announce=False)
-            sm = f" · 요약: {self._device_name(want)}" if nv else " · 요약 끔"
-        self.overlay.toast(f"{'고성능' if nv else '절전'} 모드 · 번역: {self._device_name(t.device)}{sm}", 3.5)
+            sm = f", 요약: {self._device_name(want)}" if nv else ", 요약 끔"
+        self.overlay.toast(f"{'고성능' if nv else '절전'} 모드, 번역: {self._device_name(t.device)}{sm}", 3.5)
         if self.session is not None:
             self._set_live_status()
         elif self.loaded and not self.finishing:
@@ -912,14 +929,14 @@ class App:
         return {"NPU": "NPU", "CPU": "CPU", "IGPU": "내장 GPU"}.get(d, "내장 GPU" if d.startswith("GPU") else dev)
 
     def _on_mt_failed(self, err: str) -> None:
-        """llama.cpp 번역 엔진(내장·외장 GPU)이 되살려도 계속 실패하면 (그래픽 드라이버 문제 등) NPU 로 바꿔 이어 간다."""
+        """llama.cpp 번역 엔진(내장, 외장 GPU)이 되살려도 계속 실패하면 (그래픽 드라이버 문제 등) NPU 로 바꿔 이어 간다."""
         if self._mt_is_llama() and not self._mt_switching:
             self.tray.showMessage(APP_NAME, f"번역 엔진이 멈춰 NPU 로 바꿉니다.\n{err}",
                                   QSystemTrayIcon.MessageIcon.Warning, 5000)
             self._set_mt_device("NPU", couple_summary=False, fallback=True)
 
     def _set_speaker(self, on: bool, announce: bool = True) -> None:
-        """회의 소리 듣기 켜기/끄기. 끄면 회의 소리는 스피커로 나가지 않고 자막만 (Teams·Zoom 스피커가 CABLE 일 때)."""
+        """회의 소리 듣기 켜기/끄기. 끄면 회의 소리는 스피커로 나가지 않고 자막만 (Teams, Zoom 스피커가 CABLE 일 때)."""
         from .speaker_relay import cable_installed
 
         if on and not cable_installed():
@@ -927,7 +944,7 @@ class App:
             QMessageBox.information(
                 self.panel if self.panel.isVisible() else None, "회의 소리",
                 "가상 오디오 장치(VB-CABLE)가 없어 소리를 켜고 끌 수 없습니다.\n\n"
-                "소리 없이 자막만 보려면 vb-audio.com/Cable 에서 VB-CABLE 을 설치한 뒤, Teams·Zoom 의 스피커를 "
+                "소리 없이 자막만 보려면 vb-audio.com/Cable 에서 VB-CABLE 을 설치한 뒤, Teams, Zoom 의 스피커를 "
                 "'CABLE Input' 으로 한 번 정해 두세요. 그 뒤로는 여기서 소리를 켜고 끕니다.")
             return
         self.cfg.speaker_monitor = on
@@ -938,7 +955,7 @@ class App:
             self.relay.stop()
         self._sync_sound(on)
         if announce:
-            self.overlay.toast("회의 소리 켬 · 이어폰·스피커로 듣습니다" if on else "회의 소리 끔 · 소리 없이 자막만", 2.5)
+            self.overlay.toast("회의 소리 켬 (이어폰이나 스피커로 듣습니다)" if on else "회의 소리 끔 (소리를 내지 않음)", 2.5)
 
     def _sync_sound(self, on: bool) -> None:
         self.a_sound.blockSignals(True)
@@ -954,7 +971,7 @@ class App:
         self.cfg.save()
         self.overlay.toast("즉시 번역: 받아 적는 대로 바로" if on else "문장이 끝나면 번역 (조금 늦지만 더 매끄럽게)", 3)
 
-    # ================================================================== 요약·재생·메모
+    # ================================================================== 요약, 재생, 메모
     def _next_summary_in(self):
         if self.summary is None or self.session is None:
             return None
@@ -1032,7 +1049,7 @@ class App:
         if not playing:
             self.pipe.suppress.difference_update(("other", "room"))
 
-    # ================================================================== 메뉴·트레이·단축키
+    # ================================================================== 메뉴, 트레이, 단축키
     def _act(self, text, slot=None, checkable=False, checked=False, hint=""):
         a = QAction(text + (f"\t{fmt_hotkey(hint)}" if hint else ""), self.qapp)
         a.setCheckable(checkable)
@@ -1049,7 +1066,13 @@ class App:
         self.a_pause = self._act("일시정지", self._set_paused, True, False, cfg.hotkey_pause)
         self.a_session = self._act("● 기록 시작", self._toggle_session)
         self.a_session.setEnabled(False)
+        self.a_live_only = self._act("자막만 보기 (녹음, 저장 안 함)", lambda: self.start_session(live_only=True))
+        self.a_live_only.setEnabled(False)
+        self.a_restart = self._act("새 녹음 (지금 기록은 버리고 새로)", self._confirm_restart)
+        self.a_restart.setEnabled(False)
         m.addAction(self.a_session)  # 맨 위: 기록 시작 / 종료
+        m.addAction(self.a_live_only)
+        m.addAction(self.a_restart)
         m.addAction(self.a_pause)
         m.addSeparator()
         self.a_panel = self._act("노트 창 보이기", self._toggle_panel, hint=cfg.hotkey_panel)
@@ -1065,13 +1088,13 @@ class App:
             m.addAction(a)
         m.addSeparator()
 
-        # 모드 (절전 / 고성능) · 즉시 번역 · 실시간 요약 (기록 중에도 바로 바뀐다)
+        # 모드 (절전 / 고성능), 즉시 번역, 실시간 요약 (기록 중에도 바로 바뀐다)
         from .gpu_llm import NVIDIA, is_nvidia
 
         self.m_mt = m.addMenu("모드")
         g = QActionGroup(self.m_mt)
         self.a_mode_saver = QAction("절전 — 내장 GPU + NPU (요약 끔)", self.m_mt, checkable=True)
-        self.a_mode_saver.setToolTip("외장 GPU 를 쓰지 않습니다. 이 PC 의 내장 GPU·NPU 로 가장 빠르고 정확하게 번역하고, "
+        self.a_mode_saver.setToolTip("외장 GPU 를 쓰지 않습니다. 이 PC 의 내장 GPU, NPU 로 가장 빠르고 정확하게 번역하고, "
                                      "실시간 요약은 끕니다 (노트 창에서 다시 켤 수 있음)")
         self.a_mode_saver.triggered.connect(lambda: self._set_mt_device(self.cfg.mt_device_saver or "IGPU"))
         self.a_mode_perf = QAction("고성능 — 내장 GPU + RTX 5070 + NPU (요약 켬)", self.m_mt, checkable=True)
@@ -1090,8 +1113,8 @@ class App:
         self.m_mt.addAction(self.a_live)
         self.a_summary = self._act("실시간 요약 (노트 창)", self._set_summary_enabled, True, cfg.summary_enabled)
         m.addAction(self.a_summary)
-        self.a_sound = self._act("회의 소리 듣기 (끄면 소리 없이 자막만)", self._set_speaker, True, cfg.speaker_monitor)
-        self.a_sound.setToolTip("Teams·Zoom 스피커를 'CABLE Input' 으로 정해 두면, 여기서 소리를 켜고 끕니다")
+        self.a_sound = self._act("회의 소리 듣기 (끄면 소리를 내지 않음)", self._set_speaker, True, cfg.speaker_monitor)
+        self.a_sound.setToolTip("Teams, Zoom 스피커를 'CABLE Input' 으로 정해 두면, 여기서 소리를 켜고 끕니다")
         m.addAction(self.a_sound)
         m.addSeparator()
 
@@ -1108,7 +1131,7 @@ class App:
             g.addAction(a)
             self.m_lang.addAction(a)
             self._lang_actions[code] = a
-            if code == "ko":  # 자주 쓰는 두 가지(영어·한국어)와 나머지를 나눈다
+            if code == "ko":  # 자주 쓰는 두 가지(영어, 한국어)와 나머지를 나눈다
                 self.m_lang.addSeparator()
 
         self.m_cap = m.addMenu("자막 모양")
@@ -1116,25 +1139,25 @@ class App:
         self._fill_caption_menu()  # 처음 한 번 채워 둔다 (비어 있으면 하위 메뉴 화살표가 안 보임)
         m.addSeparator()
         a_hist = self._act("지난 기록…", self.open_history)
-        a_hist.setToolTip("기록 목록 · 열기 · 이름 바꾸기 · 삭제 · 내용 검색")
+        a_hist.setToolTip("기록 목록, 열기, 이름 바꾸기, 삭제, 내용 검색")
         m.addAction(a_hist)
         m_copy = m.addMenu("최근 내용 복사")
         for label, minutes in (("최근 5분", 5), ("최근 10분", 10), ("최근 30분", 30), ("지금 기록 전체", 0)):
             m_copy.addAction(self._act(label, lambda _=False, n=minutes: self._copy_recent(n)))
         m_exp = m.addMenu("내보내기")
         m_exp.addAction(self._act("회의록 (Markdown)", lambda: self._export("md")))
-        m_exp.addAction(self._act("표 (CSV · 엑셀)", lambda: self._export("csv")))
-        m_exp.addAction(self._act("자막 파일 (SRT · 번역+원문)", lambda: self._export("srt")))
-        m_exp.addAction(self._act("자막 파일 (SRT · 번역만)", lambda: self._export("srt_ko")))
+        m_exp.addAction(self._act("표 (CSV, 엑셀)", lambda: self._export("csv")))
+        m_exp.addAction(self._act("자막 파일 (SRT, 번역+원문)", lambda: self._export("srt")))
+        m_exp.addAction(self._act("자막 파일 (SRT, 번역만)", lambda: self._export("srt_ko")))
         m.addAction(self._act("기록 폴더 열기", self._open_folder))
-        m.addAction(self._act("용어집·설정…", self.open_settings))
+        m.addAction(self._act("용어집, 설정…", self.open_settings))
         m.addSeparator()
         m.addAction(self._act("프로그램 종료", self._quit_app))
         self.menu = m
         self.overlay.menu = m
 
     def _fill_caption_menu(self) -> None:
-        """자막 모양 메뉴: 열 때마다 지금 값으로 다시 만든다 (자막 창 단추·휠로 바뀐 값과 맞추기)."""
+        """자막 모양 메뉴: 열 때마다 지금 값으로 다시 만든다 (자막 창 단추, 휠로 바뀐 값과 맞추기)."""
         m, ov, cfg = self.m_cap, self.overlay, self.cfg
         m.clear()
 
@@ -1166,7 +1189,7 @@ class App:
         choice("굵게", BOLD, cfg.overlay_bold, lambda v: ov.set_style(overlay_bold=v))
         m.addSeparator()
         toggle("지난 문장 흐리게", cfg.overlay_fade, lambda v: ov.set_style(overlay_fade=v))
-        toggle("인식·번역 시간 늘 보이기 (끄면 밀릴 때만)", cfg.overlay_show_stats,
+        toggle("인식, 번역 시간 늘 보이기 (끄면 밀릴 때만)", cfg.overlay_show_stats,
                lambda v: ov.set_style(overlay_show_stats=v))
         toggle("말하는 중인 문장도 보이기 (끄면 문장이 끝나야 나타남)", cfg.overlay_show_partial,
                lambda v: ov.set_style(overlay_show_partial=v))
@@ -1193,7 +1216,7 @@ class App:
         a.triggered.connect(lambda: self._set_capture("system", ""))
         g.addAction(a)
         m.addAction(a)
-        a = QAction("마이크만 (대면 회의·강의실, 여러 사람 구분)", m, checkable=True)
+        a = QAction("마이크만 (대면 회의, 강의실, 여러 사람 구분)", m, checkable=True)
         a.setChecked(self.cfg.capture_mode == "mic")
         a.triggered.connect(lambda: self._set_capture("mic", self.cfg.capture_app))
         g.addAction(a)
@@ -1214,7 +1237,7 @@ class App:
         if apps:
             m.addSeparator()
         for app in apps:
-            label = (f"{app['name']} 소리만" + ("  (꺼져 있음 · 켜지면 연결)" if app.get("off") else "")
+            label = (f"{app['name']} 소리만" + ("  (꺼져 있음, 켜지면 연결)" if app.get("off") else "")
                      + ("  ♪" if app["active"] else ""))
             a = QAction(label, m, checkable=True)
             a.setChecked(self.cfg.capture_mode == "app" and self.cfg.capture_app == app["exe"])
@@ -1267,7 +1290,7 @@ class App:
                                     "아직 목소리로 나눈 사람이 없습니다.\n두 사람 이상이 말하면 자막과 기록에 "
                                     "'화자 1', '화자 2'가 붙고, 여기서 이름을 바꿀 수 있습니다.")
             return
-        items = [f"{person_label(n, s.speaker_names)}  ·  {c}문장" for n, c in people]
+        items = [f"{person_label(n, s.speaker_names)} ({c}문장)" for n, c in people]
         item, ok = QInputDialog.getItem(self.panel if self.panel.isVisible() else None, "화자 이름 정하기",
                                         "이름을 붙일 사람:", items, 0, False)
         if ok:
@@ -1282,7 +1305,7 @@ class App:
             self._set_live_status()
 
     def _sync_language_ui(self) -> None:
-        """메뉴 체크·노트 창 콘솔·자막 창 단추를 지금 회의 언어에 맞춘다 (설정 창에서 바꿔도)."""
+        """메뉴 체크, 노트 창 콘솔, 자막 창 단추를 지금 회의 언어에 맞춘다 (설정 창에서 바꿔도)."""
         a = getattr(self, "_lang_actions", {}).get(self.cfg.source_language)
         if a is not None and not a.isChecked():
             a.setChecked(True)
@@ -1297,10 +1320,10 @@ class App:
             self._set_live_status()
 
     def _set_mt_paused(self, v: bool) -> None:
-        """번역만 잠시 멈춘다: 받아 적기·기록은 계속 (영어를 그대로 들어도 될 때 NPU 를 쉬게)."""
+        """번역만 잠시 멈춘다: 받아 적기, 기록은 계속 (영어를 그대로 들어도 될 때 NPU 를 쉬게)."""
         self.mt_paused = v
         self.pipe.set_mt_paused(v)
-        self.overlay.toast("번역 멈춤 · 원문만 받아 적습니다" if v else "번역 다시 시작", 2.5)
+        self.overlay.toast("번역 멈춤, 원문만 받아 적습니다" if v else "번역 다시 시작", 2.5)
         if self.session is not None:
             self._set_live_status()
 
@@ -1313,21 +1336,103 @@ class App:
     def _confirm_end(self) -> None:
         if self.session is None:
             return
-        r = QMessageBox.question(self.panel if self.panel.isVisible() else None, "기록 종료",
-                                 "기록을 끝내고 마지막 요약을 정리할까요?\n(녹음·메모·요약은 자동 저장됩니다)")
-        if r == QMessageBox.StandardButton.Yes:
+        if self.live_only:  # 자막만: 저장할 것이 없으니 묻지 않고 끝낸다
+            self.discard_session()
+            return
+        box = QMessageBox(self.panel if self.panel.isVisible() else None)
+        box.setWindowTitle("기록 종료")
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setText("기록을 어떻게 끝낼까요?")
+        box.setInformativeText("정리하고 저장: 남은 번역과 마지막 요약까지 만든 뒤 저장 (녹음, 메모 포함)\n"
+                               "요약 없이 저장: 마지막 요약을 건너뛰고 바로 저장\n"
+                               "저장하지 않고 끝내기: 이번 기록(녹음, 글, 메모)을 휴지통으로 옮깁니다")
+        save = box.addButton("정리하고 저장", QMessageBox.ButtonRole.AcceptRole)
+        quick = box.addButton("요약 없이 저장", QMessageBox.ButtonRole.AcceptRole)
+        drop = box.addButton("저장하지 않고 끝내기", QMessageBox.ButtonRole.DestructiveRole)
+        box.addButton("취소", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(save)
+        box.exec()
+        clicked = box.clickedButton()
+        if self.session is None:  # 대화상자를 띄운 사이 (파일 끝 등으로) 이미 끝났으면
+            return
+        if clicked is save:
             self.end_session(final_summary=True)
+        elif clicked is quick:
+            self.end_session(final_summary=False)
+        elif clicked is drop:
+            self.discard_session()
+
+    def _confirm_restart(self) -> None:
+        """'새 녹음': 지금 기록을 저장하지 않고 버린 뒤 바로 새로 기록한다 (버린 기록은 휴지통으로)."""
+        if self.session is None or self.finishing:
+            return
+        if not self.live_only:
+            r = QMessageBox.question(self.panel if self.panel.isVisible() else None, "새 녹음",
+                                     "지금 기록을 저장하지 않고 버린 뒤 바로 새로 기록할까요?\n"
+                                     "(버린 기록은 휴지통으로 옮겨 되살릴 수 있습니다)")
+            if r != QMessageBox.StandardButton.Yes or self.session is None:
+                return
+        self.discard_session(restart=True)
+
+    def discard_session(self, restart: bool = False) -> None:
+        """기록을 저장하지 않고 끝낸다: 남은 번역, 마지막 요약을 하지 않고, 기록 폴더는 휴지통으로
+        (자막만이면 임시 폴더를 지운다). restart 면 같은 방식(기록/자막만)으로 바로 새로 시작한다."""
+        if self.session is None or self.finishing:
+            return
+        s, live = self.session, self.live_only
+        self.session = None
+        self.live_only = False
+        for sp in list(self.pipe.sources):
+            self.pipe.detach_source(sp)
+        self.system_source = None
+        if self.recorder is not None:
+            try:
+                self.recorder.close()
+            except Exception:  # noqa: BLE001
+                pass
+            self.pipe.recorder = None
+            self.recorder = None
+        if self.summary is not None and not live:
+            self.summary.stop(abort=True)
+            self.summary.session = None  # 멈추는 사이 끝난 요약이 지운 폴더에 다시 쓰지 않게
+        self.pipe.reset_session()  # 남은 인식, 번역은 버린다
+        self.player.stop()
+        self.panel.clear_session()
+        self.overlay.clear()
+        self.overlay.clock = None
+        self.overlay.live_only = False
+        if live:
+            shutil.rmtree(s.folder, ignore_errors=True)
+            msg = "자막만 보기를 끝냈습니다 (저장하지 않음)"
+        else:
+            failed = move_to_recycle_bin([s.folder])
+            if failed:
+                self._on_error(f"기록 폴더를 휴지통으로 옮기지 못했습니다: {failed[0][1]} ({s.folder})")
+            msg = "기록을 저장하지 않고 끝냈습니다 (휴지통에서 되살릴 수 있음)"
+            if self.history_win is not None and self.history_win.isVisible():
+                self.history_win.refresh()
+        self._refresh_session_action()
+        self._refresh_engines()
+        if restart:
+            self.start_session(live_only=live)
+            self.overlay.toast("새로 기록합니다" if not live else "자막을 비웠습니다", 2.5)
+        else:
+            self._show_idle()
+            self.overlay.toast(msg, 3.0)
+            self.panel.set_status(msg)
 
     def _refresh_session_action(self) -> None:
         self.a_session.setText("기록 종료" if self.session is not None else "● 기록 시작")
         self._sync_actions()
 
     def _sync_actions(self) -> None:
-        """지금 상태에서 할 수 없는 메뉴는 흐리게 (기록 전 ★·일시정지, 정리 중 새 기록 등)."""
+        """지금 상태에서 할 수 없는 메뉴는 흐리게 (기록 전 ★, 일시정지, 정리 중 새 기록 등)."""
         if not hasattr(self, "a_star"):
             return
         live = self.session is not None
         self.a_session.setEnabled(self.loaded and not self.finishing)
+        self.a_live_only.setEnabled(self.loaded and not self.finishing and not live)
+        self.a_restart.setEnabled(live and not self.finishing)
         self.a_pause.setEnabled(live)
         self.a_star.setEnabled(live)
         self.panel.btn_sum_onoff.setEnabled(not self.finishing and not self._summary_loading)
@@ -1370,7 +1475,7 @@ class App:
 
     def _build_tray(self) -> None:
         self.tray = QSystemTrayIcon(self.icon)
-        self.tray.setToolTip(f"{APP_NAME} · {APP_TAGLINE}")
+        self.tray.setToolTip(f"{APP_NAME}, {APP_TAGLINE}")
         self.tray.setContextMenu(self.menu)
         self.tray.activated.connect(
             lambda r: self._toggle_panel() if r == QSystemTrayIcon.ActivationReason.Trigger else None)
@@ -1408,12 +1513,12 @@ class App:
         elif k == "mtpause" and self.a_mt.isEnabled():
             self.a_mt.toggle()
 
-    # ================================================================== 지난 기록·내보내기·설정
+    # ================================================================== 지난 기록, 내보내기, 설정
     def open_review(self) -> None:
         self.open_history(0)
 
     def open_history(self, tab: int = 0) -> None:
-        """지난 기록 창: 기록 목록(열기·이름 바꾸기·삭제) + 내용 검색."""
+        """지난 기록 창: 기록 목록(열기, 이름 바꾸기, 삭제) + 내용 검색."""
         from .history import HistoryWindow
 
         if self.history_win is None:
@@ -1516,8 +1621,8 @@ class App:
 
         win.summarize_requested.connect(resummarize)
         menu = QMenu(win)  # 지난 기록 창의 ⋯ 단추: 이 기록 내보내기
-        for label, kind in (("회의록 내보내기 (Markdown)", "md"), ("표로 내보내기 (CSV · 엑셀)", "csv"),
-                            ("자막 파일 (SRT · 번역+원문)", "srt"), ("자막 파일 (SRT · 번역만)", "srt_ko")):
+        for label, kind in (("회의록 내보내기 (Markdown)", "md"), ("표로 내보내기 (CSV, 엑셀)", "csv"),
+                            ("자막 파일 (SRT, 번역+원문)", "srt"), ("자막 파일 (SRT, 번역만)", "srt_ko")):
             menu.addAction(label, lambda k=kind: self._export(k, s, win))
         menu.addSeparator()
         menu.addAction("이 기록 폴더 열기", lambda: os.startfile(s.folder))
@@ -1553,7 +1658,7 @@ class App:
             return
         if kind == "md":
             os.startfile(path)
-        else:  # 표·자막 파일은 탐색기에서 골라 쓰도록 폴더를 열고 파일을 선택해 둔다
+        else:  # 표, 자막 파일은 탐색기에서 골라 쓰도록 폴더를 열고 파일을 선택해 둔다
             import subprocess
 
             subprocess.Popen(["explorer", "/select,", str(path)])
@@ -1609,7 +1714,7 @@ class App:
         changed_dev = (old.stt_device, old.summary_device, old.mt_enabled, old.diarize_device) != \
             (self.cfg.stt_device, self.cfg.summary_device, self.cfg.mt_enabled, self.cfg.diarize_device)
         if changed_dev:
-            QMessageBox.information(self.panel, "설정", "인식·요약·사람 구분 장치와 번역 켜기/끄기 변경은 "
+            QMessageBox.information(self.panel, "설정", "인식, 요약, 사람 구분 장치와 번역 켜기/끄기 변경은 "
                                                          "프로그램을 다시 시작하면 적용됩니다.")
 
     # ================================================================== 종료
@@ -1657,7 +1762,9 @@ class App:
         self.hotkeys.stop()
         self.player.stop()
         exit_step("quit: hotkeys, player stopped")
-        if self.session is not None:
+        if self.session is not None and self.live_only:
+            self.discard_session()  # 자막만: 저장하지 않으므로 임시 폴더만 지운다
+        elif self.session is not None:
             self.end_session(final_summary=False)  # 빨리 끝내기: 마지막 요약 없이 저장
         elif self.summary is not None:
             self.summary.stop()
@@ -1687,7 +1794,7 @@ class App:
         exit_step("quit: done")
 
     def _debug_hooks(self) -> None:
-        """자동 테스트용: 자막·노트 창을 주기적으로 이미지로 저장 / 일정 시간 뒤 종료."""
+        """자동 테스트용: 자막, 노트 창을 주기적으로 이미지로 저장 / 일정 시간 뒤 종료."""
         snap_dir = os.environ.get("NPU_CAPTION_SNAPSHOT_DIR")
         if snap_dir:
             os.makedirs(snap_dir, exist_ok=True)
@@ -1703,7 +1810,7 @@ class App:
             self._snap_timer.timeout.connect(snap)
             self._snap_timer.start(int(float(os.environ.get("NPU_CAPTION_SNAPSHOT_EVERY", "5")) * 1000))
         ui_after = os.environ.get("NPU_CAPTION_TEST_UI")
-        if ui_after and snap_dir:  # 지정한 시각에 설정 창·지난 기록 창을 열어 이미지로 저장
+        if ui_after and snap_dir:  # 지정한 시각에 설정 창, 지난 기록 창을 열어 이미지로 저장
             QTimer.singleShot(int(float(ui_after) * 1000), lambda: self._test_ui(snap_dir))
         end_after = os.environ.get("NPU_CAPTION_TEST_END")
         if end_after:  # 지정한 시각에 '기록 종료' (마지막 요약 포함) 흉내
@@ -1717,8 +1824,14 @@ class App:
             QTimer.singleShot(int(float(on) * 1000), lambda: self.a_mt.setChecked(True))
             if off:
                 QTimer.singleShot(int(float(off) * 1000), lambda: self.a_mt.setChecked(False))
+        actions = {  # "초:동작|초:동작" — 단추 누르기 흉내 (대화상자 없이)
+            "start": self.start_session, "live": lambda: self.start_session(live_only=True),
+            "discard": self.discard_session, "restart": lambda: self.discard_session(restart=True),
+            "end": lambda: self.end_session(final_summary=True), "quick": lambda: self.end_session(final_summary=False),
+        }
         for var, apply in (("NPU_CAPTION_TEST_MTDEV", self._set_mt_device),  # "초:장치|초:장치" — 번역 장치 바꾸기
-                           ("NPU_CAPTION_TEST_SUMMARY", lambda v: self._set_summary_enabled(v == "1"))):  # "초:0|초:1"
+                           ("NPU_CAPTION_TEST_SUMMARY", lambda v: self._set_summary_enabled(v == "1")),  # "초:0|초:1"
+                           ("NPU_CAPTION_TEST_ACTIONS", lambda v: actions[v]())):
             for item in (os.environ.get(var) or "").split("|"):
                 sec, _, val = item.partition(":")
                 if sec and val:

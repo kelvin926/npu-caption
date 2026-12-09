@@ -1,7 +1,7 @@
 """Intel 이 미리 변환해 두지 않은 모델을 Hugging Face 원본에서 받아 OpenVINO 형식으로 변환한다.
 
 설정의 모델 이름이 "local/<폴더 이름>" 이면 download_models.py 가 이 스크립트를 부른다.
-변환 도구(torch·transformers·optimum-intel·nncf, 약 1GB)는 앱 가상환경을 건드리지 않도록
+변환 도구(torch, transformers, optimum-intel, nncf, 약 1GB)는 앱 가상환경을 건드리지 않도록
 %USERPROFILE%\\.npu-caption\\convert-venv 에 따로 설치한다. 한 번 변환하면 다시 하지 않는다.
 원본은 Hugging Face 캐시(%USERPROFILE%\\.cache\\huggingface)에 받는다 (7B 는 약 15GB, 변환 뒤 지워도 됨).
 7B 변환에는 메모리가 20GB 안팎 필요하다.
@@ -72,7 +72,7 @@ def convert(name: str) -> Path:
     py = _tools_python()
     runner = CONVERT_VENV / "optimum_export.py"
     runner.write_text(_RUNNER, encoding="utf-8")
-    print(f"[변환] {repo} -> {target} (원본을 받아 변환합니다. 7B 는 받기·변환에 20~40분 걸립니다)", flush=True)
+    print(f"[변환] {repo} -> {target} (원본을 받아 변환합니다. 7B 는 받기, 변환에 20~40분 걸립니다)", flush=True)
     subprocess.check_call([str(py), str(runner), "--model", repo, "--task", "text-generation-with-past",
                            *opts, str(target)])
     if not (target / "openvino_model.xml").exists():
