@@ -120,6 +120,9 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 | 단축키 | 어디서나 (전역) | 이 프로그램 창이 앞에 있을 때 | 이 프로그램 창이 앞에 있을 때 |
 | 회의 소리 켬/끔 (VB-CABLE) | 있음 | 없음 | 없음 |
 
+macOS, Ubuntu 판은 GitHub 의 빌드 기계(macOS Apple Silicon, Ubuntu 24.04)에서 설치부터 받아 적기, 한국어 번역까지 자동으로 확인합니다
+(Ubuntu 는 PC 소리를 받아 적는 것까지). 실제 Mac 에서 화면 녹화 권한으로 회의 소리를 받는 것은 아직 사람이 확인하지 않았습니다.
+
 요약 모델(Qwen3-8B)은 NPU, Intel GPU 가 없으면 받지 않습니다. CPU 로 요약하려면
 `~/.npu-caption/venv/bin/python ~/.npu-caption/program/scripts/download_models.py --all` 로 받은 뒤 메뉴에서 켭니다 (느립니다).
 
