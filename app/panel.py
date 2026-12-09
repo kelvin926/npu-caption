@@ -209,11 +209,24 @@ class ConsoleCell(QToolButton):
         return f"{self._label.text()} {self._value.text()}"
 
 
-def _log_row(t0: float | None, who_html: str, source: str, ko: str, partial: bool = False) -> str:
-    """기록 한 줄: 왼쪽 칸에 시각(누르면 그 자리부터 재생)·화자, 오른쪽에 한국어 번역(주인공)과 원문(작게)."""
+def is_korean(text: str, lang: str = "") -> bool:
+    """한국어 문장인지 (한국어 회의: 번역 없이 원문이 곧 주인공)."""
+    if lang == "ko":
+        return True
+    letters = [c for c in text if c.isalpha()]
+    return bool(letters) and sum("가" <= c <= "힣" for c in letters) / len(letters) > 0.5
+
+
+def _log_row(t0: float | None, who_html: str, source: str, ko: str, partial: bool = False,
+             native: bool = False) -> str:
+    """기록 한 줄: 왼쪽 칸에 시각(누르면 그 자리부터 재생)·화자, 오른쪽에 한국어 번역(주인공)과 원문(작게).
+    native: 한국어로 말한 문장. 번역이 없으니 원문을 번역과 같은 크기·밝기로."""
     when = (f"<a href='t:{t0}' style='color:{MUTED};text-decoration:none;font-family:{MONO};font-size:11px'>"
             f"{fmt_ts(t0)}</a>" if t0 is not None else "")
-    if ko:
+    if native:
+        color = TEXT2 if partial else TEXT
+        body = f"<div style='color:{color};font-size:15px;line-height:120%'>{source}{' …' if partial else ''}</div>"
+    elif ko:
         body = (f"<div style='color:{TEXT};font-size:15px;line-height:120%'>{ko}</div>"
                 f"<div style='color:{MUTED};font-size:12px;margin-top:4px'>{source}</div>")
     else:  # 아직 번역 전 (또는 번역하지 않는 문장): 원문을 조금 크게
@@ -312,7 +325,7 @@ class NotePanel(QWidget):
         self.title.editingFinished.connect(self._title_changed)
         root.addWidget(self.title)
 
-        # ---- 콘솔: 회의 중에 바로 바꾸는 세 가지 (입력 · 회의 소리 · 번역 장치). 표시등은 지금 상태
+        # ---- 콘솔: 회의 중에 바로 바꾸는 네 가지 (입력 · 회의 소리 · 회의 언어 · 번역 장치). 표시등은 지금 상태
         self.console = QWidget()
         self.console.setObjectName("ConsoleBar")
         cl = QHBoxLayout(self.console)
@@ -323,8 +336,10 @@ class NotePanel(QWidget):
         self.btn_sound.clicked.connect(lambda: self.sound_toggled.emit(not self._sound_on))
         self.btn_sound.setToolTip("끔 = 소리 없이 자막만, 켬 = 이어폰·스피커로도 듣기\n"
                                   "(Teams·Zoom 의 스피커를 'CABLE Input' 으로 정해 두었을 때)")
+        self.btn_lang = self._console_button("언어", "영어 → 한국어")
+        self.btn_lang.setToolTip("회의에서 쓰는 말\n영어 = 한국어로 번역해서 보여 줌, 한국어 = 번역 없이 받아 적기만")
         self.btn_device = self._console_button("번역", "NPU")
-        for i, b in enumerate((self.btn_source, self.btn_sound, self.btn_device)):
+        for i, b in enumerate((self.btn_source, self.btn_sound, self.btn_lang, self.btn_device)):
             if i:  # 칸 사이 가는 세로선 (위아래 8px 띄움)
                 div = QWidget()
                 div.setFixedWidth(1)
@@ -477,15 +492,17 @@ class NotePanel(QWidget):
     def _console_button(self, label: str, value: str) -> "ConsoleCell":
         return ConsoleCell(label, value)
 
-    def set_console(self, source: str, device: str, fast: bool = False) -> None:
+    def set_console(self, source: str, device: str, fast: bool = False, language: str | None = None) -> None:
         self.btn_source.set_value(source)
         self.btn_device.set_value(device, OK_GREEN if fast else None)
+        if language is not None:
+            self.btn_lang.set_value(language)
 
-    def set_console_menus(self, source_menu: QMenu | None, device_menu: QMenu | None) -> None:
-        if source_menu is not None:
-            self.btn_source.setMenu(source_menu)
-        if device_menu is not None:
-            self.btn_device.setMenu(device_menu)
+    def set_console_menus(self, source_menu: QMenu | None, device_menu: QMenu | None,
+                          language_menu: QMenu | None = None) -> None:
+        for btn, menu in ((self.btn_source, source_menu), (self.btn_device, device_menu), (self.btn_lang, language_menu)):
+            if menu is not None:
+                btn.setMenu(menu)
 
     def set_sound(self, on: bool) -> None:
         self._sound_on = on
@@ -698,11 +715,12 @@ class NotePanel(QWidget):
                             f"font-weight:600;text-decoration:none'>{who}</a>")
             else:
                 who_html = f"<span style='color:{MUTED};font-size:11px'>{who}</span>"
-            parts.append(_log_row(t0, who_html, mark(text), mark(e.ko) if e.ko else ""))
+            parts.append(_log_row(t0, who_html, mark(text), mark(e.ko) if e.ko else "",
+                                  native=not e.ko and is_korean(text, e.lang)))
         if self._partial is not None and pat is None:
             _, sp, text = self._partial
             parts.append(_log_row(None, f"<span style='color:{ACCENT};font-size:11px'>말하는 중</span>",
-                                  html.escape(text), "", partial=True))
+                                  html.escape(text), "", partial=True, native=is_korean(text)))
         if multi and pat is None:
             parts.insert(0, f"<p style='color:{MUTED};font-size:12px;margin:0 0 12px 0'>목소리로 사람을 나눴습니다. "
                             "'화자' 이름을 누르면 이름을 붙일 수 있습니다</p>")

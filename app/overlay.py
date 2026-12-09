@@ -82,6 +82,7 @@ class CaptionOverlay(QWidget):
     toggled_click_through = Signal(bool)
     start_requested = Signal()  # 기록을 시작하지 않았을 때 가운데 '● 기록 시작' 단추
     device_requested = Signal()  # 머리줄 '번역 장치' 단추 (번역이 밀릴 때 빠른 장치로 바꾸기)
+    language_requested = Signal()  # 머리줄 회의 언어 단추 (영어 ↔ 한국어)
     pause_requested = Signal()  # 머리줄 '일시정지 / 계속'
     end_requested = Signal()  # 머리줄 '■ 종료'
     sound_requested = Signal()  # 머리줄 '소리 켬/끔' (회의 소리를 이어폰·스피커로)
@@ -102,6 +103,7 @@ class CaptionOverlay(QWidget):
         self.device_label = ""  # 머리줄 '번역 장치' 단추 글 (예: "NPU", "5070")
         self.clock = None  # 기록 중이면 세션 시계 (머리줄 'REC 12:34')
         self.sound_on = False  # 회의 소리를 이어폰·스피커로 듣는 중
+        self.lang_label = ""  # 회의 언어 단추 글 (예: 영어→한국어, 한국어)
         self.paused = False
         self._last_sec = -1
         # 마우스를 잠깐 지나가기만 해도 단추가 번쩍이지 않게 0.4초 머물렀을 때만 단추를 보인다
@@ -462,6 +464,8 @@ class CaptionOverlay(QWidget):
             self.device_requested.emit()
         elif key == "sound":
             self.sound_requested.emit()
+        elif key == "lang":
+            self.language_requested.emit()
         elif key == "pause":
             self.pause_requested.emit()
         elif key == "end":
@@ -589,8 +593,10 @@ class CaptionOverlay(QWidget):
         뒤 문장과 함께 번역되므로 조각마다 '…' 줄을 두지 않는다 (자리만 차지해서)."""
         if row.partial and not self.cfg.overlay_show_partial:
             return []  # 미확정 문장 숨기기: 문장이 끝나 확정되면 나타난다
-        if row.korean:  # 한국어 원문은 번역 글꼴로 크게
-            blocks = [(fonts["tgt"], colors["tgt"], row.source)] if row.source else []
+        # 한국어 원문은 번역 글꼴로 크게. 말하는 중인 한국어도 ('번역만' 표시에서 '…' 로 가리지 않게)
+        if row.korean or (row.partial and row.source and _korean(row.source, "")):
+            color = colors["tgt_pending"] if row.partial else colors["tgt"]
+            blocks = [(fonts["tgt"], color, row.source)] if row.source else []
         else:
             blocks = self._foreign_blocks(row, fonts, colors, last)
         if blocks and row.speaker == "me":  # 내 말은 앞에 '나' 를 붙이고 색을 달리한다
@@ -760,6 +766,8 @@ class CaptionOverlay(QWidget):
                        f"듣기를 잠시 멈춥니다 ({fmt_hotkey(self.cfg.hotkey_pause)})")]
         items.append(("sound", "소리 켬" if self.sound_on else "소리 끔",
                       "회의 소리를 이어폰·스피커로 듣기 / 소리 없이 자막만 (Teams·Zoom 스피커가 'CABLE Input' 일 때)"))
+        if self.lang_label:
+            items.append(("lang", self.lang_label, "회의 언어 바꾸기 (영어 = 한국어로 번역, 한국어 = 받아 적기만)"))
         if self.device_label:
             warn = " · 번역이 밀립니다" if self.lag else ""
             items.append(("device", f"번역 {self.device_label}",

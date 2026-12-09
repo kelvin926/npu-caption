@@ -37,11 +37,11 @@ SPEAKER_FILE = "voxceleb_resnet34_LM.onnx"
 SPEAKER_PATH = MODELS_DIR / "wespeaker-voxceleb-resnet34-LM" / SPEAKER_FILE
 
 # 메뉴에 보여 줄 원문 언어 (Whisper 언어 코드 → 표시 이름)
-LANGUAGES = {
+LANGUAGES = {  # 자주 쓰는 순서: 영어 회의가 대부분, 한국어 회의가 그다음
     "en": "영어",
+    "ko": "한국어 (번역 안 함)",
     "ja": "일본어",
     "zh": "중국어",
-    "ko": "한국어 (번역 안 함)",
     "de": "독일어",
     "fr": "프랑스어",
     "es": "스페인어",

@@ -522,6 +522,7 @@ class App:
         self.overlay.pause_requested.connect(lambda: self.a_pause.toggle() if self.session is not None else None)
         self.overlay.end_requested.connect(self._confirm_end)
         self.overlay.sound_requested.connect(lambda: self.a_sound.toggle())
+        self.overlay.language_requested.connect(lambda: self.m_lang.exec(QCursor.pos()))
 
         p = self.panel
         p.play_requested.connect(self.play_at)
@@ -532,7 +533,7 @@ class App:
         p.new_requested.connect(self.start_session)
         p.summary_toggled.connect(self._set_summary_enabled)
         p.sound_toggled.connect(lambda on: self.a_sound.setChecked(on))
-        p.set_console_menus(self.m_input, self.m_mt)
+        p.set_console_menus(self.m_input, self.m_mt, self.m_lang)
         p.history_requested.connect(lambda: self.open_history(0))
         p.names_changed.connect(lambda: self.overlay.set_names(p.session.speaker_names) if p.session else None)
         p.names_changed.connect(lambda: p.session.export_markdown() if p.session and p.mode != "live" else None)
@@ -769,7 +770,22 @@ class App:
         else:
             label = self._mt_label()
             device = "RTX 5070 · 빠름" if nv else (f"{label} · 절전" if label == "NPU" else label)
-        self.panel.set_console(self._input_label(), device, fast=nv and not self._mt_switching)
+        korean = self.cfg.source_language == "ko"
+        if korean and self.cfg.mt_enabled:
+            device = "쉼 · 한국어 회의"  # 한국어는 번역하지 않는다 (모델은 그대로 두어 영어로 바꾸면 바로 번역)
+        self.panel.set_console(self._input_label(), device, fast=nv and not self._mt_switching and not korean,
+                               language=self._language_label())
+        self.overlay.lang_label = self._language_label(short=True)
+
+    def _language_label(self, short: bool = False) -> str:
+        code = self.cfg.source_language or "auto"
+        if code == "ko":
+            return "한국어 회의" if short else "한국어 · 받아 적기만"
+        if code == "auto":
+            return "언어 자동" if short else "자동 감지"
+        name = LANGUAGES.get(code, code).split(" ")[0]
+        target = (self.cfg.target_language or "한국어")
+        return f"{name}→{target}" if short else f"{name} → {target}"
 
     def _input_label(self) -> str:
         if self.args.file:
@@ -1070,12 +1086,17 @@ class App:
         self.m_input.aboutToShow.connect(self._fill_input_menu)
         self.m_lang = m.addMenu("원문 언어")
         g = QActionGroup(self.m_lang)
+        self._lang_actions = {}
         for code, name in LANGUAGES.items():
-            a = QAction(name, self.m_lang, checkable=True)
+            label = name if code in ("ko", "auto") else f"{name} → {cfg.target_language}"
+            a = QAction(label, self.m_lang, checkable=True)
             a.setChecked(code == cfg.source_language)
             a.triggered.connect(lambda _=False, c=code: self._set_language(c))
             g.addAction(a)
             self.m_lang.addAction(a)
+            self._lang_actions[code] = a
+            if code == "ko":  # 자주 쓰는 두 가지(영어·한국어)와 나머지를 나눈다
+                self.m_lang.addSeparator()
 
         self.m_cap = m.addMenu("자막 모양")
         self.m_cap.aboutToShow.connect(self._fill_caption_menu)
@@ -1243,8 +1264,17 @@ class App:
         self.cfg.source_language = code
         self.cfg.save()
         self.pipe.set_language(code)
+        self._sync_language_ui()
         if self.session is not None:
             self._set_live_status()
+
+    def _sync_language_ui(self) -> None:
+        """메뉴 체크·노트 창 콘솔·자막 창 단추를 지금 회의 언어에 맞춘다 (설정 창에서 바꿔도)."""
+        a = getattr(self, "_lang_actions", {}).get(self.cfg.source_language)
+        if a is not None and not a.isChecked():
+            a.setChecked(True)
+        self._refresh_console()
+        self.overlay.update()
 
     def _set_paused(self, v: bool) -> None:
         self.paused = v
@@ -1538,6 +1568,7 @@ class App:
         self.a_mt.setEnabled(self.cfg.mt_enabled)
         if old.source_language != self.cfg.source_language:
             self.pipe.set_language(self.cfg.source_language)
+            self._sync_language_ui()
         if old.panel_always_on_top != self.cfg.panel_always_on_top:
             self.panel.set_always_on_top(self.cfg.panel_always_on_top)
         if self.session is not None and not self.args.file:

@@ -123,6 +123,47 @@ class PanelIdleTest(unittest.TestCase):
         self.assertFalse(p.memo.isReadOnly())
 
 
+class KoreanMeetingTest(unittest.TestCase):
+    """한국어 회의(영어 80%·한국어 20% 중 20%): 번역이 없으니 한국어 원문이 번역과 같은 크기의 주인공."""
+
+    def test_korean_line_is_main_text(self):
+        from app.panel import TEXT, _log_row, is_korean
+
+        self.assertTrue(is_korean("다음 주까지 시나리오 3개를 더 만들겠습니다."))
+        self.assertTrue(is_korean("LiDAR 정확도", "ko"))
+        self.assertFalse(is_korean("We have two different views."))
+        row = _log_row(10.0, "", "질문 있으시면 말씀해 주세요.", "", native=True)
+        self.assertIn(f"color:{TEXT};font-size:15px", row)
+        foreign = _log_row(10.0, "", "Any questions?", "")  # 번역 전 외국어 원문은 작게
+        self.assertNotIn("font-size:15px", foreign)
+
+    def test_console_language_cell_and_menu(self):
+        from PySide6.QtWidgets import QMenu
+
+        from app.panel import NotePanel
+
+        p = NotePanel(None, "idle")
+        self.addCleanup(p.deleteLater)
+        menu = QMenu()
+        p.set_console_menus(None, None, menu)
+        self.assertIs(p.btn_lang.menu(), menu)
+        p.set_console("PC 소리", "쉼 · 한국어 회의", language="한국어 · 받아 적기만")
+        self.assertIn("한국어 · 받아 적기만", p.btn_lang.text())
+
+    def test_overlay_shows_korean_partial_in_target_mode(self):
+        from app.overlay import CaptionOverlay
+
+        cfg = Config()
+        cfg.overlay_mode = "target"  # 번역만: 외국어 미완성 문장은 '…' 지만 한국어는 그대로 보여야 한다
+        o = CaptionOverlay(cfg)
+        self.addCleanup(o.deleteLater)
+        o.on_partial(1, "오늘 실험 결과부터", 0.0)
+        row = o.rows[1]
+        fonts = {"tgt": "T", "src": "S", "src_i": "I"}
+        colors = {"tgt": "c1", "tgt_pending": "c2", "src": "c3", "src_partial": "c4"}
+        self.assertEqual(o._blocks(row, fonts, colors)[0][2], "오늘 실험 결과부터")
+
+
 class OverlayStartButtonTest(unittest.TestCase):
     def test_start_button_only_while_idle(self):
         from app.overlay import CaptionOverlay
