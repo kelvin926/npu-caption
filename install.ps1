@@ -117,4 +117,4 @@ foreach ($lnk in $targets) {
     [NpcShortcut]::Create($lnk, $pyw, '-m app.main', $dest, $ico, '영어 회의를 한국어로 실시간 통역하는 자막 + 회의 노트', $app_id)
     Write-Host "바로가기: $lnk"
 }
-Write-Host "`n완료. 시작 메뉴에서 '$name' 을 찾아 오른쪽 클릭 → '작업 표시줄에 고정' 하면 됩니다."
+Write-Host "`n완료. 시작 메뉴에서 '$name' 바로가기를 찾아 오른쪽 클릭한 뒤 '작업 표시줄에 고정' 을 누르면 됩니다."
