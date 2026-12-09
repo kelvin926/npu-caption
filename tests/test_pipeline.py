@@ -1473,8 +1473,12 @@ class AppCaptureChoiceTest(unittest.TestCase):
         self.assertEqual(c.inner.kind, "프로세스")
         self.assertTrue(c.excludes_self)
 
-    def test_whole_pc_mode_falls_back_to_device_loopback_while_teams_runs(self):
-        self.assertEqual(self._cap("system", "").inner.kind, "기본 루프백")
+    def test_whole_pc_mode_takes_teams_device_while_teams_runs(self):
+        # 새 Teams 는 앱 단위 방식(EXCLUDE)에 소리가 안 잡혀, Teams 가 소리 내는 장치를 통째로 받고 따라간다
+        c = self._cap("system", "")
+        self.assertEqual(c.inner.kind, "장치")
+        self.assertEqual(c._follow_pid, 500)
+        self.assertEqual(c._device, "{cable}")
         del self.running["ms-teams.exe"]
         c = self._cap("system", "")
         self.assertEqual(c.inner.kind, "프로세스")

@@ -24,6 +24,10 @@ PROJECT_CONFIG = PROJECT_DIR / "config.json"
 LOG_DIR = DATA_DIR / "logs"
 
 # 작업 표시줄에서 이 프로그램의 창을 고정한 바로가기와 한 단추로 묶는 이름 (install.ps1 의 바로가기에도 같은 값)
+# 프로그램 이름: 영어 회의에서 오가는 말을 옆에서 한국어로 '귀띔' 해 준다는 뜻 (2026-12-09, 예전 이름 'NPU 실시간 자막').
+# 작업 표시줄 묶음 이름(APP_ID)·저장 위치·QSettings 이름은 예전 그대로 둔다 (고정해 둔 아이콘·창 위치가 이어지게)
+APP_NAME = "귀띔"
+APP_TAGLINE = "영어 회의 실시간 통역 자막"
 APP_ID = "NpuCaption.RealtimeCaption"
 # 이미 실행 중인 프로그램에 "노트 창 보여 줘" / "종료" 를 전하는 통로 이름
 IPC_NAME = "NpuCaption-" + (os.environ.get("USERNAME") or "user")

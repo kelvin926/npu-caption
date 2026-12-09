@@ -14,7 +14,7 @@ from PySide6.QtGui import QAction, QActionGroup, QCursor, QIcon
 from PySide6.QtNetwork import QLocalServer
 from PySide6.QtWidgets import QApplication, QInputDialog, QMenu, QMessageBox, QSystemTrayIcon, QTabWidget
 
-from .config import IPC_NAME, LANGUAGES, SESSIONS_DIR, Config, fmt_hotkey
+from .config import APP_NAME, APP_TAGLINE, IPC_NAME, LANGUAGES, SESSIONS_DIR, Config, fmt_hotkey
 from .glossary import Glossary
 from .hotkeys import GlobalHotkeys
 from .icon import make_qicon
@@ -60,7 +60,7 @@ class App:
         self.cfg = cfg
         self.qapp = QApplication.instance() or QApplication(sys.argv)
         self.qapp.setQuitOnLastWindowClosed(False)
-        self.qapp.setApplicationName("NPU 실시간 자막")
+        self.qapp.setApplicationName(APP_NAME)
         from .panel import MENU_STYLE
 
         self.qapp.setStyleSheet(MENU_STYLE)  # 메뉴·말풍선은 노트 창과 같은 모양
@@ -409,7 +409,7 @@ class App:
         self.overlay.set_status(f"저장했습니다 · 노트 창 {fmt_hotkey(self.cfg.hotkey_panel)}", "idle")
         self.overlay.set_idle(True)
         self._refresh_tray()
-        self.tray.showMessage("NPU 실시간 자막", "회의 기록을 저장했습니다. 노트 창에서 요약·메모·녹음을 볼 수 있습니다.",
+        self.tray.showMessage(APP_NAME, "회의 기록을 저장했습니다. 노트 창에서 요약·메모·녹음을 볼 수 있습니다.",
                               QSystemTrayIcon.MessageIcon.Information, 4000)
 
     def _set_live_status(self) -> None:
@@ -484,7 +484,7 @@ class App:
         mt = self._mt_label() if self.loaded else "준비 중"
         tip = {"rec": "기록 중", "paused": "일시정지", "finishing": "기록 정리 중 (녹음은 멈춤)",
                "idle": "대기 (녹음하지 않음)"}[state]
-        self.tray.setToolTip(f"NPU 실시간 자막 · {tip} · 번역 {mt}")
+        self.tray.setToolTip(f"{APP_NAME} · {tip} · 번역 {mt}")
         if state != self._tray_state:
             self._tray_state = state
             icon = {"rec": self.icon_rec, "paused": self.icon_paused, "finishing": self.icon_paused}.get(state,
@@ -914,7 +914,7 @@ class App:
     def _on_mt_failed(self, err: str) -> None:
         """llama.cpp 번역 엔진(내장·외장 GPU)이 되살려도 계속 실패하면 (그래픽 드라이버 문제 등) NPU 로 바꿔 이어 간다."""
         if self._mt_is_llama() and not self._mt_switching:
-            self.tray.showMessage("NPU 실시간 자막", f"번역 엔진이 멈춰 NPU 로 바꿉니다.\n{err}",
+            self.tray.showMessage(APP_NAME, f"번역 엔진이 멈춰 NPU 로 바꿉니다.\n{err}",
                                   QSystemTrayIcon.MessageIcon.Warning, 5000)
             self._set_mt_device("NPU", couple_summary=False, fallback=True)
 
@@ -1370,7 +1370,7 @@ class App:
 
     def _build_tray(self) -> None:
         self.tray = QSystemTrayIcon(self.icon)
-        self.tray.setToolTip("NPU 실시간 자막")
+        self.tray.setToolTip(f"{APP_NAME} · {APP_TAGLINE}")
         self.tray.setContextMenu(self.menu)
         self.tray.activated.connect(
             lambda r: self._toggle_panel() if r == QSystemTrayIcon.ActivationReason.Trigger else None)

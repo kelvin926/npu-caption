@@ -8,7 +8,7 @@ from PySide6.QtWidgets import (
     QPlainTextEdit, QPushButton, QRadioButton, QSizePolicy, QSpinBox, QTabWidget, QVBoxLayout, QWidget,
 )
 
-from .config import LANGUAGES, Config
+from .config import APP_NAME, LANGUAGES, Config
 from .overlay import BG_COLORS, BOLD, MODES, OUTLINES, TEXT_COLORS
 from .glossary import Glossary
 from .panel import ACCENT, BG, STYLE
@@ -25,7 +25,7 @@ MT_DEVICE_NAMES = {**DEVICE_NAMES, "NPU": "NPU · A.X (절전)", "GPU.0": "내�
 class SettingsDialog(QDialog):
     def __init__(self, cfg: Config, glossary: Glossary, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("설정 — NPU 실시간 자막")
+        self.setWindowTitle(f"설정 — {APP_NAME}")
         self.setStyleSheet(STYLE + f"QDialog {{ background: {BG}; }} "
                            f"QCheckBox::indicator:checked, QRadioButton::indicator:checked {{ background: {ACCENT}; "
                            f"border: 1px solid {ACCENT}; border-radius: 3px; }}")

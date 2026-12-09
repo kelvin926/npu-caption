@@ -11,7 +11,7 @@ import sys
 import threading
 import time
 
-from .config import Config
+from .config import APP_NAME, Config
 from .proc import hard_exit
 
 
@@ -233,7 +233,7 @@ def _startup_failed() -> None:
 
         ctypes.windll.user32.MessageBoxW(
             None, f"시작하지 못했습니다.\n자세한 내용: {LOG_DIR / 'app.log'}\n\n"
-            "run.bat 으로 실행하면 콘솔에서 오류를 볼 수 있습니다.", "NPU 실시간 자막", 0x10)
+            "run.bat 으로 실행하면 콘솔에서 오류를 볼 수 있습니다.", APP_NAME, 0x10)
 
 
 def main(argv=None) -> int:
@@ -249,7 +249,7 @@ def main(argv=None) -> int:
         # 작업 표시줄 아이콘을 다시 누른 경우 등: 새로 띄우지 않고 실행 중인 쪽의 노트 창을 보여 준다
         if _tell_running("quit" if args.quit else "show") or args.quit:
             return 0
-        QMessageBox.information(None, "NPU 실시간 자막",
+        QMessageBox.information(None, APP_NAME,
                                 "이미 실행 중입니다. 작업 표시줄 오른쪽의 파란 '자' 아이콘을 눌러 보세요.")
         return 0
     if args.quit:

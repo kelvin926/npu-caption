@@ -23,7 +23,7 @@ from PySide6.QtWidgets import (
     QMessageBox, QPushButton, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
 )
 
-from .config import SESSIONS_DIR
+from .config import APP_NAME, SESSIONS_DIR
 from .panel import ACCENT, BG, CARD, LINE, MUTED, RAISED, STYLE, TEXT, TEXT2
 from .session import Session, fmt_ts, move_to_recycle_bin
 
@@ -127,7 +127,7 @@ class HistoryWindow(QWidget):
         super().__init__(parent)
         self.setObjectName("NotePanel")
         self.setStyleSheet(_STYLE)
-        self.setWindowTitle("지난 기록 — NPU 실시간 자막")
+        self.setWindowTitle(f"지난 기록 — {APP_NAME}")
         self.settings = QSettings("NpuCaption", "History")
         # 바깥(컨트롤러)이 정해 주는 것: 지울 수 없는 이유("" 이면 지워도 됨), 지우기 전에 열린 창·재생 정리
         self.why_keep: Callable[[Path], str] = lambda f: ""

@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
     QTextBrowser, QToolButton, QVBoxLayout, QWidget,
 )
 
+from .config import APP_NAME
 from .memo_edit import MemoEdit
 from .session import Session, fmt_ts, person_color, person_label
 
@@ -259,7 +260,7 @@ class NotePanel(QWidget):
         self.settings = QSettings("NpuCaption", "Panel")
         self.setObjectName("NotePanel")
         self.setStyleSheet(STYLE)
-        self.setWindowTitle("NPU 노트")
+        self.setWindowTitle(f"{APP_NAME} 노트")
         self._dirty_transcript = True
         self._recent_dirty = False
         self._summary_text = session.summary if session else ""
@@ -556,7 +557,7 @@ class NotePanel(QWidget):
         self._update_sum_onoff_visible()
         if mode == "review" and self.session is not None:
             s = self.session
-            self.setWindowTitle(f"NPU 노트 — {s.title} (지난 기록)")
+            self.setWindowTitle(f"{APP_NAME} 노트 — {s.title} (지난 기록)")
             self.clock_label.setText(f"길이 {fmt_ts(s.duration)}")
             day = "월화수목금토일"[s.started.weekday()]
             self.status.setText(f"{s.started:%Y-%m-%d} ({day}) {s.started:%H:%M} · 길이 {fmt_ts(s.duration)}"
@@ -564,7 +565,7 @@ class NotePanel(QWidget):
         elif mode == "ended":
             self.status.setText("기록이 끝났습니다. 타임스탬프를 누르면 녹음을 들을 수 있습니다.")
         elif mode == "idle":
-            self.setWindowTitle("NPU 노트")
+            self.setWindowTitle(f"{APP_NAME} 노트")
             self.clock_label.setText("00:00")
             self.title.setPlaceholderText("기록을 시작하면 제목이 생깁니다")
         # 기록 전에는 메모를 받을 곳이 없다 (쓴 글이 사라지지 않게 잠근다)

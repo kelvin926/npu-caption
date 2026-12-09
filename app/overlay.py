@@ -22,7 +22,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QMenu, QToolTip, QWidget
 
-from .config import Config, fmt_hotkey
+from .config import APP_NAME, Config, fmt_hotkey
 from .session import person_color, person_label
 
 MAX_ROWS = 500  # 화면 기록 (넘치면 오래된 것부터 지운다. 노트 창의 '전체 기록' 에는 모두 남는다)
@@ -128,7 +128,7 @@ class CaptionOverlay(QWidget):
         self.names: dict[str, str] = {}  # 화자 이름 (노트 창에서 붙인 것)
         self._people: set[int] = set()  # 이번 기록에서 나온 사람들 (두 사람 이상이면 이름표를 단다)
 
-        self.setWindowTitle("NPU 실시간 자막")
+        self.setWindowTitle(f"{APP_NAME} 자막")
         flags = Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool
         if cfg.overlay_on_top:
             flags |= Qt.WindowType.WindowStaysOnTopHint

@@ -10,7 +10,8 @@ $py = Join-Path $home_dir 'venv\Scripts\python.exe'
 $pyw = Join-Path $home_dir 'venv\Scripts\pythonw.exe'
 if (-not (Test-Path $pyw)) { throw "먼저 setup.ps1 을 실행해 설치하세요. ($pyw 없음)" }
 
-$name = 'NPU 실시간 자막'
+$name = '귀띔'   # app/config.py 의 APP_NAME (예전 이름 'NPU 실시간 자막')
+$old_names = @('NPU 실시간 자막')
 $app_id = 'NpuCaption.RealtimeCaption'   # app/config.py 의 APP_ID 와 같아야 작업 표시줄에서 한 단추로 묶인다
 $dest = Join-Path $home_dir 'program'
 $src = (Resolve-Path $PSScriptRoot).Path
@@ -103,10 +104,17 @@ public static class NpcShortcut {
 }
 '@
 
+# 예전 이름의 바로가기는 지운다 (이 스크립트가 만든 것만: 시작 메뉴·바탕화면)
+foreach ($old in $old_names) {
+    foreach ($folder in 'Programs', 'Desktop') {
+        $old_lnk = Join-Path ([Environment]::GetFolderPath($folder)) "$old.lnk"
+        if (Test-Path $old_lnk) { Remove-Item $old_lnk -Force; Write-Host "예전 바로가기 정리: $old_lnk" }
+    }
+}
 $targets = @(Join-Path ([Environment]::GetFolderPath('Programs')) "$name.lnk")
 if ($Desktop) { $targets += Join-Path ([Environment]::GetFolderPath('Desktop')) "$name.lnk" }
 foreach ($lnk in $targets) {
-    [NpcShortcut]::Create($lnk, $pyw, '-m app.main', $dest, $ico, 'NPU 실시간 번역 자막 + 회의 노트', $app_id)
+    [NpcShortcut]::Create($lnk, $pyw, '-m app.main', $dest, $ico, '영어 회의를 한국어로 귀띔해 주는 실시간 통역 자막 + 회의 노트', $app_id)
     Write-Host "바로가기: $lnk"
 }
 Write-Host "`n완료. 시작 메뉴에서 '$name' 을 찾아 오른쪽 클릭 → '작업 표시줄에 고정' 하면 됩니다."

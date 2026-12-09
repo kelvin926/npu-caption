@@ -245,6 +245,11 @@ class _EventCapture:
         self._error: Exception | None = None
         self._t: threading.Thread | None = None
 
+    @property
+    def alive(self) -> bool:
+        """받는 중인가. 장치가 사라지면(이어폰 연결·해제로 장치가 바뀌는 등) 읽기가 오류로 끝나 False 가 된다."""
+        return self._t is not None and self._t.is_alive() and self._error is None
+
     def _open(self) -> tuple[IAudioClient, int, int]:
         raise NotImplementedError
 
