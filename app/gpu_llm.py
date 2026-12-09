@@ -371,8 +371,10 @@ class GpuLLM:
 
     def _generate(self, body: str, on_partial, should_stop) -> str:
         acc: list[str] = []
-        # 한 문장 번역은 1초도 안 걸린다: 엔진이 멈춰(죽지 않고) 있으면 오래 붙잡지 말고 실패로 보고 NPU 로 넘어가게
-        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=15)
+        # GPU 에서 한 문장 번역은 1초도 안 걸린다: 엔진이 멈춰(죽지 않고) 있으면 오래 붙잡지 말고 실패로 보고 넘어가게.
+        # CPU 는 코어가 적고 받아 적기와 나눠 쓰면 문장을 읽는 데만 10초 넘게 걸리기도 해서 넉넉히
+        # (2026-12-09 GitHub 의 macOS 기계, 3코어: 141 토큰을 읽는 데 13.5초)
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=15 if self.fast else 90)
         try:
             conn.request("POST", "/completion", body, {"Content-Type": "application/json"})
             resp = conn.getresponse()
