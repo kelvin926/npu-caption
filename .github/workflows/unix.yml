@@ -3,13 +3,18 @@ name: macOS, Ubuntu 설치 시험
 
 on:
   workflow_dispatch:
+    inputs:
+      only:
+        description: "시험할 OS (all, linux, mac)"
+        default: all
 
 jobs:
   test:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-14]
+        # macos-latest: Apple Silicon (arm64)
+        os: ${{ fromJSON(inputs.only == 'mac' && '["macos-latest"]' || inputs.only == 'linux' && '["ubuntu-24.04"]' || '["ubuntu-24.04", "macos-latest"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     env:
