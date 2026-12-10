@@ -624,7 +624,14 @@ class Summarizer:
         self.cfg = cfg
         self.glossary = glossary
         self.device = device or cfg.summary_device
-        self.llm = get_llm(cfg.summary_model, self.device, 4096)
+        from .cloud import is_cloud
+
+        if is_cloud(self.device):  # 클라우드 API
+            from .cloud import CloudLLM
+
+            self.llm = CloudLLM(cfg, "summary")
+        else:
+            self.llm = get_llm(cfg.summary_model, self.device, 4096)
 
     def summarize(
         self,

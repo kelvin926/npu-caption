@@ -1,12 +1,14 @@
-"""설정 창: 일반, 소리 입력, 자막, 장치, 용어집."""
+"""설정 창: 일반, 소리 입력, 자막, 장치, 클라우드 API, 용어집."""
 from __future__ import annotations
 
 import copy
 import sys
 
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
-    QAbstractSpinBox, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout, QLabel,
-    QPlainTextEdit, QPushButton, QRadioButton, QSizePolicy, QSpinBox, QTabWidget, QVBoxLayout, QWidget,
+    QAbstractSpinBox, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QGridLayout,
+    QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPlainTextEdit, QPushButton, QRadioButton, QSizePolicy, QSpinBox,
+    QTabWidget, QVBoxLayout, QWidget,
 )
 
 from .config import APP_NAME, APP_VERSION, LANGUAGES, Config
@@ -14,12 +16,16 @@ from .overlay import BG_COLORS, BOLD, MODES, OUTLINES, TEXT_COLORS
 from .glossary import Glossary
 from .panel import ACCENT, BG, STYLE
 
-DEVICES = ["NPU", "GPU.0", "CPU"] + (["METAL"] if sys.platform == "darwin" else [])
-# 번역: IGPU, NVIDIA(외장), CPU_LLAMA = llama.cpp 로 Gemma 4 E4B (app/gpu_llm.py), NPU, GPU.0, CPU = OpenVINO 로 A.X 4.0 Light
-MT_DEVICES = ["IGPU", "NPU", "NVIDIA", "CPU_LLAMA", "GPU.0", "CPU"]
+# 받아 적기: OpenVINO (NPU, GPU.0, CPU), macOS 는 Metal, 그리고 클라우드 API
+DEVICES = ["NPU", "GPU.0", "CPU"] + (["METAL"] if sys.platform == "darwin" else []) + ["CLOUD"]
+SUMMARY_DEVICES = ["NPU", "GPU.0", "CPU", "CLOUD"]
+DIARIZE_DEVICES = ["GPU.0", "CPU", "NPU"]  # 사람 구분은 OpenVINO 로만 (Metal, 클라우드는 없음)
+# 번역: IGPU, NVIDIA(외장), CPU_LLAMA = llama.cpp 로 Gemma 4 E4B (app/gpu_llm.py), NPU, GPU.0, CPU = OpenVINO 로 A.X 4.0 Light,
+# CLOUD = 클라우드 API (app/cloud.py)
+MT_DEVICES = ["IGPU", "NPU", "NVIDIA", "CPU_LLAMA", "GPU.0", "CPU", "CLOUD"]
 DEVICE_NAMES = {"NPU": "NPU (전력 적게)", "GPU.0": "내장 GPU (GPU.0)", "NVIDIA": "외장 GPU (빠름, 번역만)",
                 "CPU": "CPU (느림)", "IGPU": "내장 GPU, Gemma 4 (기본, 번역만)", "CPU_LLAMA": "CPU, Gemma 4 (GPU 가 없을 때)",
-                "METAL": "Apple GPU (Metal, 받아 적기만)"}
+                "METAL": "Apple GPU (Metal, 받아 적기만)", "CLOUD": "클라우드 API (설정의 클라우드 API 탭)"}
 MT_DEVICE_NAMES = {**DEVICE_NAMES, "NPU": "NPU, A.X (절전)", "GPU.0": "내장 GPU, A.X (OpenVINO)",
                    "NVIDIA": "외장 GPU, Gemma 4 (빠름)", "CPU": "CPU, A.X (OpenVINO)"}
 
@@ -255,8 +261,8 @@ class SettingsDialog(QDialog):
         f = QFormLayout(w)
         self.dev_stt = self._dev_combo(cfg.stt_device)
         self.dev_mt = self._dev_combo(cfg.mt_device, MT_DEVICES, MT_DEVICE_NAMES)
-        self.dev_sum = self._dev_combo(cfg.summary_device)
-        self.dev_dia = self._dev_combo(cfg.diarize_device)
+        self.dev_sum = self._dev_combo(cfg.summary_device, SUMMARY_DEVICES)
+        self.dev_dia = self._dev_combo(cfg.diarize_device, DIARIZE_DEVICES)
         f.addRow("음성 인식", self.dev_stt)
         f.addRow("번역", self.dev_mt)
         f.addRow("요약", self.dev_sum)
@@ -270,6 +276,9 @@ class SettingsDialog(QDialog):
         note.setWordWrap(True)
         f.addRow(note)
         tabs.addTab(w, "장치")
+
+        # ---- 클라우드 API
+        tabs.addTab(self._cloud_tab(cfg), "클라우드 API")
 
         # ---- 용어집
         w = QWidget()
@@ -304,6 +313,212 @@ class SettingsDialog(QDialog):
         bb.accepted.connect(self.accept)
         bb.rejected.connect(self.reject)
         lay.addWidget(bb)
+
+
+    # ------------------------------------------------------------------ 클라우드 API 탭
+    _TASKS = (("stt", "받아 적기"), ("mt", "번역"), ("summary", "요약"))
+
+    def _cloud_tab(self, cfg: Config) -> QWidget:
+        from .cloud import KEY_PAGES, PROVIDER_NAMES, PROVIDERS, STT_PROVIDERS, key_source, get_key, mask
+
+        self._consented = False
+        w = QWidget()
+        v = QVBoxLayout(w)
+        intro = QLabel("하드웨어가 모자라면 일부 작업만 클라우드 API 로 맡길 수 있습니다. 빠르고 정확하지만 요금이 들고, "
+                       "맡긴 작업의 글(번역, 요약)이나 소리(받아 적기)가 그 회사로 나갑니다. "
+                       "맡기지 않은 작업은 지금처럼 이 컴퓨터 안에서만 합니다.")
+        intro.setObjectName("Muted")
+        intro.setWordWrap(True)
+        v.addWidget(intro)
+
+        keys = QGridLayout()
+        keys.setColumnStretch(1, 1)
+        keys.addWidget(QLabel("<b>API 키</b> (OS 의 비밀 보관함에 저장)"), 0, 0, 1, 4)
+        self.key_edits: dict[str, QLineEdit] = {}
+        for row, p in enumerate(PROVIDERS, start=1):
+            edit = QLineEdit()
+            edit.setEchoMode(QLineEdit.EchoMode.Password)
+            src = key_source(p)
+            edit.setPlaceholderText({"saved": f"저장됨 {mask(get_key(p))} (바꾸려면 새 키를 넣으세요)",
+                                     "env": "환경 변수의 키를 씁니다"}.get(src, "키를 붙여 넣으세요"))
+            test = QPushButton("확인")
+            test.clicked.connect(lambda _=False, prov=p: self._test_key(prov))
+            link = QLabel(f"<a href='{KEY_PAGES[p]}' style='color:{ACCENT}'>키 받기</a>")
+            link.setOpenExternalLinks(True)
+            keys.addWidget(QLabel(PROVIDER_NAMES[p]), row, 0)
+            keys.addWidget(edit, row, 1)
+            keys.addWidget(test, row, 2)
+            keys.addWidget(link, row, 3)
+            self.key_edits[p] = edit
+        v.addLayout(keys)
+
+        grid = QGridLayout()
+        grid.setColumnStretch(2, 1)
+        grid.addWidget(QLabel("<b>API 로 맡길 작업</b>"), 0, 0, 1, 4)
+        self.cloud_use: dict[str, QCheckBox] = {}
+        self.cloud_provider: dict[str, QComboBox] = {}
+        self.cloud_model: dict[str, QComboBox] = {}
+        combos = {"stt": self.dev_stt, "mt": self.dev_mt, "summary": self.dev_sum}
+        self._before_cloud = {t: (c.currentData() if c.currentData() != "CLOUD" else None) for t, c in combos.items()}
+        for row, (task, name) in enumerate(self._TASKS, start=1):
+            use = QCheckBox(name)
+            use.setChecked(combos[task].currentData() == "CLOUD")
+            prov = QComboBox()
+            for p in (STT_PROVIDERS if task == "stt" else PROVIDERS):
+                prov.addItem(PROVIDERS[p], p)
+            cur = getattr(cfg, f"cloud_{task}_provider", "")
+            prov.setCurrentIndex(max(0, prov.findData(cur)))
+            model = QComboBox()
+            model.setEditable(True)
+            load = QPushButton("목록")
+            load.setToolTip("이 키로 쓸 수 있는 모델을 그 회사에서 불러옵니다")
+            self.cloud_use[task], self.cloud_provider[task], self.cloud_model[task] = use, prov, model
+            self._fill_models(task, getattr(cfg, f"cloud_{task}_model", ""))
+            prov.currentIndexChanged.connect(lambda _=0, t=task: self._fill_models(t, ""))
+            load.clicked.connect(lambda _=False, t=task: self._load_models(t))
+            use.toggled.connect(lambda on, t=task: self._use_cloud(t, on))
+            combos[task].currentIndexChanged.connect(lambda _=0, t=task: self._sync_use(t))
+            grid.addWidget(use, row, 0)
+            grid.addWidget(prov, row, 1)
+            grid.addWidget(model, row, 2)
+            grid.addWidget(load, row, 3)
+        v.addLayout(grid)
+        note = QLabel("받아 적기는 OpenAI, Gemini 만 됩니다 (Claude 는 소리를 받지 않음). 번역은 짧은 문장을 바로 보내고 "
+                      "써지는 대로 자막에 띄웁니다. 모델을 비우거나 그대로 두면 그 회사의 권장 모델을 씁니다.")
+        note.setObjectName("Muted")
+        note.setWordWrap(True)
+        v.addWidget(note)
+        self.cloud_previews = QCheckBox("말하는 도중에도 미리 번역 (자막이 더 빨리 뜨지만 요청이 몇 배로 늘어 요금이 커집니다)")
+        self.cloud_previews.setChecked(cfg.cloud_previews)
+        v.addWidget(self.cloud_previews)
+        self.cloud_status = QLabel("")
+        self.cloud_status.setObjectName("Muted")
+        self.cloud_status.setWordWrap(True)
+        v.addWidget(self.cloud_status)
+        v.addSpacing(8)
+        self.update_check = QCheckBox("켤 때 GitHub 에서 새 판이 나왔는지 확인")
+        self.update_check.setChecked(cfg.update_check)
+        v.addWidget(self.update_check)
+        v.addStretch(1)
+        return w
+
+    def _fill_models(self, task: str, current: str) -> None:
+        from .cloud import DEFAULT_MODELS, MODEL_CHOICES, STT_MODEL_CHOICES
+
+        prov = self.cloud_provider[task].currentData()
+        box = self.cloud_model[task]
+        box.clear()
+        choices = (STT_MODEL_CHOICES if task == "stt" else MODEL_CHOICES).get(prov, [])
+        for m in choices:
+            box.addItem(m)
+        want = current or DEFAULT_MODELS.get((prov, task), "")
+        if want and box.findText(want) < 0:
+            box.addItem(want)
+        box.setCurrentText(want)
+
+    def _typed_key(self, provider: str) -> str:
+        from .cloud import get_key
+
+        return self.key_edits[provider].text().strip() or get_key(provider)
+
+    def _test_key(self, provider: str) -> None:
+        from .cloud import PROVIDERS, list_models
+
+        key = self._typed_key(provider)
+        if not key:
+            self.cloud_status.setText(f"{PROVIDERS[provider]}: 키가 없습니다")
+            return
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            n = len(list_models(provider, key))
+            self.cloud_status.setText(f"{PROVIDERS[provider]}: 연결됨 (쓸 수 있는 모델 {n}개)")
+        except Exception as e:  # noqa: BLE001
+            self.cloud_status.setText(f"{PROVIDERS[provider]}: 연결하지 못했습니다 ({str(e)[:160]})")
+        finally:
+            QApplication.restoreOverrideCursor()
+
+    def _load_models(self, task: str) -> None:
+        from .cloud import PROVIDERS, list_models
+
+        prov = self.cloud_provider[task].currentData()
+        key = self._typed_key(prov)
+        if not key:
+            self.cloud_status.setText(f"{PROVIDERS[prov]}: 키를 먼저 넣으세요")
+            return
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            models = list_models(prov, key)
+        except Exception as e:  # noqa: BLE001
+            self.cloud_status.setText(f"{PROVIDERS[prov]}: 목록을 불러오지 못했습니다 ({str(e)[:160]})")
+            return
+        finally:
+            QApplication.restoreOverrideCursor()
+        if task == "stt":
+            models = [m for m in models if "transcribe" in m or "whisper" in m or m.startswith("gemini")] or models
+        box = self.cloud_model[task]
+        current = box.currentText()
+        box.clear()
+        box.addItems(models)
+        box.setCurrentText(current if current in models or not models else current)
+        self.cloud_status.setText(f"{PROVIDERS[prov]}: 모델 {len(models)}개를 불러왔습니다")
+
+    def _device_combo(self, task: str) -> QComboBox:
+        return {"stt": self.dev_stt, "mt": self.dev_mt, "summary": self.dev_sum}[task]
+
+    def _use_cloud(self, task: str, on: bool) -> None:
+        """'API 로 맡길 작업' 을 켜고 끄면 장치 탭의 값도 같이 (클라우드 API <-> 예전 장치)."""
+        combo = self._device_combo(task)
+        if on:
+            if combo.currentData() != "CLOUD":
+                self._before_cloud[task] = combo.currentData()
+            combo.setCurrentIndex(combo.findData("CLOUD"))
+        elif combo.currentData() == "CLOUD":
+            back = self._before_cloud.get(task) or ("CPU_LLAMA" if task == "mt" else "CPU")
+            if combo.findData(back) < 0:
+                combo.addItem(back, back)
+            combo.setCurrentIndex(combo.findData(back))
+
+    def _sync_use(self, task: str) -> None:
+        box = self.cloud_use[task]
+        want = self._device_combo(task).currentData() == "CLOUD"
+        if box.isChecked() != want:
+            box.blockSignals(True)
+            box.setChecked(want)
+            box.blockSignals(False)
+
+    def accept(self) -> None:  # noqa: D102
+        from .cloud import PROVIDERS, get_key, set_key
+
+        # 넣은 키는 OS 비밀 보관함에 (설정 파일에는 적지 않는다)
+        for p, edit in self.key_edits.items():
+            key = edit.text().strip()
+            if key:
+                try:
+                    set_key(p, key)
+                except RuntimeError as e:
+                    QMessageBox.warning(self, "API 키", str(e))
+                    return
+        used = [t for t, _ in self._TASKS if self._device_combo(t).currentData() == "CLOUD"]
+        if used:
+            missing = sorted({PROVIDERS[self.cloud_provider[t].currentData()] for t in used
+                              if not get_key(self.cloud_provider[t].currentData())})
+            if missing:
+                QMessageBox.warning(self, "클라우드 API", f"{', '.join(missing)} API 키가 없습니다. 키를 넣거나 그 작업을 끄세요.")
+                return
+            if not self.cfg.cloud_consent and not self._consented:
+                names = dict(self._TASKS)
+                lines = "\n".join(
+                    f"- {names[t]}: {'말소리' if t == 'stt' else '받아 적은 글'} 을(를) "
+                    f"{PROVIDERS[self.cloud_provider[t].currentData()]} 로 보냅니다" for t in used)
+                ok = QMessageBox.question(
+                    self, "클라우드 API",
+                    f"다음 작업은 이 컴퓨터 밖, 그 회사의 서버에서 처리합니다.\n\n{lines}\n\n"
+                    "회의 내용이 그 회사로 나가고, 쓴 만큼 그 회사의 요금이 듭니다. 회사의 데이터 정책을 확인하세요. "
+                    "계속할까요?")
+                if ok != QMessageBox.StandardButton.Yes:
+                    return
+                self._consented = True
+        super().accept()
 
     @staticmethod
     def _combo(options: dict, value) -> QComboBox:
@@ -389,6 +604,17 @@ class SettingsDialog(QDialog):
         c.mt_device = self.dev_mt.currentData()
         c.summary_device = self.dev_sum.currentData()
         c.diarize_device = self.dev_dia.currentData()
+        for task in ("stt", "mt", "summary"):
+            setattr(c, f"cloud_{task}_provider", self.cloud_provider[task].currentData())
+            model = self.cloud_model[task].currentText().strip()
+            from .cloud import DEFAULT_MODELS
+
+            # 기본 모델을 그대로 두면 비워 둔다 (다음 판에서 기본 모델이 바뀌면 따라가게)
+            default = DEFAULT_MODELS.get((self.cloud_provider[task].currentData(), task), "")
+            setattr(c, f"cloud_{task}_model", "" if model == default else model)
+        c.cloud_previews = self.cloud_previews.isChecked()
+        c.cloud_consent = self.cfg.cloud_consent or self._consented
+        c.update_check = self.update_check.isChecked()
         return c
 
     def glossary_text(self) -> str:

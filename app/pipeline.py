@@ -241,11 +241,17 @@ class Pipeline:
         try:
             self.stt = SpeechRecognizer(self.cfg, self.glossary)
         except Exception as e:  # noqa: BLE001
-            if (self.cfg.stt_device or "").upper() != "METAL":
+            dev = (self.cfg.stt_device or "").upper()
+            if dev not in ("METAL", "CLOUD"):
                 raise
-            # macOS: Metal(whisper.cpp) 로 못 올리면 CPU(OpenVINO) 로
-            self.ev.error(f"Apple GPU 로 받아 적을 수 없어 CPU 로 받아 적습니다: {e}")
-            self.cfg.stt_device = "CPU"
+            # macOS 의 Metal(whisper.cpp), 클라우드 API 를 못 쓰면 이 PC 에서 (OpenVINO)
+            from .hardware import detect
+
+            hw = detect()
+            alt = hw.ov_gpu or ("NPU" if hw.npu else "CPU")
+            what = "Apple GPU" if dev == "METAL" else "클라우드 API"
+            self.ev.error(f"{what} 로 받아 적을 수 없어 이 PC({alt}) 로 받아 적습니다: {e}")
+            self.cfg.stt_device = alt
             self.stt = SpeechRecognizer(self.cfg, self.glossary)
         self.ev.status(f"음성 인식 준비 완료 ({time.perf_counter() - t0:.0f}초)")
         if self.cfg.diarize:
@@ -653,6 +659,8 @@ class Pipeline:
             return
         if len(r.text.split()) < 3 or filler_only(r.text):
             return
+        if not getattr(self.translator, "previews", True):
+            return  # 클라우드 API 에서 미리 번역을 끈 때 (요청마다 요금): 문장이 끝나면 바로 번역한다
         if not self._mt_fast():
             # NPU(느린 번역): 번역이 완전히 놀고 있고, 말이 어느 정도 쌓였고, 너무 자주가 아닐 때만 미리 번역
             # (확정 번역을 늦추지 않게. 생성은 확정 번역이 오면 바로 멈춘다)

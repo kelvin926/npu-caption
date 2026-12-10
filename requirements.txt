@@ -6,6 +6,11 @@ soxr
 onnxruntime
 huggingface_hub
 psutil
+# 클라우드 API (고를 때만 씀, app/cloud.py): 각 회사의 공식 SDK, API 키는 OS 비밀 보관함에
+anthropic
+openai
+google-genai
+keyring
 # Windows: WASAPI 루프백, 장치 조회
 PyAudioWPatch; sys_platform == "win32"
 comtypes; sys_platform == "win32"

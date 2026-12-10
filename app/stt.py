@@ -175,6 +175,16 @@ class SpeechRecognizer:
         self.cfg = cfg
         self.glossary = glossary
         self.engine = None
+        if (cfg.stt_device or "").upper() == "CLOUD":  # 클라우드 API (OpenAI, Gemini)
+            from .cloud import CloudSTT
+
+            self.engine = CloudSTT(cfg)
+            self.pipe = None
+            self._lock = threading.Lock()
+            self.language = cfg.source_language or "auto"
+            self._prompt_ok = True
+            self._recent_scripts: deque[str] = deque(maxlen=6)
+            return
         if (cfg.stt_device or "").upper() == "METAL":
             from .config import MODELS_DIR, STT_GGML
 

@@ -50,6 +50,10 @@ class Bridge(QObject):
     mt_switched = Signal(object, str)  # 새 Translator (실패하면 None), 오류 내용
     mt_failed = Signal(str)  # 외장 GPU 번역이 계속 실패함 → NPU 로
     sync = Signal(object)  # threading.Event — 앞서 보낸 신호가 모두 처리됐는지 확인용
+    update_found = Signal(object, bool)  # (Release 또는 None, 손으로 확인했는가)
+    update_error = Signal(str, bool)
+    update_progress = Signal(float)
+    update_ready = Signal(object, str)  # (받은 파일 경로 또는 None, 오류)
 
 
 def make_icon(font_family: str) -> QIcon:
@@ -184,8 +188,109 @@ class App:
             yield_to=self.pipe.summary_should_wait,  # 번역, 인식이 도는 동안 요약은 잠시 멈춘다
         )
 
+    # ================================================================== 새 판 (GitHub 릴리즈, app/updater.py)
+    def _check_update(self, manual: bool = False) -> None:
+        """새 판이 있는지 뒤에서 본다. 손으로 고른 것이 아니면 하루 한 번, 설정에서 껐으면 하지 않는다."""
+        from . import updater
+
+        if not manual and (not self.cfg.update_check or not updater.due() or self.args.file):
+            return
+        if manual:
+            self.panel.set_status("새 판을 확인하는 중…")
+
+        def work():
+            try:
+                self.b.update_found.emit(updater.check(), manual)
+            except Exception as e:  # noqa: BLE001  인터넷이 없거나 GitHub 이 답하지 않음
+                self.b.update_error.emit(str(e), manual)
+
+        threading.Thread(target=work, name="update-check", daemon=True).start()
+
+    def _on_update_error(self, err: str, manual: bool) -> None:
+        if manual:
+            self.panel.set_status("")
+            QMessageBox.information(self.panel if self.panel.isVisible() else None, "새 판 확인",
+                                    f"새 판을 확인하지 못했습니다 (인터넷 연결을 확인하세요).\n{err[:200]}")
+
+    def _on_update_found(self, rel, manual: bool) -> None:
+        from . import updater
+
+        if manual:
+            self.panel.set_status("")
+        if rel is None:
+            if manual:
+                QMessageBox.information(self.panel if self.panel.isVisible() else None, "새 판 확인",
+                                        f"지금 쓰는 {APP_NAME} {APP_VERSION} 이 최신 판입니다.")
+            return
+        self._update_rel = rel
+        self.a_update.setText(f"새 판 설치 ({rel.version})")
+        if not manual and rel.version == self.cfg.update_skip:
+            return  # 건너뛰기로 한 판: 메뉴에만 남긴다
+        if not manual:
+            self.tray.showMessage(APP_NAME, f"새 판 {rel.version} 이 나왔습니다. 메뉴의 '새 판 설치' 로 설치할 수 있습니다.",
+                                  QSystemTrayIcon.MessageIcon.Information, 6000)
+            self.panel.set_status(f"새 판 {rel.version} 이 나왔습니다 (메뉴 > 새 판 설치)")
+            return
+        self._ask_update(rel)
+
+    def _ask_update(self, rel) -> None:
+        from . import updater
+
+        box = QMessageBox(self.panel if self.panel.isVisible() else None)
+        box.setWindowTitle("새 판")
+        box.setText(f"{APP_NAME} {rel.version} 이 나왔습니다 (지금 {APP_VERSION}).")
+        box.setInformativeText(updater.notes_excerpt(rel.notes))
+        now = box.addButton("지금 설치", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("나중에", QMessageBox.ButtonRole.RejectRole)
+        skip = box.addButton("이 판 건너뛰기", QMessageBox.ButtonRole.DestructiveRole)
+        box.exec()
+        if box.clickedButton() is skip:
+            self.cfg.update_skip = rel.version
+            self.cfg.save()
+        elif box.clickedButton() is now:
+            self._start_update(rel)
+
+    def _start_update(self, rel) -> None:
+        from . import updater
+
+        if self.session is not None:
+            QMessageBox.information(self.panel, "새 판", "기록을 끝낸 뒤 설치하세요 (설치하려면 프로그램을 끝내야 합니다).")
+            return
+        self.a_update.setEnabled(False)
+        self.panel.set_status(f"새 판 {rel.version} 받는 중…")
+
+        def work():
+            try:
+                path = updater.download(rel, progress=self.b.update_progress.emit)
+                self.b.update_ready.emit(path, "")
+            except Exception as e:  # noqa: BLE001
+                self.b.update_ready.emit(None, str(e))
+
+        threading.Thread(target=work, name="update-download", daemon=True).start()
+
+    def _on_update_ready(self, path, err: str) -> None:
+        from . import updater
+
+        self.a_update.setEnabled(True)
+        if path is None:
+            self.panel.set_status("")
+            QMessageBox.warning(self.panel, "새 판", f"새 판을 받지 못했습니다: {err[:300]}\n\n"
+                                                    f"릴리즈 페이지에서 직접 받을 수 있습니다: {updater.RELEASES_PAGE}")
+            return
+        if self.session is not None:
+            QMessageBox.information(self.panel, "새 판", "새 판을 받아 두었습니다. 기록을 끝낸 뒤 메뉴의 '새 판 설치' 를 누르세요.")
+            return
+        try:
+            msg = updater.install(path)
+        except Exception as e:  # noqa: BLE001
+            QMessageBox.warning(self.panel, "새 판", f"설치를 시작하지 못했습니다: {e}")
+            return
+        self.panel.set_status(f"{msg}. 프로그램을 끝냅니다…")
+        QTimer.singleShot(800, self._quit_app)  # 설치 파일이 이 프로그램이 끝나기를 기다린다
+
     def _on_loaded(self) -> None:
         self.loaded = True
+        QTimer.singleShot(15000, self._check_update)  # 켤 때 하루 한 번 (준비가 끝나고 잠시 뒤)
         self.pipe.start_workers()
         self.a_session.setEnabled(True)
         self.panel.btn_new.setEnabled(True)
@@ -532,6 +637,10 @@ class App:
         b.summary_loaded.connect(self._on_summary_loaded)
         b.mt_switched.connect(self._on_mt_switched)
         b.mt_failed.connect(self._on_mt_failed)
+        b.update_found.connect(self._on_update_found)
+        b.update_error.connect(self._on_update_error)
+        b.update_progress.connect(lambda f: self.panel.set_status(f"새 판 받는 중… {f * 100:.0f}%"))
+        b.update_ready.connect(self._on_update_ready)
         self.overlay.start_requested.connect(self.start_session)
         self.overlay.live_requested.connect(lambda: self.start_session(live_only=True))
         self.overlay.device_requested.connect(lambda: self.m_mt.exec(QCursor.pos()))
@@ -837,6 +946,8 @@ class App:
             d = (dev or "").upper()
             if is_llama(d):
                 return device_name(d)
+            if d == "CLOUD":
+                return "API"
             return {"NPU": "NPU", "CPU": "CPU", "METAL": "Apple GPU"}.get(d, "내장 GPU" if d.startswith("GPU") else dev)
 
         if not self.loaded:
@@ -850,14 +961,16 @@ class App:
             mt += " 바꾸는 중"
         summ = self.summarizer
         sm = ("올리는 중" if self._summary_loading else
-              f"Qwen3-8B({where(getattr(summ.llm, 'device', self.cfg.summary_device))})" if summ is not None
-              else "꺼짐")
+              f"{getattr(summ.llm, 'label', None) or 'Qwen3-8B'}({where(getattr(summ.llm, 'device', self.cfg.summary_device))})"
+              if summ is not None else "꺼짐")
         if self.live_only:  # 자막만: 요약 모델이 올라가 있어도 쓰지 않는다
             sm = "안 함 (자막만)"
         stt_dev = getattr(self.pipe.stt, "device", None) or self.cfg.stt_device
-        self.panel.set_engines(f"인식 Whisper({where(stt_dev)})   번역 {mt}   요약 {sm}")
+        stt_engine = getattr(self.pipe.stt, "engine", None)
+        stt = getattr(stt_engine, "label", None) or "Whisper"
+        self.panel.set_engines(f"인식 {stt}({where(stt_dev)})   번역 {mt}   요약 {sm}")
 
-    def _set_mt_device(self, dev: str, couple_summary: bool = True, fallback: bool = False) -> None:
+    def _set_mt_device(self, dev: str, couple_summary: bool = True, fallback: bool = False, force: bool = False) -> None:
         """번역 장치를 바꾼다 (기록 중에도). couple_summary 면 외장 GPU 로 번역할 때만 내장 GPU 로 요약을 켠다
         (메뉴에서 고를 때. 설정 창에서 요약 켜기/끄기를 함께 정했으면 그것을 따른다)."""
         from .gpu_llm import is_llama, is_nvidia, missing
@@ -878,7 +991,7 @@ class App:
             self.cfg.save()
         cur = self.pipe.translator
         cur_dev = (getattr(cur, "device", "") or "").upper() if cur is not None else ""
-        if not self.loaded or not self.cfg.mt_enabled or cur is None or cur_dev == dev.upper():
+        if not self.loaded or not self.cfg.mt_enabled or cur is None or (cur_dev == dev.upper() and not force):
             self._sync_mt_menu()  # 모델을 올리기 전이면 준비할 때 이 장치로 올린다
             return
         self._mt_switching = True
@@ -925,7 +1038,10 @@ class App:
             auto_on = nv and want.upper() != "CPU"
             self._set_summary_enabled(auto_on, announce=False)
             sm = f", 요약: {self._device_name(want)}" if auto_on else ", 요약 끔"
-        self.overlay.toast(f"{'고성능' if nv else '절전'} 모드, 번역: {self._device_name(t.device)}{sm}", 3.5)
+        if self._mt_is_cloud():
+            self.overlay.toast(f"번역: {getattr(t, 'label', '클라우드 API')}{sm}", 3.5)
+        else:
+            self.overlay.toast(f"{'고성능' if nv else '절전'} 모드, 번역: {self._device_name(t.device)}{sm}", 3.5)
         if self.session is not None:
             self._set_live_status()
         elif self.loaded and not self.finishing:
@@ -943,11 +1059,18 @@ class App:
             return "CPU"
         if is_llama(d):
             return device_name(d)
-        return {"NPU": "NPU", "CPU": "CPU"}.get(d, "내장 GPU" if d.startswith("GPU") else dev)
+        if d == "CLOUD":
+            return "클라우드 API"
+        return {"NPU": "NPU", "CPU": "CPU", "METAL": "Apple GPU"}.get(d, "내장 GPU" if d.startswith("GPU") else dev)
+
+    def _mt_is_cloud(self) -> bool:
+        from .cloud import is_cloud
+
+        return is_cloud(self._mt_dev())
 
     def _on_mt_failed(self, err: str) -> None:
         """llama.cpp 번역 엔진(내장, 외장 GPU)이 되살려도 계속 실패하면 (그래픽 드라이버 문제 등) NPU 로 바꿔 이어 간다."""
-        if self._mt_is_llama() and not self._mt_switching:
+        if (self._mt_is_llama() or self._mt_is_cloud()) and not self._mt_switching:
             from .gpu_llm import is_cpu_llama
             from .hardware import fallback_mt_device
 
@@ -1189,6 +1312,8 @@ class App:
         m_exp.addAction(self._act("자막 파일 (SRT, 번역만)", lambda: self._export("srt_ko")))
         m.addAction(self._act("기록 폴더 열기", self._open_folder))
         m.addAction(self._act("용어집, 설정…", self.open_settings))
+        self.a_update = self._act("새 판 확인", lambda: self._check_update(manual=True))
+        m.addAction(self.a_update)
         m.addSeparator()
         m.addAction(self._act("프로그램 종료", self._quit_app))
         self.menu = m
@@ -1752,8 +1877,18 @@ class App:
             self.cfg.save()
             # 이 창에서 요약 켜기/끄기도 정했으면 그것을 따른다 (장치에 맞춰 요약을 바꾸지 않음)
             self._set_mt_device(new_dev, couple_summary=False)  # 요약은 이 창의 '실시간 요약' 선택대로
-        changed_dev = (old.stt_device, old.summary_device, old.mt_enabled, old.diarize_device) != \
-            (self.cfg.stt_device, self.cfg.summary_device, self.cfg.mt_enabled, self.cfg.diarize_device)
+        elif (self.cfg.mt_device or "").upper() == "CLOUD" and self.cfg.mt_enabled and \
+                (old.cloud_mt_provider, old.cloud_mt_model) != (self.cfg.cloud_mt_provider, self.cfg.cloud_mt_model):
+            self._set_mt_device("CLOUD", couple_summary=False, force=True)  # 같은 클라우드여도 회사, 모델이 바뀌었다
+        if (self.cfg.summary_device or "").upper() == "CLOUD" and self.summarizer is not None and \
+                (old.cloud_summary_provider, old.cloud_summary_model) != \
+                (self.cfg.cloud_summary_provider, self.cfg.cloud_summary_model):
+            self._set_summary_enabled(False, announce=False, save=False)  # 요약 모델을 새 회사, 모델로 다시 올린다
+            self._set_summary_enabled(True, announce=False)
+        changed_dev = (old.stt_device, old.summary_device, old.mt_enabled, old.diarize_device,
+                       old.cloud_stt_provider, old.cloud_stt_model) != \
+            (self.cfg.stt_device, self.cfg.summary_device, self.cfg.mt_enabled, self.cfg.diarize_device,
+             self.cfg.cloud_stt_provider, self.cfg.cloud_stt_model)
         if changed_dev:
             QMessageBox.information(self.panel, "설정", "인식, 요약, 사람 구분 장치와 번역 켜기/끄기 변경은 "
                                                          "프로그램을 다시 시작하면 적용됩니다.")

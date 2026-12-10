@@ -52,8 +52,15 @@ try {
     Write-Host "  NPU 가 있는 PC 는 NPU 용 번역 모델을 변환하느라 20~40분 더 걸립니다."
     Write-Host ""
 
-    $running = Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='pythonw.exe'" |
-        Where-Object { $_.CommandLine -match 'app\.main' }
+    # 프로그램의 '새 판 설치' 로 실행됐으면 프로그램이 스스로 끝나기를 잠시 기다린다
+    $running = $null
+    for ($i = 0; $i -lt 30; $i++) {
+        $running = Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='pythonw.exe'" |
+            Where-Object { $_.CommandLine -match 'app\.main' }
+        if (-not $running) { break }
+        if ($i -eq 0) { Write-Host "  Live Translator 가 끝나기를 기다리는 중…" }
+        Start-Sleep -Seconds 1
+    }
     if ($running) {
         if ($Quiet) { throw "Live Translator 가 실행 중입니다. 끄고 다시 실행하세요." }
         Wait-Key "Live Translator 가 실행 중입니다. 프로그램을 끈 뒤 Enter 를 누르세요"

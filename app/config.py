@@ -116,6 +116,18 @@ class Config:
     mt_gguf_draft: str = MT_GGUF_DRAFT  # 함께 올리는 MTP 머리 (추측 디코딩, 문장당 0.49 → 0.34초). "" 이면 끔
     # 즉시 번역: 문장이 끝나기를 기다리지 않고 받아 적는 대로 바로 (임시) 번역을 띄우고, 문장이 끝나면 고친다.
     # 끄면 짧은 문장, 끊긴 말을 다음 말과 묶어 번역해 조금 더 정확하지만 한두 문장 늦게 뜬다.
+    # --- 클라우드 API (고를 때만: 설정 > 클라우드 API). 장치 값 "CLOUD" 인 작업만 그 회사로 보낸다 (app/cloud.py)
+    cloud_stt_provider: str = "openai"  # 받아 적기: openai, gemini (Claude 는 소리를 받지 않는다)
+    cloud_stt_model: str = ""  # 비우면 그 회사의 기본 모델
+    cloud_mt_provider: str = "claude"  # 번역: claude, openai, gemini
+    cloud_mt_model: str = ""
+    cloud_summary_provider: str = "claude"
+    cloud_summary_model: str = ""
+    cloud_previews: bool = False  # 말하는 도중의 미리 번역도 API 로 (요청이 몇 배로 늘어 요금이 커진다)
+    cloud_consent: bool = False  # 글, 소리가 그 회사로 나간다는 안내를 확인했는가
+    # --- 새 판 (GitHub 릴리즈)
+    update_check: bool = True  # 켤 때 하루 한 번 새 판이 있는지 본다 (app/updater.py)
+    update_skip: str = ""  # '이 판은 건너뛰기' 한 판
     mt_live: bool = True
     # 번역을 만들어지는 대로 글자마다 흘려 보일지. 끄면(기본) 다 만들어진 번역으로 한 번에 바꾼다:
     # 미리 번역이 갱신될 때마다 앞에서부터 다시 써 내려가 정신없다는 의견 (2026-12-09)

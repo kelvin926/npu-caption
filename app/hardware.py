@@ -103,6 +103,8 @@ class Hardware:
             return self.npu
         if d == "METAL":
             return self.apple_gpu is not None
+        if d == "CLOUD":  # 클라우드 API: 장치가 아니라 키가 있어야 한다 (올릴 때 확인)
+            return True
         if is_igpu(d):
             return self.igpu is not None
         if is_nvidia(d):
@@ -238,6 +240,10 @@ def fallback_mt_device(failed: str, cfg=None) -> str:
     from .gpu_llm import CPU_LLAMA, gguf_path, is_cpu_llama
 
     hw = detect()
+    if (failed or "").strip().upper() == "CLOUD" and hw.igpu is not None and (cfg is None or gguf_path(cfg).exists()):
+        from .gpu_llm import IGPU
+
+        return IGPU  # 클라우드 API 가 안 되면 이 PC 의 GPU 로
     if hw.npu:
         return "NPU"
     if not is_cpu_llama(failed) and (cfg is None or gguf_path(cfg).exists()):
