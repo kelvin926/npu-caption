@@ -26,6 +26,7 @@ def parse_args(argv=None):
     ap.add_argument("--mt-device", help="번역 장치 (NPU, NVIDIA, GPU.0, CPU)")
     ap.add_argument("--summary-device", help="요약 장치 (GPU.0, NPU, CPU)")
     ap.add_argument("--lang", help="원문 언어 (en, ja, zh, ko, auto …)")
+    ap.add_argument("--live", action="store_true", help="Gemini Live 로 받아 적고 번역 (클라우드, 이번 실행만)")
     ap.add_argument("--quit", action="store_true", help="실행 중인 프로그램을 종료 (기록은 저장)")
     return ap.parse_args(argv)
 
@@ -47,6 +48,8 @@ def build_config(args) -> Config:
         cfg.summary_device = args.summary_device
     if args.lang:
         cfg.source_language = args.lang
+    if getattr(args, "live", False):
+        cfg.cloud_live = True
     # 이 PC 에 없는 장치를 고른 설정은 쓸 수 있는 장치로 (다른 PC, NPU 없는 PC, 외장 GPU 를 뺀 노트북 등).
     # 설정 파일에는 원래 값을 남겨 두어, 장치가 돌아오면(외장 GPU 연결) 다시 그것을 쓴다
     try:

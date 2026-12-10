@@ -6,6 +6,7 @@
 - Google AI Studio (Gemini): 번역, 요약, 받아 적기 (소리를 그대로 넣는다). SDK: google-genai (Interactions API)
 
 - 지연을 줄이려고 모두 스트리밍으로 받고(번역이 써지는 대로 자막에), 번역은 생각(추론)을 가장 낮게 둔다.
+- 모델은 회사마다 가장 싸고 빠른 것만 고를 수 있다 (Claude Haiku 5.5, GPT-6 Luna, Gemini Flash Lite).
 - API 키는 OS 의 비밀 보관함(Windows 자격 증명 관리자, macOS 키체인, Linux Secret Service)에 둔다 (keyring).
   보관함을 쓸 수 없으면 환경 변수(ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY)를 읽는다.
   키를 설정 파일이나 기록에 적지 않는다.
@@ -31,20 +32,31 @@ KEY_PAGES = {"claude": "https://platform.claude.com/settings/keys", "openai": "h
              "gemini": "https://aistudio.google.com/apikey"}
 STT_PROVIDERS = ("openai", "gemini")  # Claude 는 소리를 받지 않는다
 
-# 작업마다 기본 모델 (2026-12-10 각 회사 문서 기준). 설정 창에서 다른 모델을 고르거나 목록을 불러올 수 있다
-DEFAULT_MODELS = {
-    ("claude", "mt"): "claude-opus-5-5", ("claude", "summary"): "claude-opus-5-5",
-    ("openai", "mt"): "gpt-6.1-terra", ("openai", "summary"): "gpt-6.2-astra", ("openai", "stt"): "gpt-transcribe",
-    ("gemini", "mt"): "gemini-4-hydrogen", ("gemini", "summary"): "gemini-4-carbon", ("gemini", "stt"): "gemini-4-hydrogen",
-}
+# 고를 수 있는 모델: 회사마다 가장 싸고 빠른 것만 둔다 (2026-12-10 사용자 요청: 최대한 아끼면서 빠르게).
+# 목록의 첫 번째가 기본. 예전 설정에 다른 모델(Opus, Gemini 4 등)이 적혀 있으면 기본으로 바꿔 쓴다 (model_for)
 MODEL_CHOICES = {
-    "claude": ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2"],
-    "openai": ["gpt-6.1-terra", "gpt-6-luna", "gpt-6.2-astra", "gpt-6.2-sol"],
-    "gemini": ["gemini-4-hydrogen", "gemini-4-carbon", "gemini-3.5-flash-lite"],
+    "claude": ["claude-haiku-5-5"],
+    "openai": ["gpt-6-luna"],
+    # 3.5 Flash Lite 가 첫 글자까지 더 빠르고(2.3초 안팎, 3.1 은 가끔 붐벼 503), 3.1 Flash Lite 는 조금 더 싸다
+    "gemini": ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"],
 }
-STT_MODEL_CHOICES = {"openai": ["gpt-transcribe", "gpt-live-transcribe"], "gemini": ["gemini-4-hydrogen"]}
-# Claude 의 서버 쪽 대체(거절되면 같은 요청을 다른 모델로)가 되는 모델 (Haiku 는 없음)
-_CLAUDE_FALLBACK = ("claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-2", "claude-fable-5-1", "claude-opus-5")
+STT_MODEL_CHOICES = {"openai": ["gpt-transcribe"], "gemini": ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]}
+DEFAULT_MODELS = {
+    **{(p, t): m[0] for p, m in MODEL_CHOICES.items() for t in ("mt", "summary")},
+    **{(p, "stt"): m[0] for p, m in STT_MODEL_CHOICES.items()},
+}
+# 설정 창 목록에 모델 이름과 함께 보이는 요금 (2026-12-10 각 회사 요금표, 유료 등급, 글은 입력과 출력 백만 토큰당)
+MODEL_NOTES = {
+    "claude-haiku-5-5": "입력 $0.10, 출력 $0.50",
+    "gpt-6-luna": "입력 $0.10, 출력 $0.50",
+    "gemini-3.5-flash-lite": "빠름, 입력 $0.30, 출력 $2.50",
+    "gemini-3.1-flash-lite": "쌈, 입력 $0.25, 출력 $1.50",
+    "gpt-transcribe": "1분에 $0.0045",
+}
+STT_MODEL_NOTES = {
+    "gemini-3.5-flash-lite": "빠름, 1분에 약 $0.0005",
+    "gemini-3.1-flash-lite": "1분에 약 $0.0008",
+}
 _KEYRING_SERVICE = "Live Translator"
 
 
@@ -129,10 +141,22 @@ def _client(provider: str, key: str, timeout: float = 30.0):
     raise ValueError(f"알 수 없는 API: {provider}")
 
 
+def model_choices(provider: str, task: str) -> list[str]:
+    """그 회사, 그 작업(mt, summary, stt)에 고를 수 있는 모델 (첫 번째가 기본)."""
+    return list((STT_MODEL_CHOICES if task == "stt" else MODEL_CHOICES).get(provider, []))
+
+
+def model_note(model: str, task: str) -> str:
+    """설정 창 목록에 모델 이름 옆에 붙일 요금 설명."""
+    return (STT_MODEL_NOTES.get(model) if task == "stt" else None) or MODEL_NOTES.get(model, "")
+
+
 def model_for(cfg, task: str) -> tuple[str, str]:
-    """(제공 회사, 모델): 설정에 고른 것, 모델을 비워 두었으면 그 회사의 기본 모델."""
+    """(제공 회사, 모델): 설정에 고른 것. 비워 두었거나 고를 수 없는 모델(예전 판의 비싼 모델)이면 그 회사의 기본."""
     provider = getattr(cfg, f"cloud_{task}_provider", "") or ("openai" if task == "stt" else "claude")
-    model = (getattr(cfg, f"cloud_{task}_model", "") or "").strip() or DEFAULT_MODELS.get((provider, task), "")
+    model = (getattr(cfg, f"cloud_{task}_model", "") or "").strip()
+    if model not in model_choices(provider, task):
+        model = DEFAULT_MODELS.get((provider, task), "")
     return provider, model
 
 
@@ -215,14 +239,13 @@ class CloudLLM:
         for u, a in history:
             messages += [{"role": "user", "content": u}, {"role": "assistant", "content": a}]
         messages.append({"role": "user", "content": user})
-        # 최신 Claude 는 생각(thinking)을 끌 수 없어 노력(effort)으로 줄인다. 생각한 토큰도 max_tokens 에 들어가므로 넉넉히
+        # Haiku 5.5: 번역은 생각(thinking)을 끄고(가장 빠르고 쌈), 요약은 노력(effort)을 낮게 두고 생각은 알아서.
+        # 생각한 토큰도 max_tokens 에 들어가므로 넉넉히
         kw = dict(model=self.model, max_tokens=min(16000, max_new_tokens * 4 + 1024), system=system, messages=messages,
-                  output_config={"effort": "low" if self.task == "mt" else "medium"})
-        if self.model in _CLAUDE_FALLBACK:  # 거절되면 서버가 같은 요청을 알맞은 다른 모델로 이어 준다
-            stream = self._client.beta.messages.stream(betas=["server-side-fallback-2026-07-01"], fallbacks="default", **kw)
-        else:
-            stream = self._client.messages.stream(**kw)
-        with stream as s:
+                  output_config={"effort": "low"})
+        if self.task == "mt":
+            kw["thinking"] = {"type": "disabled"}
+        with self._client.messages.stream(**kw) as s:
             for text in s.text_stream:
                 if not emit(text):
                     return
@@ -262,14 +285,31 @@ class CloudLLM:
         if history:  # 앞 문장들은 맥락으로만 (다시 번역하지 않게)
             ctx = "\n".join(f"- {u} → {a}" for u, a in history)
             text = f"(앞에서 이미 번역한 문장, 참고만 하고 다시 번역하지 않음)\n{ctx}\n\n{user}"
-        level = "low" if self.task == "mt" else "medium"
-        events = self._client.interactions.create(model=self.model, system_instruction=system, input=text, stream=True,
-                                                  generation_config={"thinking_level": level})
-        for ev in events:
-            if getattr(ev, "event_type", "") == "step.delta":
-                delta = getattr(ev, "delta", None)
-                if getattr(delta, "type", "") == "text" and not emit(getattr(delta, "text", "")):
-                    return
+        # 번역은 생각을 가장 적게(minimal), 요약은 낮게. 생각 정도를 받지 않는 모델이면 빼고 다시 (gemini_call)
+        level = "minimal" if self.task == "mt" else "low"
+        started = [False]
+
+        def run(kw) -> None:
+            for ev in self._client.interactions.create(**kw):
+                if getattr(ev, "event_type", "") == "step.delta":
+                    delta = getattr(ev, "delta", None)
+                    if getattr(delta, "type", "") == "text":
+                        started[0] = True
+                        if not emit(getattr(delta, "text", "")):
+                            return
+
+        gemini_call(run, dict(model=self.model, system_instruction=system, input=text, stream=True), level, started)
+
+
+def gemini_call(run: Callable[[dict], object], kw: dict, level: str, started: list | None = None):
+    """thinking_level 을 넣어 부르고, 그 모델이 생각 정도를 받지 않는다는 오류(400)면 빼고 한 번 더.
+    이미 글을 받기 시작했으면(started[0]) 다시 부르지 않는다 (같은 글이 두 번 나오지 않게)."""
+    try:
+        return run({**kw, "generation_config": {"thinking_level": level}})
+    except Exception as e:  # noqa: BLE001
+        if (started and started[0]) or "thinking" not in str(e).lower():
+            raise
+        return run(kw)
 
 
 # ====================================================================== 받아 적기 (소리)
@@ -319,11 +359,10 @@ class CloudSTT:
                + ". Output only the transcript text. If there is no speech, output nothing.")
         if prompt:
             ask += f"\nTerms and the words said just before (for spelling only, do not repeat them): {prompt[-500:]}"
-        res = self._client.interactions.create(
-            model=self.model,
-            input=[{"type": "text", "text": ask},
-                   {"type": "audio", "data": base64.b64encode(data).decode("ascii"), "mime_type": "audio/wav"}],
-            generation_config={"thinking_level": "low"})
+        kw = dict(model=self.model,
+                  input=[{"type": "text", "text": ask},
+                         {"type": "audio", "data": base64.b64encode(data).decode("ascii"), "mime_type": "audio/wav"}])
+        res = gemini_call(lambda k: self._client.interactions.create(**k), kw, "minimal")
         return (getattr(res, "output_text", "") or "").strip()
 
 

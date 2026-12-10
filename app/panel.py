@@ -13,9 +13,10 @@ import re
 from pathlib import Path
 from typing import Callable
 
-from PySide6.QtCore import QSettings, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QSettings, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (
-    QColor, QGuiApplication, QKeySequence, QShortcut, QTextBlockFormat, QTextCharFormat, QTextCursor, QTextFormat,
+    QColor, QGuiApplication, QIcon, QKeySequence, QShortcut, QTextBlockFormat, QTextCharFormat, QTextCursor,
+    QTextFormat,
 )
 from PySide6.QtWidgets import (
     QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMenu, QPushButton, QSizePolicy, QSplitter, QTabWidget,
@@ -35,6 +36,13 @@ LINE = "rgba(237,237,237,0.08)"
 TEXT, TEXT2, MUTED = "#ededed", "#a1a1a6", "#85858b"
 ACCENT, REC_RED, OK_GREEN = "#3b82f6", "#e5484d", "#4cc38a"
 MONO = MONO_FONT
+# 펼침 화살표 그림 (scripts/make_ui_arrows.py 로 만든 밝은 선 화살표. Qt 기본 화살표는 어두운 바탕에서 거의 안 보인다)
+ASSETS = Path(__file__).resolve().parent / "assets"
+
+
+def asset(name: str) -> str:
+    """스타일시트의 url() 에 넣을 그림 경로 (빈칸, 한글이 든 경로도 되게 '/' 로, 따옴표 안에)."""
+    return '"' + (ASSETS / f"{name}.png").as_posix() + '"'
 
 STYLE = f"""
 QWidget#NotePanel {{ background: {BG}; }}
@@ -74,9 +82,37 @@ QTextBrowser, QPlainTextEdit {{ background: {CARD}; border: 1px solid {LINE}; bo
 QSplitter::handle {{ background: {BG}; height: 12px; }}
 QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox {{ background: {RAISED}; border: 1px solid {LINE}; border-radius: 8px;
     padding: 6px 10px; color: {TEXT}; selection-background-color: #24406e; }}
-QLineEdit:focus, QComboBox:focus, QSpinBox:focus {{ border-color: {ACCENT}; }}
-QComboBox::drop-down {{ border: none; background: transparent; width: 20px; }}
-QComboBox QAbstractItemView {{ background: {CARD}; border: 1px solid {LINE}; selection-background-color: #24406e; }}
+QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus {{ border-color: {ACCENT}; }}
+QLineEdit:disabled, QComboBox:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled {{ color: #5c5c61; }}
+QComboBox {{ padding-right: 34px; }}
+QComboBox:hover {{ border-color: rgba(237,237,237,0.22); }}
+QComboBox::drop-down {{ subcontrol-origin: padding; subcontrol-position: top right; width: 28px; border: none;
+    border-left: 1px solid rgba(237,237,237,0.14); border-top-right-radius: 8px; border-bottom-right-radius: 8px;
+    background: rgba(237,237,237,0.06); }}
+QComboBox::drop-down:hover {{ background: rgba(237,237,237,0.12); }}
+QComboBox::down-arrow {{ image: url({asset("chevron-down")}); width: 12px; height: 12px; }}
+QComboBox::down-arrow:on {{ image: url({asset("chevron-up")}); }}
+QComboBox::down-arrow:disabled {{ image: url({asset("chevron-down-disabled")}); }}
+QComboBox QAbstractItemView {{ background: {CARD}; border: 1px solid rgba(237,237,237,0.16); padding: 4px;
+    outline: 0; selection-background-color: #24406e; selection-color: {TEXT}; }}
+QComboBox QAbstractItemView::item {{ min-height: 26px; padding: 2px 8px; }}
+QComboBox QAbstractItemView::item:hover {{ background: {RAISED}; }}
+QSpinBox, QDoubleSpinBox {{ padding-right: 30px; }}
+QSpinBox::up-button, QDoubleSpinBox::up-button {{ subcontrol-origin: border; subcontrol-position: top right;
+    width: 26px; border: none; border-left: 1px solid rgba(237,237,237,0.14);
+    border-bottom: 1px solid rgba(237,237,237,0.10); border-top-right-radius: 8px;
+    background: rgba(237,237,237,0.06); }}
+QSpinBox::down-button, QDoubleSpinBox::down-button {{ subcontrol-origin: border; subcontrol-position: bottom right;
+    width: 26px; border: none; border-left: 1px solid rgba(237,237,237,0.14); border-bottom-right-radius: 8px;
+    background: rgba(237,237,237,0.06); }}
+QSpinBox::up-button:hover, QSpinBox::down-button:hover, QDoubleSpinBox::up-button:hover,
+QDoubleSpinBox::down-button:hover {{ background: rgba(237,237,237,0.12); }}
+QSpinBox::up-arrow, QDoubleSpinBox::up-arrow {{ image: url({asset("spin-up")}); width: 10px; height: 10px; }}
+QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {{ image: url({asset("spin-down")}); width: 10px; height: 10px; }}
+QSpinBox::up-arrow:disabled, QSpinBox::up-arrow:off, QDoubleSpinBox::up-arrow:disabled,
+QDoubleSpinBox::up-arrow:off {{ image: url({asset("spin-up-disabled")}); }}
+QSpinBox::down-arrow:disabled, QSpinBox::down-arrow:off, QDoubleSpinBox::down-arrow:disabled,
+QDoubleSpinBox::down-arrow:off {{ image: url({asset("spin-down-disabled")}); }}
 QMenu {{ background: {CARD}; border: 1px solid rgba(237,237,237,0.12); border-radius: 10px; padding: 6px; }}
 QMenu::item {{ padding: 7px 24px 7px 12px; border-radius: 6px; color: {TEXT}; }}
 QMenu::item:selected {{ background: {RAISED}; }}
@@ -263,8 +299,11 @@ class ConsoleCell(QToolButton):
         top.setSpacing(4)
         self._label = QLabel(label)
         self._label.setStyleSheet(f"color: {MUTED}; font-size: 11px; background: transparent;")
-        self._chevron = QLabel(chr(0xE70D))  # 펼침 표시 (메뉴가 있는 칸만)
-        self._chevron.setStyleSheet(f"color: {MUTED}; font-family: '{ICON_FONT}'; font-size: 9px; background: transparent;")
+        # 펼침 표시 (메뉴가 있는 칸만): 밝은 선 화살표 그림 (글꼴 기호는 작고 흐려 목록인지 알아보기 어려웠다)
+        self._chevron = QLabel()
+        self._chevron.setPixmap(QIcon(str(ASSETS / "chevron-down.png")).pixmap(QSize(12, 12)))
+        self._chevron.setStyleSheet("background: transparent;")
+        self._chevron.setToolTip("누르면 목록이 열립니다")
         self._chevron.setVisible(False)
         top.addWidget(self._label)
         top.addStretch(1)

@@ -48,6 +48,7 @@ class Bridge(QObject):
     session_closed = Signal(str)  # notes.md 경로
     summary_loaded = Signal(object)  # Summarizer, 또는 올리다 난 예외
     mt_switched = Signal(object, str)  # 새 Translator (실패하면 None), 오류 내용
+    live_switched = Signal(bool, str)  # Gemini Live 켬/끔, 오류 내용
     mt_failed = Signal(str)  # 외장 GPU 번역이 계속 실패함 → NPU 로
     sync = Signal(object)  # threading.Event — 앞서 보낸 신호가 모두 처리됐는지 확인용
     update_found = Signal(object, bool)  # (Release 또는 None, 손으로 확인했는가)
@@ -553,6 +554,10 @@ class App:
     def _on_level_tick(self) -> None:
         import time
 
+        live = self.pipe.live is not None
+        if self.loaded and live != getattr(self, "_live_shown", None):  # Gemini Live 연결이 끊겨 이 PC 의 엔진으로 등
+            self._live_shown = live
+            self._sync_mt_menu()
         if self.session is None or self.paused:
             self._last_sound = time.monotonic()
             self._silence_warned = False
@@ -636,6 +641,7 @@ class App:
         b.sync.connect(lambda ev: ev.set())
         b.summary_loaded.connect(self._on_summary_loaded)
         b.mt_switched.connect(self._on_mt_switched)
+        b.live_switched.connect(self._on_live_switched)
         b.mt_failed.connect(self._on_mt_failed)
         b.update_found.connect(self._on_update_found)
         b.update_error.connect(self._on_update_error)
@@ -871,27 +877,33 @@ class App:
 
         return is_llama(self._mt_dev())
 
+    def _live_on(self) -> bool:
+        """지금 Gemini Live 로 받아 적고 번역하는가 (준비 전이면 설정 값)."""
+        return self.pipe.live is not None if self.loaded else bool(self.cfg.cloud_live)
+
     def _mt_label(self) -> str:
+        if self._live_on():
+            return "Gemini Live"
         if not self.cfg.mt_enabled:
             return "꺼짐"
         t = self.pipe.translator
         return self._device_name(getattr(t, "device", None) or self.cfg.mt_device)
 
     def _sync_mt_menu(self) -> None:
-        nv = self._mt_is_nvidia()
-        t = self.pipe.translator
-        dev = (getattr(t, "device", None) or self.cfg.mt_device or "").upper()
-        # 외장 GPU 면 고성능, 아니면 (내장 GPU, NPU, CPU 어느 것이든) 절전
-        for a, want in ((self.a_mode_saver, not nv), (self.a_mode_perf, nv)):
+        live = self._live_on()
+        nv = self._mt_is_nvidia() and not live
+        # 외장 GPU 면 고성능, Gemini Live 면 Live, 아니면 (내장 GPU, NPU, CPU 어느 것이든) 절전
+        for a, want in ((self.a_mode_saver, not nv and not live), (self.a_mode_perf, nv), (self.a_mode_live, live)):
             a.blockSignals(True)
             a.setChecked(want)
             a.blockSignals(False)
         for a in (self.a_mode_saver, self.a_mode_perf):
             a.setEnabled(self.cfg.mt_enabled and not self._mt_switching)
+        self.a_mode_live.setEnabled(not self._mt_switching)
         if not getattr(self, "_perf_available", True):  # 외장 GPU 가 없는 PC: 고성능은 고를 수 없다
             self.a_mode_perf.setEnabled(False)
-        self.overlay.device_label = ("" if not self.cfg.mt_enabled else "바꾸는 중…" if self._mt_switching
-                                     else "고성능" if nv else "절전")
+        self.overlay.device_label = ("바꾸는 중…" if self._mt_switching else "Live" if live
+                                     else "" if not self.cfg.mt_enabled else "고성능" if nv else "절전")
         self._refresh_console()
         self.overlay.update()
         self._refresh_engines()
@@ -900,14 +912,17 @@ class App:
         """노트 창 콘솔: 지금 입력과 모드 (절전 = 외장 GPU 없이, 고성능 = 외장 GPU 로 번역)."""
         if not hasattr(self, "a_mode_saver"):
             return
-        nv = self._mt_is_nvidia()
-        mode = "고성능" if nv else "절전"
+        live = self._live_on()
+        nv = self._mt_is_nvidia() and not live
+        mode = "Gemini Live" if live else "고성능" if nv else "절전"
         if self._mt_switching:
             device = "바꾸는 중…"
         elif not self.cfg.mt_enabled:
             device = f"{mode} (번역 꺼짐)"
         elif self.cfg.source_language == "ko":
             device = f"{mode} (번역 쉼)"  # 한국어는 번역하지 않는다 (모델은 그대로 두어 영어로 바꾸면 바로 번역)
+        elif live:
+            device = "Gemini Live (클라우드)"
         else:
             device = f"{mode} ({self._mt_label()})"
         korean = self.cfg.source_language == "ko"
@@ -965,6 +980,11 @@ class App:
               if summ is not None else "꺼짐")
         if self.live_only:  # 자막만: 요약 모델이 올라가 있어도 쓰지 않는다
             sm = "안 함 (자막만)"
+        if self.pipe.live is not None:
+            from .cloud_live import live_model
+
+            self.panel.set_engines(f"인식, 번역 Gemini Live({live_model(self.cfg)}, 클라우드)   요약 {sm}")
+            return
         stt_dev = getattr(self.pipe.stt, "device", None) or self.cfg.stt_device
         stt_engine = getattr(self.pipe.stt, "engine", None)
         stt = getattr(stt_engine, "label", None) or "Whisper"
@@ -1062,6 +1082,82 @@ class App:
         if d == "CLOUD":
             return "클라우드 API"
         return {"NPU": "NPU", "CPU": "CPU", "METAL": "Apple GPU"}.get(d, "내장 GPU" if d.startswith("GPU") else dev)
+
+    def _pick_mode(self, dev: str) -> None:
+        """메뉴 '모드' 의 절전, 고성능: Gemini Live 를 쓰는 중이면 먼저 끄고 그 장치로."""
+        if self._live_on() or self.cfg.cloud_live:
+            self._after_live = dev
+            self._set_live_mode(False)
+            return
+        self._set_mt_device(dev)
+
+    def _set_live_mode(self, on: bool, ask: bool = True) -> None:
+        """Gemini Live 켜기/끄기 (기록 중에도 바로). 켤 때 키가 없거나 안내에 동의하지 않으면 그대로 둔다."""
+        parent = self.panel if self.panel.isVisible() else None
+        if self._mt_switching:
+            self._sync_mt_menu()
+            return
+        if on and ask:
+            from .cloud import get_key
+
+            if not get_key("gemini"):
+                QMessageBox.information(parent, "Gemini Live", "Gemini API 키가 없습니다. 메뉴 '용어집, 설정…' 의 "
+                                                               "클라우드 API 탭에서 Google AI Studio 키를 넣어 주세요.")
+                self._sync_mt_menu()
+                return
+            if not self.cfg.cloud_consent:
+                ok = QMessageBox.question(
+                    parent, "Gemini Live",
+                    "회의 소리를 Google 의 서버로 보내 받아 적고 번역합니다 (이 PC 의 모델은 쓰지 않습니다).\n\n"
+                    "유료 등급은 보낸 소리 1분에 약 $0.037 의 요금이 들고, 무료 등급은 보낸 내용을 Google 이 제품 개선에 "
+                    "쓸 수 있습니다. 보안이 필요한 회의에는 쓰지 마세요. 계속할까요?")
+                if ok != QMessageBox.StandardButton.Yes:
+                    self._sync_mt_menu()
+                    return
+                self.cfg.cloud_consent = True
+        self.cfg.cloud_live = on
+        self.cfg.save()
+        if not self.loaded or (self.pipe.live is not None) == on:
+            self._sync_mt_menu()  # 준비 전이면 준비할 때 이대로
+            after, self._after_live = getattr(self, "_after_live", None), None
+            if after and not on:
+                self._set_mt_device(after)
+            return
+        self._mt_switching = True
+        self._sync_mt_menu()
+        what = "Gemini Live (클라우드)" if on else "이 PC 의 엔진"
+        extra = "" if on or self.pipe.stt is not None else ", 처음이면 모델을 올리느라 조금 걸립니다"
+        self.overlay.toast(f"{what} 로 바꾸는 중…{extra}", 5)
+        self.panel.set_status(f"{what} 로 바꾸는 중…")
+        threading.Thread(target=self._switch_live, args=(on,), name="live-switch", daemon=True).start()
+
+    def _switch_live(self, on: bool) -> None:
+        try:
+            self.pipe.set_live(on)
+        except Exception as e:  # noqa: BLE001
+            self.b.live_switched.emit(on, str(e).splitlines()[0][:200] if str(e) else type(e).__name__)
+            return
+        self.b.live_switched.emit(on, "")
+
+    def _on_live_switched(self, on: bool, err: str) -> None:
+        self._mt_switching = False
+        after, self._after_live = getattr(self, "_after_live", None), None
+        if err:
+            self.cfg.cloud_live = self.pipe.live is not None
+            self.cfg.save()
+            self._sync_mt_menu()
+            self._on_error(f"{'Gemini Live 를 켜지' if on else 'Gemini Live 를 끄지'} 못했습니다: {err}")
+            return
+        self._live_shown = self.pipe.live is not None
+        self._sync_mt_menu()
+        self.overlay.toast("Gemini Live 로 받아 적고 번역합니다 (클라우드)" if on else
+                           f"이 PC 의 엔진으로 받아 적고 번역합니다 ({self._mt_label()})", 3.5)
+        if after and not on:
+            self._set_mt_device(after)
+        if self.session is not None:
+            self._set_live_status()
+        elif self.loaded and not self.finishing:
+            self._show_idle()
 
     def _mt_is_cloud(self) -> bool:
         from .cloud import is_cloud
@@ -1250,7 +1346,7 @@ class App:
         self.a_mode_saver = QAction(f"절전 — 외장 GPU 없이, 번역은 {saver_dev} (요약 끔)", self.m_mt, checkable=True)
         self.a_mode_saver.setToolTip("외장 GPU 를 쓰지 않습니다. 이 PC 의 내장 GPU, NPU 중 가장 빠르고 정확한 것으로 번역하고, "
                                      "실시간 요약은 끕니다 (노트 창에서 다시 켤 수 있음)")
-        self.a_mode_saver.triggered.connect(lambda: self._set_mt_device(self.cfg.mt_device_saver or "IGPU"))
+        self.a_mode_saver.triggered.connect(lambda: self._pick_mode(self.cfg.mt_device_saver or "IGPU"))
         perf_name = device_name(NVIDIA)
         self.a_mode_perf = QAction(f"고성능 — {perf_name} 로 번역 (요약 켬)" if hw is None or dgpu is not None
                                    else "고성능 — 이 PC 에는 쓸 외장 GPU 가 없습니다", self.m_mt, checkable=True)
@@ -1260,12 +1356,19 @@ class App:
                                     "메모리 6GB 이상의 외장 GPU (NVIDIA, AMD, Intel Arc) 가 있어야 합니다")
         self.a_mode_perf.setEnabled(hw is None or dgpu is not None)
         self._perf_available = hw is None or dgpu is not None
-        self.a_mode_perf.triggered.connect(lambda: self._set_mt_device(NVIDIA))
-        for a in (self.a_mode_saver, self.a_mode_perf):
+        self.a_mode_perf.triggered.connect(lambda: self._pick_mode(NVIDIA))
+        self.a_mode_live = QAction("Gemini Live — 클라우드로 받아 적기와 번역 (이 PC 의 모델을 쓰지 않음)", self.m_mt,
+                                   checkable=True)
+        self.a_mode_live.setToolTip("소리를 Google 의 실시간 통역 모델(gemini-4-live-translate)로 보내 원문과 번역을 함께 "
+                                    "받습니다. 이 PC 는 거의 일하지 않습니다. 회의 소리가 Google 로 나가고, 유료 등급은 "
+                                    "1분에 약 $0.037 입니다. 사람(화자) 구분은 하지 않습니다")
+        self.a_mode_live.triggered.connect(lambda: self._set_live_mode(True))
+        for a in (self.a_mode_saver, self.a_mode_perf, self.a_mode_live):
             g.addAction(a)
             self.m_mt.addAction(a)
-        self.a_mode_saver.setChecked(not is_nvidia(cfg.mt_device))
-        self.a_mode_perf.setChecked(is_nvidia(cfg.mt_device))
+        self.a_mode_saver.setChecked(not is_nvidia(cfg.mt_device) and not cfg.cloud_live)
+        self.a_mode_perf.setChecked(is_nvidia(cfg.mt_device) and not cfg.cloud_live)
+        self.a_mode_live.setChecked(bool(cfg.cloud_live))
         self.m_mt.setToolTipsVisible(True)
         self.m_mt.addSeparator()
         self.a_live = self._act("즉시 번역 (받아 적는 대로 바로 띄우고, 문장이 끝나면 고침)", self._set_mt_live, True,
@@ -1868,6 +1971,9 @@ class App:
         self.a_live.blockSignals(True)
         self.a_live.setChecked(self.cfg.mt_live)
         self.a_live.blockSignals(False)
+        if bool(old.cloud_live) != bool(self.cfg.cloud_live):  # Gemini Live 켜기/끄기도 바로 (안내, 동의는 설정 창이)
+            self.cfg.cloud_live = old.cloud_live
+            self._set_live_mode(not old.cloud_live, ask=False)
         summary_changed = old.summary_enabled != self.cfg.summary_enabled
         if summary_changed:  # 요약 켜기/끄기는 바로
             self._set_summary_enabled(self.cfg.summary_enabled)

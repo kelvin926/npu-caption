@@ -306,11 +306,10 @@ class SettingsDialog(QDialog):
                 lay_i.addRow(filler)
         lay = QVBoxLayout(self)
         lay.addWidget(tabs)
-        # 스타일시트를 입히면 위/아래 화살표가 빈 칸으로 보여서 숫자만 직접 적게 한다 (휠, 방향키로도 바뀜).
-        # 탭들이 이 창에 붙은 뒤에 찾아야 한다 (그 전에는 이 창의 자식이 아니라 하나도 안 찾아진다)
+        # 숫자 칸의 위/아래 단추는 스타일시트(app/panel.py)의 밝은 화살표 그림으로 보인다 (직접 적기, 휠, 방향키도 됨)
         for sb in self.findChildren(QAbstractSpinBox):
-            sb.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
-        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+            sb.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.UpDownArrows)
+        bb =QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
         bb.button(QDialogButtonBox.StandardButton.Save).setText("저장")
         bb.button(QDialogButtonBox.StandardButton.Save).setObjectName("Primary")
         bb.button(QDialogButtonBox.StandardButton.Cancel).setText("취소")
@@ -372,29 +371,52 @@ class SettingsDialog(QDialog):
                 prov.addItem(PROVIDERS[p], p)
             cur = getattr(cfg, f"cloud_{task}_provider", "")
             prov.setCurrentIndex(max(0, prov.findData(cur)))
-            model = QComboBox()
-            model.setEditable(True)
-            load = QPushButton("목록")
-            load.setToolTip("이 키로 쓸 수 있는 모델을 그 회사에서 불러옵니다")
+            model = QComboBox()  # 그 회사의 가장 싸고 빠른 모델만 (직접 적지 않는다)
+            model.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+            model.setMinimumContentsLength(18)
             self.cloud_use[task], self.cloud_provider[task], self.cloud_model[task] = use, prov, model
             self._fill_models(task, getattr(cfg, f"cloud_{task}_model", ""))
             prov.currentIndexChanged.connect(lambda _=0, t=task: self._fill_models(t, ""))
-            load.clicked.connect(lambda _=False, t=task: self._load_models(t))
             use.toggled.connect(lambda on, t=task: self._use_cloud(t, on))
             combos[task].currentIndexChanged.connect(lambda _=0, t=task: self._sync_use(t))
             grid.addWidget(use, row, 0)
             grid.addWidget(prov, row, 1)
             grid.addWidget(model, row, 2)
-            grid.addWidget(load, row, 3)
         v.addLayout(grid)
-        note = QLabel("받아 적기는 OpenAI, Gemini 만 됩니다 (Claude 는 소리를 받지 않음). 번역은 짧은 문장을 바로 보내고 "
-                      "써지는 대로 자막에 띄웁니다. 모델을 비우거나 그대로 두면 그 회사의 권장 모델을 씁니다.")
+        note = QLabel("모델은 회사마다 가장 싸고 빠른 것만 고를 수 있습니다 (Claude Haiku, GPT-6 Luna, Gemini Flash Lite). "
+                      "요금은 유료 등급 기준이고, 글은 백만 토큰당 값입니다. "
+                      "받아 적기는 OpenAI, Gemini 만 됩니다 (Claude 는 소리를 받지 않음). "
+                      "Gemini 무료 등급은 Flash Lite 를 1분에 15번, 하루 500번까지만 부를 수 있어 긴 회의 번역에는 "
+                      "모자랄 수 있고, 무료 등급으로 보낸 내용은 Google 이 제품 개선에 쓸 수 있습니다.")
         note.setObjectName("Muted")
         note.setWordWrap(True)
         v.addWidget(note)
         self.cloud_previews = QCheckBox("말하는 도중에도 미리 번역 (자막이 더 빨리 뜨지만 요청이 몇 배로 늘어 요금이 커집니다)")
         self.cloud_previews.setChecked(cfg.cloud_previews)
         v.addWidget(self.cloud_previews)
+
+        # Gemini Live: 받아 적기와 번역을 함께 (메뉴 '모드' 의 세 번째와 같은 설정)
+        from .cloud_live import LIVE_MODELS, LIVE_NOTES, live_model
+
+        v.addSpacing(8)
+        v.addWidget(QLabel("<b>Gemini Live (실시간 통역)</b>"))
+        live_row = QHBoxLayout()
+        self.cloud_live = QCheckBox("받아 적기와 번역을 함께 Gemini Live 로")
+        self.cloud_live.setChecked(bool(cfg.cloud_live))
+        self.cloud_live_model = QComboBox()
+        for m in LIVE_MODELS:
+            self.cloud_live_model.addItem(f"{m}  ({LIVE_NOTES.get(m, '')})", m)
+        self.cloud_live_model.setCurrentIndex(max(0, self.cloud_live_model.findData(live_model(cfg))))
+        live_row.addWidget(self.cloud_live)
+        live_row.addWidget(self.cloud_live_model, 1)
+        v.addLayout(live_row)
+        live_note = QLabel("소리를 그대로 Google 로 보내 원문과 번역을 1초 안팎으로 함께 받습니다 (이 PC 의 모델은 쓰지 않음, "
+                           "메뉴 '모드' 에서도 고를 수 있음). 무료 등급도 요청 수 제한이 없어 긴 회의에 맞습니다. "
+                           "사람(화자) 구분은 하지 않고, 한국어로 말한 문장은 원문만 적습니다. 켜면 위의 받아 적기, "
+                           "번역 설정보다 먼저 쓰고, 연결이 안 되면 이 PC 의 엔진으로 대신합니다.")
+        live_note.setObjectName("Muted")
+        live_note.setWordWrap(True)
+        v.addWidget(live_note)
         self.cloud_status = QLabel("")
         self.cloud_status.setObjectName("Muted")
         self.cloud_status.setWordWrap(True)
@@ -407,18 +429,16 @@ class SettingsDialog(QDialog):
         return w
 
     def _fill_models(self, task: str, current: str) -> None:
-        from .cloud import DEFAULT_MODELS, MODEL_CHOICES, STT_MODEL_CHOICES
+        """모델 목록: 이름과 요금 (값은 모델 이름). 고를 수 없는 예전 모델이 적혀 있으면 기본 모델로."""
+        from .cloud import model_choices, model_note
 
         prov = self.cloud_provider[task].currentData()
         box = self.cloud_model[task]
         box.clear()
-        choices = (STT_MODEL_CHOICES if task == "stt" else MODEL_CHOICES).get(prov, [])
-        for m in choices:
-            box.addItem(m)
-        want = current or DEFAULT_MODELS.get((prov, task), "")
-        if want and box.findText(want) < 0:
-            box.addItem(want)
-        box.setCurrentText(want)
+        for m in model_choices(prov, task):
+            note = model_note(m, task)
+            box.addItem(f"{m}  ({note})" if note else m, m)
+        box.setCurrentIndex(max(0, box.findData(current)))
 
     def _typed_key(self, provider: str) -> str:
         from .cloud import get_key
@@ -440,31 +460,6 @@ class SettingsDialog(QDialog):
             self.cloud_status.setText(f"{PROVIDERS[provider]}: 연결하지 못했습니다 ({str(e)[:160]})")
         finally:
             QApplication.restoreOverrideCursor()
-
-    def _load_models(self, task: str) -> None:
-        from .cloud import PROVIDERS, list_models
-
-        prov = self.cloud_provider[task].currentData()
-        key = self._typed_key(prov)
-        if not key:
-            self.cloud_status.setText(f"{PROVIDERS[prov]}: 키를 먼저 넣으세요")
-            return
-        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-        try:
-            models = list_models(prov, key)
-        except Exception as e:  # noqa: BLE001
-            self.cloud_status.setText(f"{PROVIDERS[prov]}: 목록을 불러오지 못했습니다 ({str(e)[:160]})")
-            return
-        finally:
-            QApplication.restoreOverrideCursor()
-        if task == "stt":
-            models = [m for m in models if "transcribe" in m or "whisper" in m or m.startswith("gemini")] or models
-        box = self.cloud_model[task]
-        current = box.currentText()
-        box.clear()
-        box.addItems(models)
-        box.setCurrentText(current if current in models or not models else current)
-        self.cloud_status.setText(f"{PROVIDERS[prov]}: 모델 {len(models)}개를 불러왔습니다")
 
     def _device_combo(self, task: str) -> QComboBox:
         return {"stt": self.dev_stt, "mt": self.dev_mt, "summary": self.dev_sum}[task]
@@ -503,17 +498,21 @@ class SettingsDialog(QDialog):
                     QMessageBox.warning(self, "API 키", str(e))
                     return
         used = [t for t, _ in self._TASKS if self._device_combo(t).currentData() == "CLOUD"]
-        if used:
-            missing = sorted({PROVIDERS[self.cloud_provider[t].currentData()] for t in used
-                              if not get_key(self.cloud_provider[t].currentData())})
+        live = self.cloud_live.isChecked()
+        if used or live:
+            providers = {self.cloud_provider[t].currentData() for t in used} | ({"gemini"} if live else set())
+            missing = sorted({PROVIDERS[p] for p in providers if not get_key(p)})
             if missing:
                 QMessageBox.warning(self, "클라우드 API", f"{', '.join(missing)} API 키가 없습니다. 키를 넣거나 그 작업을 끄세요.")
                 return
             if not self.cfg.cloud_consent and not self._consented:
                 names = dict(self._TASKS)
-                lines = "\n".join(
-                    f"- {names[t]}: {'말소리' if t == 'stt' else '받아 적은 글'} 을(를) "
-                    f"{PROVIDERS[self.cloud_provider[t].currentData()]} 로 보냅니다" for t in used)
+                rows = [f"- {names[t]}: {'말소리' if t == 'stt' else '받아 적은 글'} 을(를) "
+                        f"{PROVIDERS[self.cloud_provider[t].currentData()]} 로 보냅니다" for t in used]
+                if live:
+                    rows.insert(0, "- 받아 적기와 번역 (Gemini Live): 말소리를 Gemini 로 보냅니다 "
+                                   "(무료 등급은 Google 이 제품 개선에 쓸 수 있음)")
+                lines = "\n".join(rows)
                 ok = QMessageBox.question(
                     self, "클라우드 API",
                     f"다음 작업은 이 컴퓨터 밖, 그 회사의 서버에서 처리합니다.\n\n{lines}\n\n"
@@ -610,13 +609,18 @@ class SettingsDialog(QDialog):
         c.diarize_device = self.dev_dia.currentData()
         for task in ("stt", "mt", "summary"):
             setattr(c, f"cloud_{task}_provider", self.cloud_provider[task].currentData())
-            model = self.cloud_model[task].currentText().strip()
+            model = self.cloud_model[task].currentData() or ""
             from .cloud import DEFAULT_MODELS
 
             # 기본 모델을 그대로 두면 비워 둔다 (다음 판에서 기본 모델이 바뀌면 따라가게)
             default = DEFAULT_MODELS.get((self.cloud_provider[task].currentData(), task), "")
             setattr(c, f"cloud_{task}_model", "" if model == default else model)
         c.cloud_previews = self.cloud_previews.isChecked()
+        c.cloud_live = self.cloud_live.isChecked()
+        from .cloud_live import LIVE_MODELS
+
+        live_m = self.cloud_live_model.currentData() or ""
+        c.cloud_live_model = "" if live_m == LIVE_MODELS[0] else live_m
         c.cloud_consent = self.cfg.cloud_consent or self._consented
         c.update_check = self.update_check.isChecked()
         c.glossary_enabled = self.gloss_on.isChecked()

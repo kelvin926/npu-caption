@@ -66,27 +66,36 @@ class ClaudeTest(unittest.TestCase):
             llm = cloud.CloudLLM(_cfg(cloud_mt_provider="claude", cloud_mt_model=model), "mt")
         return llm, calls
 
-    def test_streams_and_uses_fallback_on_opus(self):
-        llm, calls = self._llm("")  # 비우면 기본 모델 (claude-opus-5-5)
+    def test_streams_haiku_without_thinking(self):
+        llm, calls = self._llm("")  # 비우면 기본 모델 (가장 싸고 빠른 claude-haiku-5-5)
         seen = []
         out = llm.chat("번역하라", "Hello", 64, on_partial=seen.append, history=[("Hi", "안녕")])
         self.assertEqual(out, "안녕하세요")
         self.assertEqual(seen, ["안녕", "안녕하세요"])  # 써지는 대로 자막에
         kind, kw = calls[0]
-        self.assertEqual(kind, "beta")
-        self.assertEqual(kw["model"], "claude-opus-5-5")
-        self.assertEqual(kw["fallbacks"], "default")
-        self.assertEqual(kw["betas"], ["server-side-fallback-2026-07-01"])
-        self.assertEqual(kw["output_config"], {"effort": "low"})  # 번역은 생각을 가장 적게
-        self.assertGreater(kw["max_tokens"], 64)  # 생각한 토큰 몫까지
+        self.assertEqual(kind, "plain")  # 서버 쪽 대체(beta) 없이
+        self.assertEqual(kw["model"], "claude-haiku-5-5")
+        self.assertNotIn("fallbacks", kw)
+        self.assertEqual(kw["thinking"], {"type": "disabled"})  # 번역은 생각 없이
+        self.assertEqual(kw["output_config"], {"effort": "low"})
+        self.assertGreater(kw["max_tokens"], 64)
         self.assertEqual(kw["messages"][0], {"role": "user", "content": "Hi"})
         self.assertFalse(llm.previews)  # 미리 번역은 켰을 때만 (요금)
 
-    def test_haiku_has_no_server_fallback_and_refusal_raises(self):
-        llm, calls = self._llm("claude-haiku-5-5", stop="refusal")
+    def test_old_expensive_model_becomes_haiku_and_refusal_raises(self):
+        llm, calls = self._llm("claude-opus-5-5", stop="refusal")  # 예전 판 설정
         with self.assertRaises(RuntimeError):
             llm.chat("s", "u", 32)
-        self.assertEqual(calls[0][0], "plain")
+        self.assertEqual(calls[0][1]["model"], "claude-haiku-5-5")
+
+    def test_summary_keeps_thinking_with_low_effort(self):
+        calls = []
+        fake = types.SimpleNamespace(messages=types.SimpleNamespace(
+            stream=lambda **kw: (calls.append(kw), _FakeClaudeStream(("요약",)))[1]))
+        with mock.patch.object(cloud, "get_key", return_value="k"), mock.patch.object(cloud, "_client", return_value=fake):
+            cloud.CloudLLM(_cfg(cloud_summary_provider="claude"), "summary").chat("s", "u", 300)
+        self.assertNotIn("thinking", calls[0])
+        self.assertEqual(calls[0]["output_config"], {"effort": "low"})
 
     def test_stop_early(self):
         llm, _ = self._llm("", pieces=("a", "b", "c"))
@@ -118,7 +127,7 @@ class OpenAITest(unittest.TestCase):
             llm = cloud.CloudLLM(_cfg(cloud_summary_provider="openai"), "summary")
             out = llm.chat("요약하라", "회의 내용", 200)
         self.assertEqual(out, "좋은 아침")
-        self.assertEqual(calls[0]["model"], "gpt-6.2-astra")
+        self.assertEqual(calls[0]["model"], "gpt-6-luna")
         self.assertEqual(calls[0]["reasoning"], {"effort": "low"})
         self.assertNotIn("reasoning", calls[1])  # 추론 정도를 받지 않는 모델이면 빼고 다시
         self.assertEqual(calls[1]["instructions"], "요약하라")
@@ -141,11 +150,65 @@ class GeminiTest(unittest.TestCase):
             out = llm.chat("번역하라", "Hello everyone", 64, history=[("Hi", "안녕")])
         self.assertEqual(out, "여러분, 안녕하세요")
         kw = calls[0]
-        self.assertEqual(kw["model"], "gemini-4-hydrogen")
-        self.assertEqual(kw["generation_config"], {"thinking_level": "low"})
+        self.assertEqual(kw["model"], "gemini-3.5-flash-lite")
+        self.assertEqual(kw["generation_config"], {"thinking_level": "minimal"})  # 번역은 생각을 가장 적게
         self.assertTrue(kw["stream"])
         self.assertIn("Hello everyone", kw["input"])
         self.assertIn("Hi → 안녕", kw["input"])  # 앞 문장은 맥락으로
+
+    def test_retry_without_thinking_level(self):
+        """생각 정도를 받지 않는 모델(예: Gemma)이면 400 을 받고 빼고 다시 부른다."""
+        calls = []
+
+        def create(**kw):
+            calls.append(kw)
+            if "generation_config" in kw:
+                raise RuntimeError("400 INVALID_ARGUMENT. Thinking level is not supported for this model.")
+            return iter([types.SimpleNamespace(event_type="step.delta",
+                                               delta=types.SimpleNamespace(type="text", text="안녕"))])
+
+        fake = types.SimpleNamespace(interactions=types.SimpleNamespace(create=create))
+        with mock.patch.object(cloud, "get_key", return_value="k"), mock.patch.object(cloud, "_client", return_value=fake):
+            out = cloud.CloudLLM(_cfg(cloud_mt_provider="gemini", cloud_mt_model="gemini-3.1-flash-lite"), "mt").chat(
+                "s", "Hi", 32)
+        self.assertEqual(out, "안녕")
+        self.assertEqual([c["model"] for c in calls], ["gemini-3.1-flash-lite"] * 2)
+        self.assertNotIn("generation_config", calls[1])
+
+    def test_other_errors_are_not_retried(self):
+        calls = []
+
+        def create(**kw):
+            calls.append(kw)
+            raise RuntimeError("503 UNAVAILABLE. high demand")
+
+        fake = types.SimpleNamespace(interactions=types.SimpleNamespace(create=create))
+        with mock.patch.object(cloud, "get_key", return_value="k"), mock.patch.object(cloud, "_client", return_value=fake):
+            with self.assertRaises(RuntimeError):
+                cloud.CloudLLM(_cfg(cloud_mt_provider="gemini"), "mt").chat("s", "Hi", 32)
+        self.assertEqual(len(calls), 1)
+
+
+class ModelChoiceTest(unittest.TestCase):
+    def test_only_cheapest_fast_models(self):
+        self.assertEqual(cloud.model_choices("claude", "mt"), ["claude-haiku-5-5"])
+        self.assertEqual(cloud.model_choices("openai", "summary"), ["gpt-6-luna"])
+        self.assertEqual(cloud.model_choices("openai", "stt"), ["gpt-transcribe"])
+        self.assertEqual(cloud.model_choices("gemini", "mt"), ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"])
+        self.assertEqual(cloud.model_choices("claude", "stt"), [])
+        for (prov, task), model in cloud.DEFAULT_MODELS.items():
+            self.assertEqual(cloud.model_choices(prov, task)[0], model)
+            self.assertTrue(cloud.model_note(model, task))  # 설정 창에 요금이 보인다
+
+    def test_old_settings_are_coerced(self):
+        for prov, task, old, want in (("claude", "summary", "claude-opus-5-5", "claude-haiku-5-5"),
+                                      ("openai", "mt", "gpt-6.1-terra", "gpt-6-luna"),
+                                      ("openai", "stt", "gpt-live-transcribe", "gpt-transcribe"),
+                                      ("gemini", "summary", "gemini-4-carbon", "gemini-3.5-flash-lite"),
+                                      ("gemini", "stt", "gemini-4-hydrogen", "gemini-3.5-flash-lite"),
+                                      ("gemini", "mt", "gemini-3.1-flash-lite", "gemini-3.1-flash-lite")):
+            cfg = _cfg(**{f"cloud_{task}_provider": prov, f"cloud_{task}_model": old})
+            self.assertEqual(cloud.model_for(cfg, task), (prov, want))
 
 
 class CloudSTTTest(unittest.TestCase):
@@ -174,6 +237,8 @@ class CloudSTTTest(unittest.TestCase):
         with mock.patch.object(cloud, "get_key", return_value="k"), mock.patch.object(cloud, "_client", return_value=fake):
             stt = cloud.CloudSTT(_cfg(cloud_stt_provider="gemini"))
             self.assertEqual(stt.generate(np.zeros(16000, np.float32), "auto", ""), "안녕하세요")
+        self.assertEqual(calls[0]["model"], "gemini-3.5-flash-lite")
+        self.assertEqual(calls[0]["generation_config"], {"thinking_level": "minimal"})
         items = calls[0]["input"]
         self.assertEqual(items[1]["type"], "audio")
         self.assertEqual(items[1]["mime_type"], "audio/wav")
@@ -359,7 +424,9 @@ class RealSDKFakeServerTest(unittest.TestCase):
         self.assertEqual(seen[0], "여러분, ")
         path, body = self.api.requests[-1]
         self.assertTrue(path.startswith("/v1/messages"))
-        self.assertEqual(body["fallbacks"], "default")
+        self.assertEqual(body["model"], "claude-haiku-5-5")
+        self.assertNotIn("fallbacks", body)
+        self.assertEqual(body["thinking"], {"type": "disabled"})
         self.assertEqual(body["output_config"], {"effort": "low"})
         self.assertTrue(body["stream"])
 
@@ -367,6 +434,7 @@ class RealSDKFakeServerTest(unittest.TestCase):
         llm = cloud.CloudLLM(_cfg(cloud_summary_provider="openai"), "summary")
         self.assertEqual(llm.chat("요약하라", "회의", 200), "좋은 아침입니다.")
         body = self.api.requests[-1][1]
+        self.assertEqual(body["model"], "gpt-6-luna")
         self.assertEqual(body["reasoning"], {"effort": "low"})
         self.assertEqual(body["instructions"], "요약하라")
         stt = cloud.CloudSTT(_cfg(cloud_stt_provider="openai"))
@@ -381,7 +449,8 @@ class RealSDKFakeServerTest(unittest.TestCase):
         self.assertEqual(llm.chat("번역하라", "Hello", 64), "안녕하세요")
         path, body = self.api.requests[-1]
         self.assertIn("/interactions", path)
-        self.assertEqual(body["model"], "gemini-4-hydrogen")
+        self.assertEqual(body["model"], "gemini-3.5-flash-lite")
+        self.assertEqual(body["generation_config"], {"thinking_level": "minimal"})
         stt = cloud.CloudSTT(_cfg(cloud_stt_provider="gemini"))
         self.assertEqual(stt.generate(np.zeros(16000, np.float32), "en", ""), "Hello there.")
         body = self.api.requests[-1][1]
@@ -389,7 +458,7 @@ class RealSDKFakeServerTest(unittest.TestCase):
         items = body["input"][0]["content"] if body["input"][0].get("type") == "user_input" else body["input"]
         self.assertEqual([i["type"] for i in items], ["text", "audio"])
         self.assertEqual(items[1]["mime_type"], "audio/wav")
-        self.assertEqual(body["generation_config"], {"thinking_level": "low"})
+        self.assertEqual(body["generation_config"], {"thinking_level": "minimal"})
 
     def test_list_models(self):
         self.assertEqual(cloud.list_models("claude", "k"), ["claude-opus-5-5"])

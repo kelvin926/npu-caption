@@ -66,6 +66,10 @@ DIARIZE_SOURCES = ("other", "room")  # 여러 사람이 섞여 들리는 입력 
 _SR = 16000
 
 
+def _first_line(e: Exception) -> str:
+    return (str(e) or type(e).__name__).splitlines()[0][:200]
+
+
 def looks_korean(text: str, lang: str) -> bool:
     if lang == "ko":
         return True
@@ -211,6 +215,10 @@ class Pipeline:
         self._fallback_asked = -1e9
         self.stt = None
         self.translator = None
+        # Gemini Live (cloud_live.LiveEngine): 고르면 받아 적기와 번역을 함께 클라우드로 (이 PC 의 모델은 올리지 않는다)
+        self.live = None
+        self.live_fell_back = False  # Gemini Live 를 못 써서 이 PC 의 엔진으로 대신하는 중 (설정은 그대로 둠)
+        self._live_lock = threading.Lock()
         self.diarizer = None  # speakers.Diarizer (사람 구분)
         self._diarizer_tried = False
         self._room_gate = LevelGate()  # 마이크만(대면) 모드: 대화보다 한참 작은 주변 소리 거르기
@@ -233,6 +241,80 @@ class Pipeline:
     # ------------------------------------------------------------------ 로딩
     def load_models(self) -> None:
         """시간이 오래 걸린다 (첫 실행 시 NPU 컴파일). 백그라운드 스레드에서 호출할 것."""
+        if getattr(self.cfg, "cloud_live", False):
+            try:
+                self._start_live()
+                return
+            except Exception as e:  # noqa: BLE001  키, 인터넷, 모델 문제: 이 PC 의 엔진으로
+                self.live_fell_back = True
+                self.ev.error(f"Gemini Live 에 연결하지 못해 이 PC 에서 받아 적고 번역합니다: {_first_line(e)}")
+        self._load_local()
+
+    # ------------------------------------------------------------------ Gemini Live
+    def _start_live(self) -> None:
+        """Gemini Live 를 연결해 보고 (키, 모델, 인터넷 확인) 소리를 그쪽으로 보내기 시작한다."""
+        from .cloud_live import LiveEngine
+
+        self.ev.status("Gemini Live 연결 확인 중…")
+        eng = LiveEngine(self.cfg, self.ev, self._ids, self.glossary, mt_paused=lambda: self.mt_paused,
+                         on_fail=self._live_failed)
+        try:
+            eng.check()
+        except Exception:
+            eng.close()
+            raise
+        for sp in list(self.sources):  # 이 PC 의 엔진으로 받던 문장은 마무리 (뒤로는 Live 로)
+            self._audio_q.put((sp, np.zeros(0, np.float32), -1.0))
+        with self._live_lock:
+            self.live = eng
+        self.live_fell_back = False
+        self.ev.status("Gemini Live 준비 완료 (받아 적기와 번역을 함께, 클라우드)")
+
+    def _live_failed(self, msg: str) -> None:
+        """Gemini Live 연결이 계속 실패한다 (기록 중): 이 PC 의 엔진으로 바꿔 이어 간다."""
+        with self._live_lock:
+            eng, self.live = self.live, None
+        if eng is None:
+            return
+        self.live_fell_back = True
+        self.ev.error(f"Gemini Live 연결이 계속 끊겨 이 PC 에서 받아 적고 번역합니다: {msg}")
+        try:
+            eng.close()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            if self.stt is None:
+                self._load_local()
+            self.ev.status("이 PC 의 엔진으로 이어 받아 적습니다")
+        except Exception as e:  # noqa: BLE001
+            self.ev.error(f"이 PC 의 엔진도 올리지 못했습니다: {e}")
+
+    def set_live(self, on: bool) -> None:
+        """Gemini Live 켜기/끄기 (기록 중에도). 오래 걸릴 수 있어 백그라운드 스레드에서 부를 것. 실패하면 예외."""
+        if on:
+            if self.live is None:
+                self._start_live()
+            return
+        if self.live is None:
+            return
+        if self.stt is None:  # 처음부터 Live 로 시작했으면 이 PC 의 모델이 아직 없다: 먼저 올린다
+            self._load_local()
+        with self._live_lock:
+            eng, self.live = self.live, None
+        self.live_fell_back = False
+        for sp in list(eng.streams):
+            eng.flush(sp)
+        end = time.monotonic() + 8.0  # 보낸 말의 원문, 번역이 마저 오기를 잠깐 기다린다
+        while not eng.idle() and time.monotonic() < end:
+            time.sleep(0.1)
+        eng.finish()
+        eng.close()
+
+    def engines_label(self) -> str:
+        return "Gemini Live" if self.live is not None else ""
+
+    def _load_local(self) -> None:
+        """이 PC 의 받아 적기(Whisper), 번역 모델을 올린다."""
         from .stt import SpeechRecognizer
 
         first = ", 첫 실행은 10분 가까이 걸릴 수 있음" if self.cfg.stt_device.upper().startswith("NPU") else ""
@@ -402,7 +484,8 @@ class Pipeline:
                 old.stop()
             except Exception:
                 pass
-        if speaker not in self.segmenters:
+        # Gemini Live 는 문장을 서버가 나눈다: 이 PC 의 문장 나누기(VAD)는 쓸 때(이 PC 의 엔진으로 바꿀 때) 만든다
+        if speaker not in self.segmenters and self.live is None:
             self.segmenters[speaker] = self._make_segmenter(speaker)
         source.paused = self.paused
         source.start()
@@ -415,6 +498,8 @@ class Pipeline:
                 src.stop()
             except Exception:
                 pass
+        if self.live is not None:
+            self.live.flush(speaker)
         self._audio_q.put((speaker, np.zeros(0, np.float32), -1.0))  # 진행 중 문장 마무리
 
     def reset_session(self) -> int:
@@ -438,6 +523,8 @@ class Pipeline:
         self._live_partial = {}
         self._retry_jobs = []  # 지난 기록의 못 한 번역이 새 기록에 섞이지 않게
         self.segmenters = {}
+        if self.live is not None:
+            self.live.reset()  # 새 기록은 맥락 없이 새 연결로
         self._room_gate.reset()
         if self.diarizer is not None:
             self.diarizer.reset()  # 새 기록은 '화자 1' 부터
@@ -448,6 +535,8 @@ class Pipeline:
             self.detach_source(sp)
         self._stop.set()
         self._stt_wake.set()
+        if self.live is not None:
+            self.live.close()
 
     def set_paused(self, paused: bool) -> None:
         self.paused = paused
@@ -455,6 +544,8 @@ class Pipeline:
             src.paused = paused
             if paused:
                 self._audio_q.put((sp, np.zeros(0, np.float32), -1.0))
+                if self.live is not None:
+                    self.live.flush(sp)
 
     def set_mt_paused(self, paused: bool) -> None:
         """번역만 멈춘다 (NPU 를 쉬게). 받아 적기, 기록은 계속한다. 기다리던 말은 마저 번역한다."""
@@ -464,6 +555,8 @@ class Pipeline:
     def set_language(self, code: str) -> None:
         if self.stt is not None:
             self.stt.set_language(code)
+        if self.live is not None:
+            self.live.set_language(code)
 
     def feeder(self, speaker: str) -> Callable[[np.ndarray, float], None]:
         """입력 장치가 부를 콜백 (화자별)."""
@@ -475,6 +568,10 @@ class Pipeline:
                 self._levels[speaker] = (time.monotonic(), 20 * np.log10(rms + 1e-9))
             if self.recorder is not None:
                 self.recorder.add(speaker, audio, t_end)
+            live = self.live
+            if live is not None:  # Gemini Live: 소리를 그대로 클라우드로 (이 PC 에서 문장을 나누지 않는다)
+                live.feed(speaker, audio, t_end)
+                return
             self._audio_q.put((speaker, audio, t_end))
         return feed
 
@@ -485,8 +582,10 @@ class Pipeline:
         return max(vals, default=-90.0)
 
     def _idle(self) -> bool:
+        live = self.live
         return (self._audio_q.empty() and self._stt_q.empty() and self._mt_q.empty() and not self._partials
-                and not self._pending and not self._busy_stt and not self._busy_mt)
+                and not self._pending and not self._busy_stt and not self._busy_mt
+                and (live is None or live.idle()))
 
     def wait_idle(self, timeout: float = 60.0) -> None:
         """쌓인 일이 다 처리될 때까지 기다린다 (기록을 끝낼 때, 테스트). 일을 꺼내 '바쁨' 표시를 하기 전의 아주 짧은 틈을
@@ -517,6 +616,8 @@ class Pipeline:
                 continue
             seg = self.segmenters.get(speaker)
             if seg is None:
+                if t_end < 0:  # 문장을 나눈 적 없는 입력의 '마무리' (Gemini Live 로 받던 입력 등): 할 일 없음
+                    continue
                 seg = self.segmenters[speaker] = self._make_segmenter(speaker)
             if t_end < 0:
                 seg.flush()
@@ -552,6 +653,8 @@ class Pipeline:
         while not self._stop.is_set():
             self._stt_wake.wait(timeout=0.2)
             self._stt_wake.clear()
+            if self.stt is None:  # Gemini Live 로 시작했다가 이 PC 의 엔진으로 바꾸는 중: 모델이 올라올 때까지
+                continue
             self._check_pending()
             while not self._stop.is_set():
                 # 완료된 문장이 항상 우선, 남는 시간에만 중간 결과 처리

@@ -124,6 +124,10 @@ class Config:
     cloud_summary_provider: str = "claude"
     cloud_summary_model: str = ""
     cloud_previews: bool = False  # 말하는 도중의 미리 번역도 API 로 (요청이 몇 배로 늘어 요금이 커진다)
+    # Gemini Live: 받아 적기와 번역을 함께 Google 의 실시간 통역 모델로 (app/cloud_live.py). 메뉴 '모드' 의 세 번째.
+    # 켜면 이 PC 의 Whisper, 번역 모델을 올리지 않는다. 연결이 안 되면 이 PC 의 엔진으로 대신한다
+    cloud_live: bool = False
+    cloud_live_model: str = ""  # 비우면 기본 (gemini-4-live-translate)
     cloud_consent: bool = False  # 글, 소리가 그 회사로 나간다는 안내를 확인했는가
     # --- 새 판 (GitHub 릴리즈)
     update_check: bool = True  # 켤 때 하루 한 번 새 판이 있는지 본다 (app/updater.py)
