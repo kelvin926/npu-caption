@@ -283,8 +283,12 @@ class SettingsDialog(QDialog):
         # ---- 용어집
         w = QWidget()
         v = QVBoxLayout(w)
-        g_hint = QLabel("한 줄에 하나씩 \"원어 = 번역어\" 또는 원어만 적습니다. 번역, 요약에 반영되고,\n"
-                        "비슷한 발음으로 잘못 인식된 단어(예: LiDAR → rider)를 바로잡는 데 쓰입니다.")
+        self.gloss_on = QCheckBox("용어집 쓰기 (받아 적기, 번역, 요약에 반영)")
+        self.gloss_on.setChecked(cfg.glossary_enabled)
+        v.addWidget(self.gloss_on)
+        g_hint = QLabel("한 줄에 하나씩 \"원어 = 번역어\" 또는 원어만 적습니다. 켜면 번역어를 맞추고 비슷한 발음으로 "
+                        "잘못 인식된 단어(예: LiDAR → rider)를 바로잡지만, 용어에 끌려 엉뚱하게 받아 적거나 번역이 나빠지기도 해서 "
+                        "기본으로 끕니다. 꼭 맞춰야 하는 이름, 용어가 있는 회의에서만 켜세요. 꺼도 적어 둔 내용은 남습니다.")
         g_hint.setObjectName("Muted")
         g_hint.setWordWrap(True)
         v.addWidget(g_hint)
@@ -615,6 +619,7 @@ class SettingsDialog(QDialog):
         c.cloud_previews = self.cloud_previews.isChecked()
         c.cloud_consent = self.cfg.cloud_consent or self._consented
         c.update_check = self.update_check.isChecked()
+        c.glossary_enabled = self.gloss_on.isChecked()
         return c
 
     def glossary_text(self) -> str:

@@ -11,6 +11,7 @@
   (NPU 의 Whisper 는 initial_prompt 를 지원하지 않는다). 다만 한국어, 일본어, 중국어를 받아 적을 때는
   넣지 않는다: 영어 힌트에 끌려 영어 문장을 지어낸다 (app/stt.py 의 _NO_HINT_LANGS).
 - 요약 LLM 에도 같은 용어집을 넘긴다.
+- 기본으로 끈다 (설정의 '용어집 쓰기', cfg.glossary_enabled). 끄면 용어를 적어 두어도 아무 데도 넘기지 않는다.
 """
 from __future__ import annotations
 
@@ -40,9 +41,10 @@ class Term:
 
 
 class Glossary:
-    def __init__(self, path: Path = GLOSSARY_PATH):
+    def __init__(self, path: Path = GLOSSARY_PATH, enabled: bool = True):
         self.path = path
         self.terms: list[Term] = []
+        self.enabled = enabled  # 끄면 용어가 있어도 받아 적기, 번역, 요약에 넘기지 않는다
         self.load()
 
     def load(self) -> None:
@@ -70,7 +72,8 @@ class Glossary:
         self.load()
 
     def __bool__(self) -> bool:
-        return bool(self.terms)
+        """쓸 용어가 있는가 (꺼 두었으면 False: 받아 적기, 번역, 요약이 모두 이것으로 판단한다)."""
+        return self.enabled and bool(self.terms)
 
     def relevant(self, text: str, limit: int = 30) -> list[Term]:
         """text 에 나온 용어만 골라 준다 (용어집이 길 때 프롬프트에 다 넣지 않으려고).

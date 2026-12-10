@@ -79,7 +79,7 @@ class App:
         self._tray_state = ""
         self.qapp.setWindowIcon(self.icon)
 
-        self.glossary = Glossary()
+        self.glossary = Glossary(enabled=cfg.glossary_enabled)
         self.b = Bridge()
         self.loaded = False
         self.session: Session | None = None
@@ -1844,6 +1844,7 @@ class App:
         new = dlg.result_config()
         old = Config(**{f.name: getattr(self.cfg, f.name) for f in fields(Config)})
         self.glossary.save_text(dlg.glossary_text())
+        self.glossary.enabled = new.glossary_enabled
         for f in fields(Config):  # 모든 부품이 같은 cfg 객체를 보므로 값만 바꿔 넣는다
             setattr(self.cfg, f.name, getattr(new, f.name))
         self.cfg.save()

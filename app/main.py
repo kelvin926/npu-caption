@@ -72,7 +72,7 @@ def run_headless(args, cfg: Config) -> int:
     from .pipeline import Events, Pipeline
     from .session import Recorder, Session, fmt_ts
 
-    glossary = Glossary()
+    glossary = Glossary(enabled=cfg.glossary_enabled)
     session = Session.new(source=args.file or "PC 소리")
     finished = threading.Event()
     t_seen: dict[int, float] = {}
