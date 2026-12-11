@@ -39,6 +39,9 @@ jobs:
 
       - name: 설치 (install.sh --yes)
         shell: bash
+        # 설치 파일은 모델을 받지 않는다 (처음 화면에서 받음). 시험에서는 설치 때 받는다
+        env:
+          NPU_CAPTION_MODELS: "1"
         run: bash install.sh --yes --no-launcher
 
       - name: 장치 찾기 결과

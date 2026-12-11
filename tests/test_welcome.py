@@ -21,6 +21,13 @@ from app import welcome as W  # noqa: E402
 from app.config import Config  # noqa: E402
 from app.hardware import Gpu, Hardware  # noqa: E402
 
+
+def PC(**kw) -> Hardware:
+    """Windows x64 PC (시험이 macOS, Linux 기계에서 돌아도 같은 판정이 나오게)."""
+    kw.setdefault("os", "win32")
+    kw.setdefault("arch", "x64")
+    return Hardware(**kw)
+
 _app = QApplication.instance() or QApplication([])
 
 KEY = "AQ.Ab8RN6Kexampleexampleexample0123"  # 모양만 키 (진짜 키가 아니다)
@@ -81,21 +88,21 @@ class HelperTest(unittest.TestCase):
         self.assertEqual(W.local_missing(cfg), [])
 
     def test_estimate(self):
-        self.assertEqual(W.download_estimate(Hardware()), (6.0, 6.0))
-        get, keep = W.download_estimate(Hardware(npu=True))
+        self.assertEqual(W.download_estimate(PC()), (6.0, 6.0))
+        get, keep = W.download_estimate(PC(npu=True))
         self.assertGreater(get, keep)  # A.X 원본을 받아 줄인다
         self.assertAlmostEqual(keep, 6.0 + 4.5 + 3.8)
 
     def test_recommend(self):
-        self.assertEqual(W.recommend(Hardware(ram_gb=8))[0], "cloud")
+        self.assertEqual(W.recommend(PC(ram_gb=8))[0], "cloud")
         self.assertEqual(W.recommend(Hardware(ram_gb=32, os="win32", arch="x64"))[0], "cloud")  # GPU, NPU 가 없는 PC
         arc = Gpu("Intel(R) Arc(TM) Graphics", "", 16000, 16000, False)
-        strong = Hardware(npu=True, ov_gpus={"GPU.0": (arc.name, False)}, ram_gb=32, cards=[arc])
+        strong = PC(npu=True, ov_gpus={"GPU.0": (arc.name, False)}, ram_gb=32, cards=[arc])
         self.assertEqual(W.recommend(strong)[0], "local")
         # 번역 엔진을 받기 전 (운영체제가 알려 준 GPU 만): 외장 GPU 로 번역, 받아 적기는 CPU
-        rtx = Hardware(ram_gb=32, threads=16, cards=[Gpu("NVIDIA GeForce RTX 3060", "", 12288, 12288, True)])
+        rtx = PC(ram_gb=32, threads=16, cards=[Gpu("NVIDIA GeForce RTX 3060", "", 12288, 12288, True)])
         self.assertEqual(W.recommend(rtx)[0], "local")
-        self.assertEqual(W.recommend(Hardware(npu=True, ram_gb=8))[0], "cloud")  # 메모리가 모자라면 클라우드
+        self.assertEqual(W.recommend(PC(npu=True, ram_gb=8))[0], "cloud")  # 메모리가 모자라면 클라우드
         self.assertEqual(W.recommend(Hardware(ram_gb=16, os="darwin", arch="x64"))[0], "cloud")  # Intel Mac
 
     def test_clean_key(self):
@@ -108,11 +115,11 @@ class HelperTest(unittest.TestCase):
         from app.assess import assess
 
         FakeModels(self)
-        desk = Hardware(ram_gb=32, threads=16, cards=[Gpu("NVIDIA GeForce RTX 4060", "", 8188, 8188, True)])
+        desk = PC(ram_gb=32, threads=16, cards=[Gpu("NVIDIA GeForce RTX 4060", "", 8188, 8188, True)])
         cfg = Config()
         W.apply_choice(cfg, "local", assess(desk))  # 내장 GPU 가 없는 데스크톱: 화면에 보인 대로 외장 GPU
         self.assertEqual(cfg.mt_device, "NVIDIA")
-        laptop = Hardware(ram_gb=32, threads=16, cards=[Gpu("AMD Radeon 780M Graphics", "", 16000, 16000, False),
+        laptop = PC(ram_gb=32, threads=16, cards=[Gpu("AMD Radeon 780M Graphics", "", 16000, 16000, False),
                                                        Gpu("NVIDIA GeForce RTX 4060 Laptop GPU", "", 8188, 8188, True)])
         cfg = Config()
         W.apply_choice(cfg, "local", assess(laptop))  # 쓸 만한 내장 GPU 가 있으면 외장 GPU 는 고를 때만
@@ -176,7 +183,7 @@ class DialogTest(unittest.TestCase):
             self.addCleanup(p.stop)
 
     def make(self, **kw):
-        d = W.WelcomeDialog(self.cfg, hw=kw.pop("hw", Hardware(ram_gb=8)), **kw)
+        d = W.WelcomeDialog(self.cfg, hw=kw.pop("hw", PC(ram_gb=8)), **kw)
         self.addCleanup(d.deleteLater)
         return d
 
