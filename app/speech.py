@@ -51,11 +51,17 @@ VOICE_F0 = {"M1": 155, "M2": 99, "M3": 103, "M4": 122, "M5": 88,
 # 잡음을 걷어 내는 단계 수. Supertone 기본은 8 이지만 6 도 알아듣기는 같다 (한국어 12문장을 Whisper 로 받아 적은
 # 글자 오류율: 8 단계 0.8%, 6 단계 0%, 5 단계 0.5%, 4 단계 1.5%, 2026-12-11). 6 이면 한 문장 0.37 → 0.27초
 TTS_STEPS = 6
-BASE_SPEED = 1.1  # Supertone 기본 1.05 보다 조금 빠르게 (통역이 원문보다 길어 밀리지 않게)
-FAST_AFTER_S = 1.0  # 밀린 소리가 이만큼 넘으면 빠르게 읽는다 (그 두 배를 넘으면 더 빠르게)
-# 빠르기는 1.25배까지만. 한국어 12문장을 Whisper 로 다시 받아 적은 글자 오류율: 1.2배 0.3%, 1.25배 0%,
-# 1.3배 1.7% (한 문장은 17%), 1.4배 9%, 1.6배 44% (2026-12-11)
-SPEEDS = (BASE_SPEED, 1.2, 1.25)
+BASE_SPEED = 1.1  # 모델을 미리 돌려 둘 때의 빠르기
+# 읽는 빠르기 (사용자가 메뉴 막대로 고름, 목소리 본래 빠르기(1배 = 한국어 초당 6.6글자)의 몇 배).
+# 한국어 문장을 Whisper 로 다시 받아 적은 글자 오류율 (2026-12-11):
+# - 모델 자체 빠르기: 1.2배 0.3%, 1.25배 0%, 1.3배 1.7% (한 문장 17%), 1.4배 9%, 1.6배 44% → 모델은 1.25배까지만
+# - 그 위는 음높이를 그대로 두고 소리를 줄인다 (WSOLA, 동영상 배속처럼). 16문장: 2배 3.9%, 2.5배 4.3%, 3배 10%,
+#   3.5배 38%, 4배 55%. 모델 1배에서 다 줄이거나 (3배 20%) 문장 안 쉼을 먼저 줄여도 (3배 12%) 낫지 않았다
+RATE_RANGE = (1.0, 4.0)
+DEFAULT_RATE = 2.0
+MODEL_MAX_SPEED = 1.25
+FAST_AFTER_S = 1.0  # 밀린 소리가 이만큼 넘으면 더 빠르게 읽는다 (그 두 배를 넘으면 더욱)
+CATCHUP = (1.0, 1.1, 1.2)  # 밀린 정도에 따라 고른 빠르기에 곱한다 (3배를 넘지는 않게)
 PIECE_GAP_S = 0.12  # 문장 조각 사이 쉼
 MIN_PIECE_CHARS = 6  # 이보다 짧은 문장("네.")은 다음 문장과 함께 만든다
 # 새 문장을 읽으려 할 때 아직 틀지 않은 소리가 이만큼 넘게 밀려 있으면, 지금 나오는 문장만 마저 틀고 밀린 문장들은 버린다
@@ -67,7 +73,9 @@ TRIM_LEAD_S = 0.04
 TRIM_TAIL_S = 0.10
 JOB_GAP_S = 0.2  # 앞 문장 소리가 아직 나오는 중일 때 다음 문장 앞에 두는 쉼
 LIVE_MAX_S = 8.0  # Gemini 통역 소리가 이만큼 넘게 쌓이면 (끊겼다 이어질 때 몰려옴) 오래된 것부터 버린다
-LIVE_CATCHUP_S = 1.0  # Gemini 통역 소리가 이만큼 넘게 밀려 있으면 말 사이의 조용한 조각을 건너뛴다
+LIVE_CATCHUP_S = 1.0
+# Gemini 통역 목소리는 한국어 초당 6.1글자로 Supertonic 1배(6.6글자)보다 조금 느리다 (회의 녹음 7마디, 2026-12-11)
+LIVE_NATURAL_RATE = 0.93  # Gemini 통역 소리가 이만큼 넘게 밀려 있으면 말 사이의 조용한 조각을 건너뛴다
 ECHO_WINDOW_S = 20.0
 ECHO_SIMILARITY = 0.5
 _VIRTUAL = ("cable", "vb-audio", "virtual", "voicemeeter", "blackhole", "loopback")
@@ -126,6 +134,78 @@ def soft_limit(y: np.ndarray, knee: float = 0.8) -> np.ndarray:
     room = 1.0 - knee
     y[over] = np.sign(y[over]) * (knee + room * np.tanh((a[over] - knee) / room))
     return y
+
+
+class Stretcher:
+    """음높이는 그대로 두고 빠르게 (WSOLA: 25ms 조각을 겹쳐 잇되, 이음매가 가장 비슷한 자리를 골라 잇는다).
+    흘러 들어오는 소리(Gemini Live)도 조각조각 넣을 수 있다. 한 문장이면 process(x, final=True)."""
+
+    def __init__(self, sr: int, rate: float = 1.0, frame_ms: float = 25.0, tol_ms: float = 8.0):
+        self.sr = int(sr)
+        self.rate = float(rate)
+        self.n = max(16, int(sr * frame_ms / 1000) // 2 * 2)
+        self.hs = self.n // 2
+        self.tol = int(sr * tol_ms / 1000)
+        self.win = np.hanning(self.n + 1)[: self.n].astype(np.float32)  # 반씩 겹치면 합이 1
+        self.reset()
+
+    def reset(self) -> None:
+        self.buf = np.zeros(0, np.float32)
+        self.base = 0  # buf[0] 의 입력 자리
+        self.pos = 0.0  # 다음 조각의 입력 자리 (속도대로 나아감)
+        self.prev: int | None = None  # 앞 조각을 가져온 입력 자리
+        self.acc = np.zeros(self.n, np.float32)
+
+    def _seg(self, a: int, b: int) -> np.ndarray:
+        """입력 [a, b), 아직 없거나 끝을 넘은 부분은 0."""
+        s = self.buf[max(0, a - self.base): max(0, b - self.base)]
+        if len(s) < b - a:
+            s = np.concatenate([s, np.zeros(b - a - len(s), np.float32)])
+        return s
+
+    def process(self, x: np.ndarray, final: bool = False) -> np.ndarray:
+        x = np.asarray(x, np.float32)
+        if abs(self.rate - 1.0) < 0.01 and self.prev is None:
+            return x  # 빠르게 하지 않으면 그대로
+        self.buf = np.concatenate([self.buf, x])
+        end = self.base + len(self.buf)
+        outs = []
+        while True:
+            nominal = int(round(self.pos))
+            if nominal >= end:
+                break
+            if self.prev is None:
+                if nominal + self.n > end and not final:
+                    break
+                start = nominal
+            else:
+                if max(nominal + self.tol + self.n, self.prev + self.hs + self.n) > end and not final:
+                    break
+                tmpl = self._seg(self.prev + self.hs, self.prev + self.hs + self.n)  # 앞 조각이 이어질 소리
+                lo = max(self.base, nominal - self.tol)
+                region = self._seg(lo, nominal + self.tol + self.n)
+                c = np.correlate(region[::2], tmpl[::2], "valid")
+                start = lo + 2 * int(np.argmax(c)) if len(c) else nominal
+            self.acc += self._seg(start, start + self.n) * self.win
+            outs.append(self.acc[: self.hs].copy())
+            self.acc = np.concatenate([self.acc[self.hs:], np.zeros(self.hs, np.float32)])
+            self.prev = start
+            self.pos += self.hs * self.rate
+            keep = min(self.prev + self.hs, int(self.pos) - self.tol)  # 더 쓰지 않을 앞부분은 버린다
+            if keep > self.base:
+                self.buf = self.buf[keep - self.base:]
+                self.base = keep
+        if final:
+            outs.append(self.acc[: self.hs].copy())
+            self.reset()
+        return np.concatenate(outs) if outs else np.zeros(0, np.float32)
+
+
+def time_stretch(x: np.ndarray, rate: float, sr: int) -> np.ndarray:
+    """한 덩어리 소리를 음높이 그대로 rate 배 빠르게."""
+    if abs(rate - 1.0) < 0.01 or len(x) < sr * 0.05:
+        return np.asarray(x, np.float32)
+    return Stretcher(sr, rate).process(x, final=True)[: int(len(x) / rate)]
 
 
 class Leveler:
@@ -687,6 +767,7 @@ class Interpreter:
         self.out = out or SpeechOut(getattr(cfg, "speak_device", ""), getattr(cfg, "speak_volume", 1.0), on_status)
         self.voices = VoiceBook()
         self._level = Leveler()
+        self._live_stretch: Stretcher | None = None
         self._tts = None
         self._tts_factory = tts_factory or _local_tts
         self.can_local = tts_factory is not None or tts_ready()  # 이 PC 목소리 모델이 있는가 (만들 때 한 번 봄)
@@ -719,9 +800,23 @@ class Interpreter:
     # ---- Gemini Live
     def live_audio(self, pcm: bytes, rate: int = 24000) -> None:
         x = np.frombuffer(pcm, np.int16).astype(np.float32) / 32768.0
-        if self.out.backlog() > LIVE_CATCHUP_S and speech_db(x, rate) is None:
+        behind = self.out.backlog()
+        if behind > LIVE_CATCHUP_S and speech_db(x, rate) is None:
             return  # 밀려 있으면 말 사이의 조용한 조각은 건너뛰어 따라잡는다
-        self.out.put(self._level(x, rate), rate, max_backlog=LIVE_MAX_S)
+        if self._live_stretch is None or self._live_stretch.sr != rate:
+            self._live_stretch = Stretcher(rate)
+        # 고른 빠르기가 두 목소리에서 같은 초당 글자가 되게 (Gemini 목소리 본래 빠르기로 나눈다)
+        self._live_stretch.rate = max(1.0, min(RATE_RANGE[1], self.rate() / LIVE_NATURAL_RATE)
+                                      * (CATCHUP[1] if behind > 2 * LIVE_CATCHUP_S else 1.0))
+        # 조용한 조각에서 끝맺는다: 말 끝 조각이 다음 말이 올 때까지 남아 있지 않게
+        x = self._live_stretch.process(x, final=speech_db(x, rate) is None)
+        if len(x):
+            self.out.put(self._level(x, rate), rate, max_backlog=LIVE_MAX_S)
+
+    def rate(self) -> float:
+        """사용자가 고른 읽는 빠르기 (목소리 본래 빠르기의 몇 배)."""
+        v = getattr(self.cfg, "speak_rate", DEFAULT_RATE)
+        return min(RATE_RANGE[1], max(RATE_RANGE[0], float(v or DEFAULT_RATE)))
 
     # ---- 이 PC
     def lang(self) -> str:
@@ -783,8 +878,12 @@ class Interpreter:
         if self.out.backlog() > LAG_LIMIT_S:
             # 너무 밀렸다: 지금 나오는 문장만 마저 틀고 밀린 문장들은 버린 뒤 이 문장부터 (동시통역사처럼)
             self.dropped += self.out.clear()
-        behind = self.out.backlog() + self._jobs.qsize() * 2.5
-        speed = SPEEDS[0] if behind < FAST_AFTER_S else (SPEEDS[1] if behind < 2 * FAST_AFTER_S else SPEEDS[2])
+        user = self.rate()
+        behind = self.out.backlog() + self._jobs.qsize() * 5.0 / user  # 기다리는 문장 하나 = 1배로 5초쯤
+        catch = CATCHUP[0] if behind < FAST_AFTER_S else (CATCHUP[1] if behind < 2 * FAST_AFTER_S else CATCHUP[2])
+        rate = min(RATE_RANGE[1], user * catch)
+        speed = min(rate, MODEL_MAX_SPEED)  # 모델은 1.25배까지, 나머지는 음높이 그대로 줄여서
+        stretch = rate / speed
         # 문장마다 만들어 바로 넘긴다: 첫 문장을 트는 동안 다음 문장을 만든다 (긴 번역도 첫 소리가 늦지 않게)
         pieces = tts.pieces(text, lang) if hasattr(tts, "pieces") else [text]
         total = 0.0
@@ -796,8 +895,9 @@ class Interpreter:
                 self.on_status(f"통역 목소리를 만들지 못했습니다: {e}")
                 return
             wav = trim_silence(wav, tts.sr)  # 앞뒤 조용한 부분이 문장의 3분의 1이었다
+            wav = time_stretch(wav, stretch, tts.sr)
             wav = (wav * gain_for(speech_db(wav, tts.sr))).astype(np.float32)  # 회의 소리만큼 크게
-            gap = PIECE_GAP_S if k else (JOB_GAP_S if self.out.backlog() > 0.05 else 0.0)
+            gap = (PIECE_GAP_S if k else (JOB_GAP_S if self.out.backlog() > 0.05 else 0.0)) / stretch
             if gap and len(wav):
                 wav = np.concatenate([np.zeros(int(gap * tts.sr), np.float32), wav])
             total += len(wav) / tts.sr

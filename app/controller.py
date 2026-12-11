@@ -9,6 +9,7 @@ import shutil
 import sys
 import threading
 from dataclasses import fields
+from typing import Callable
 
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QActionGroup, QCursor, QIcon
@@ -1419,47 +1420,68 @@ class App:
             gl.addAction(a)
             m.addAction(a)
         m.addSeparator()
-        m.addAction(self._speak_volume_action(m))
+        from .speech import DEFAULT_RATE, RATE_RANGE, VOLUME_RANGE
 
-    def _speak_volume_action(self, menu: QMenu) -> QWidgetAction:
-        """메뉴 안의 소리 크기 막대 (10~200%, 끌면 바로 바뀌고 놓으면 저장). 100% 면 회의 소리만큼."""
+        self._speak_slider = self._menu_slider(
+            m, "소리 크기", (int(VOLUME_RANGE[0] * 100), int(VOLUME_RANGE[1] * 100)), (10, 20),
+            int(round(self.cfg.speak_volume * 100)), lambda v: f"{v}%",
+            "100% = 회의 소리만큼. 그래도 작으면 200% 까지 (꼭대기는 부드럽게 눌러 찢어지지 않음)",
+            lambda v, save: self._set_speak_volume(v / 100, save))
+        self._speak_rate_slider = self._menu_slider(
+            m, "빠르기", (int(RATE_RANGE[0] * 10), int(RATE_RANGE[1] * 10)), (1, 5),
+            int(round((self.cfg.speak_rate or DEFAULT_RATE) * 10)), lambda v: f"{v / 10:.1f}배",
+            "목소리 본래 빠르기의 몇 배 (음높이는 그대로). 2.5배까지는 또렷하고, 3배는 낱말이 가끔 뭉개지며,\n"
+            "3.5배부터는 알아듣기 어렵습니다. 밀리면 잠깐 이보다 조금 더 빠르게 읽습니다",
+            lambda v, save: self._set_speak_rate(v / 10, save))
+
+    def _menu_slider(self, menu: QMenu, label: str, rng: tuple[int, int], steps: tuple[int, int], cur: int,
+                     fmt: Callable[[int], str], tip: str, apply: Callable[[int, bool], None]):
+        """메뉴 안의 막대 (끌면 바로 바뀌고 놓으면 저장). 막대를 돌려준다."""
         from PySide6.QtWidgets import QHBoxLayout, QLabel, QSlider, QWidget
-
-        from .speech import VOLUME_RANGE
 
         box = QWidget(menu)
         lay = QHBoxLayout(box)
         lay.setContentsMargins(12, 6, 12, 6)
         lay.setSpacing(8)
-        lay.addWidget(QLabel("소리 크기", box))
+        name = QLabel(label, box)
+        name.setMinimumWidth(56)
+        lay.addWidget(name)
         slider = QSlider(Qt.Orientation.Horizontal, box)
-        slider.setRange(int(VOLUME_RANGE[0] * 100), int(VOLUME_RANGE[1] * 100))
-        slider.setSingleStep(10)
-        slider.setPageStep(20)
+        slider.setRange(*rng)
+        slider.setSingleStep(steps[0])
+        slider.setPageStep(steps[1])
         slider.setFixedWidth(160)
-        slider.setValue(int(round(self.cfg.speak_volume * 100)))
-        slider.setToolTip("100% = 회의 소리만큼. 그래도 작으면 200% 까지 (꼭대기는 부드럽게 눌러 찢어지지 않음)")
-        value = QLabel(f"{slider.value()}%", box)
+        slider.setValue(cur)
+        slider.setToolTip(tip)
+        value = QLabel(fmt(slider.value()), box)
         value.setMinimumWidth(40)
         lay.addWidget(slider)
         lay.addWidget(value)
 
         def changed(v: int) -> None:
-            value.setText(f"{v}%")
-            self._set_speak_volume(v / 100, save=not slider.isSliderDown())
+            value.setText(fmt(v))
+            apply(v, not slider.isSliderDown())
 
         slider.valueChanged.connect(changed)
-        slider.sliderReleased.connect(lambda: self._set_speak_volume(slider.value() / 100))
+        slider.sliderReleased.connect(lambda: apply(slider.value(), True))
         act = QWidgetAction(menu)
         act.setDefaultWidget(box)
-        self._speak_slider = slider
-        return act
+        menu.addAction(act)
+        return slider
 
     def _set_speak_device(self, name: str) -> None:
         self.cfg.speak_device = name
         self.cfg.save()
         if self.pipe.speech is not None:
             self.pipe.speech.set_device(name)
+
+    def _set_speak_rate(self, v: float, save: bool = True) -> None:
+        """통역 소리 빠르기. 통역은 읽을 때마다 설정을 보므로 다음 문장부터 바뀐다."""
+        from .speech import RATE_RANGE
+
+        self.cfg.speak_rate = min(RATE_RANGE[1], max(RATE_RANGE[0], round(float(v), 2)))
+        if save:
+            self.cfg.save()
 
     def _set_speak_volume(self, v: float, save: bool = True) -> None:
         from .speech import VOLUME_RANGE

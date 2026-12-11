@@ -183,6 +183,7 @@ class Config:
     speak_enabled: bool = False
     speak_device: str = ""  # 통역 소리를 낼 장치 이름 ("" = 기본 출력)
     speak_volume: float = 1.0
+    speak_rate: float = 2.0  # 통역 소리 빠르기 (목소리 본래 빠르기의 몇 배, 1~4. 3배를 넘으면 알아듣기 어려워짐)
     # Gemini Live 에서 누구 목소리로: "gemini" = 통역 모델의 소리 (말투, 억양을 따르지만 남녀가 가끔 어긋남),
     # "local" = 이 PC 의 Supertonic 3 (말한 사람의 목소리 높이로 남녀를 확실히, 말투는 따르지 않음)
     speak_live_voice: str = "gemini"

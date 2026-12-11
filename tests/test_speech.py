@@ -232,6 +232,35 @@ class LoudnessTest(unittest.TestCase):
         self.assertEqual(float(np.abs(silence).max()), 0.0)
 
 
+class StretchTest(unittest.TestCase):
+    sr = 24000
+
+    def voice(self, sec=2.0):
+        t = np.arange(int(self.sr * sec)) / self.sr
+        return (0.4 * np.sin(2 * np.pi * 220 * t) * (1 + 0.3 * np.sin(2 * np.pi * 3 * t))).astype(np.float32)
+
+    def f0(self, y):
+        spec = np.abs(np.fft.rfft(y * np.hanning(len(y))))
+        return np.argmax(spec) * self.sr / len(y)
+
+    def test_faster_but_same_pitch(self):
+        x = self.voice()
+        for rate in (1.5, 2.0, 3.0):
+            y = speech.time_stretch(x, rate, self.sr)
+            self.assertEqual(len(y), int(len(x) / rate))
+            self.assertAlmostEqual(self.f0(y), 220.0, delta=2.0)  # 목소리 높이는 그대로
+            self.assertLess(float(np.abs(np.diff(y)).max()), 0.05)  # 이음매가 튀지 않음
+        np.testing.assert_array_equal(speech.time_stretch(x, 1.0, self.sr), x)
+
+    def test_stream_matches_whole(self):
+        x = self.voice()
+        st = speech.Stretcher(self.sr, 2.0)
+        parts = [st.process(x[i:i + 2400]) for i in range(0, len(x), 2400)]
+        y = np.concatenate(parts + [st.process(np.zeros(0, np.float32), final=True)])
+        whole = speech.time_stretch(x, 2.0, self.sr)
+        np.testing.assert_allclose(y[:len(whole)], whole, atol=1e-6)  # 조각조각 넣어도 한 번에 한 것과 같다
+
+
 class FakeTTS:
     sr = 44100
 
@@ -269,9 +298,11 @@ class FakeOut:
 
 
 class InterpreterTest(unittest.TestCase):
-    def make(self, backlog=0.0, lang="한국어"):
+    def make(self, backlog=0.0, lang="한국어", rate=None):
         cfg = Config()
         cfg.target_language = lang
+        if rate is not None:
+            cfg.speak_rate = rate
         self.tts, self.out, self.status = FakeTTS(), FakeOut(backlog), []
         it = Interpreter(cfg, on_status=self.status.append, out=self.out, tts_factory=lambda: self.tts)
         self.addCleanup(it.close)
@@ -291,14 +322,30 @@ class InterpreterTest(unittest.TestCase):
         self.assertFalse(it.is_echo("전혀 다른 이야기입니다"))
 
     def test_speeds_up_when_behind(self):
-        it = self.make(backlog=1.5)
+        it = self.make(backlog=1.5, rate=1.0)
         it.say("밀린 문장입니다.", "other", 1, 110.0)
         it.wait_idle(5)
-        self.assertEqual(self.tts.calls[0][3], 1.2)
+        self.assertEqual(self.tts.calls[0][3], 1.1)
         self.out._backlog = 4.0
         it.say("더 밀린 문장입니다.", "other", 1, 110.0)
         it.wait_idle(5)
-        self.assertEqual(self.tts.calls[1][3], 1.25)
+        self.assertEqual(self.tts.calls[1][3], 1.2)
+
+    def test_reads_at_chosen_rate_with_model_and_stretch(self):
+        n = int(FakeTTS.sr * FakeTTS().sec)
+        for rate in (1.0, 2.0, 3.0):
+            it = self.make(rate=rate)
+            it.say("빠르게 읽을 문장입니다.", "other", 1, 110.0)
+            it.wait_idle(5)
+            self.assertEqual(self.tts.calls[0][3], min(rate, speech.MODEL_MAX_SPEED))  # 모델은 1.25배까지
+            self.assertAlmostEqual(self.out.items[0][0], n / rate * min(rate, 1.25), delta=2)  # 나머지는 늘이기로
+
+    def test_rate_is_kept_in_range(self):
+        it = self.make(rate=9.0)
+        self.assertEqual(it.rate(), speech.RATE_RANGE[1])
+        it.cfg.speak_rate = 0.2
+        self.assertEqual(it.rate(), speech.RATE_RANGE[0])
+        self.assertEqual(Config().speak_rate, speech.DEFAULT_RATE)
 
     def test_unsupported_language_is_skipped_once_with_notice(self):
         it = self.make(lang="중국어")
@@ -309,7 +356,7 @@ class InterpreterTest(unittest.TestCase):
         self.assertEqual(sum("읽지 못합니다" in s for s in self.status), 1)
 
     def test_plays_each_sentence_as_soon_as_made(self):
-        it = self.make()
+        it = self.make(rate=1.0)
         self.tts.pieces = lambda text, lang: speech.split_text(text, sentences=True)
         warmed = []
         self.tts.warm_up = lambda: warmed.append(1)
@@ -328,7 +375,7 @@ class InterpreterTest(unittest.TestCase):
         it.wait_idle(5)
         self.assertAlmostEqual(it.dropped, speech.LAG_LIMIT_S + 2)  # 밀린 소리는 버리고
         self.assertEqual(len(self.tts.calls), 1)  # 새 문장부터 읽는다
-        self.assertEqual(self.tts.calls[0][3], speech.BASE_SPEED)
+        self.assertEqual(self.tts.calls[0][3], speech.MODEL_MAX_SPEED)
 
     def test_live_audio_skips_silence_only_when_behind(self):
         it = self.make()
@@ -348,11 +395,19 @@ class InterpreterTest(unittest.TestCase):
         it.set_volume(0.0)
         self.assertEqual(self.out.volume, speech.VOLUME_RANGE[0])
 
-    def test_live_audio_goes_straight_out(self):
-        it = self.make()
-        pcm = (np.full(2400, 1000, np.int16)).tobytes()
-        it.live_audio(pcm, 24000)
-        self.assertEqual(self.out.items, [(2400, 24000, speech.LIVE_MAX_S)])
+    def test_live_audio_is_sped_up_and_ends_at_pause(self):
+        it = self.make(rate=2.0)
+        t = np.arange(24000) / 24000
+        voice = (8000 * np.sin(2 * np.pi * 180 * t)).astype(np.int16)
+        for i in range(0, 24000, 2400):
+            it.live_audio(voice[i:i + 2400].tobytes(), 24000)
+        got = sum(n for n, _, _ in self.out.items)
+        rate = 2.0 / speech.LIVE_NATURAL_RATE
+        self.assertLess(got, 24000 / rate)  # 말 끝 조금은 다음 조각을 기다린다
+        it.live_audio(np.zeros(2400, np.int16).tobytes(), 24000)  # 조용한 조각에서 끝맺는다
+        got = sum(n for n, _, _ in self.out.items)
+        self.assertAlmostEqual(got, 26400 / rate, delta=600)
+        self.assertEqual({(sr, mb) for _, sr, mb in self.out.items}, {(24000, speech.LIVE_MAX_S)})
 
     def test_missing_model_reports_once(self):
         cfg = Config()
