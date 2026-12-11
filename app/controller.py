@@ -13,7 +13,7 @@ from dataclasses import fields
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QActionGroup, QCursor, QIcon
 from PySide6.QtNetwork import QLocalServer
-from PySide6.QtWidgets import QApplication, QInputDialog, QMenu, QMessageBox, QSystemTrayIcon, QTabWidget
+from PySide6.QtWidgets import QApplication, QDialog, QInputDialog, QMenu, QMessageBox, QSystemTrayIcon, QTabWidget
 
 from .config import APP_NAME, APP_TAGLINE, APP_VERSION, IPC_NAME, LANGUAGES, LIVE_DIR, SESSIONS_DIR, Config, fmt_hotkey
 from .glossary import Glossary
@@ -149,10 +149,98 @@ class App:
         self.overlay.show()
         if cfg.panel_enabled:
             self.panel.show()
-        self.panel.set_status("모델을 준비하는 중입니다…")
-        threading.Thread(target=self._load, name="loader", daemon=True).start()
+        self._loader_started = False
+        self._welcome = None  # 열려 있는 처음 화면 (app/welcome.py)
+        reason = self._welcome_reason()
+        if reason:  # 처음 켬, 모델 없음, 키 없음: 처음 화면에서 고른 뒤에 모델을 올린다
+            self._waiting_choice()
+            QTimer.singleShot(300, lambda: self.open_welcome(reason))
+        else:
+            self._start_loader()
         self.qapp.aboutToQuit.connect(self._on_quit)
         self._debug_hooks()
+
+    # ================================================================== 처음 화면 (이 PC 또는 Gemini Live)
+    def _welcome_reason(self) -> str:
+        """처음 화면을 띄울 까닭: first (처음 켬), models (이 PC 엔진인데 모델 없음), key (Gemini Live 인데 키 없음), ""."""
+        if os.environ.get("NPU_CAPTION_NO_WELCOME") == "1":
+            return ""
+        if not self.cfg.setup_done:
+            return "first"
+        if self.cfg.cloud_live:
+            from .cloud import get_key
+
+            return "" if get_key("gemini") else "key"
+        from .welcome import local_missing
+
+        return "models" if local_missing(self.cfg) else ""
+
+    def _waiting_choice(self) -> None:
+        msg = "처음 화면에서 이 PC 또는 클라우드(Gemini Live)를 고르면 시작합니다."
+        self.panel.set_status(msg + "\n창을 닫았다면 메뉴의 '처음 화면…' 으로 다시 엽니다.")
+        self.overlay.set_status("처음 화면에서 시작 방법을 고르세요", "idle")
+
+    def _start_loader(self) -> None:
+        if self._loader_started:
+            return
+        self._loader_started = True
+        self.panel.set_status("모델을 준비하는 중입니다…")
+        self.overlay.set_status("준비 중…", "loading")
+        threading.Thread(target=self._load, name="loader", daemon=True).start()
+
+    def open_welcome(self, reason: str = "") -> None:
+        """처음 화면 열기 (처음 켤 때, 메뉴 '처음 화면…')."""
+        from .welcome import WelcomeDialog
+
+        if self._welcome is not None:
+            self._welcome.raise_()
+            self._welcome.activateWindow()
+            return
+        dlg = WelcomeDialog(self.cfg, None, hw=getattr(self.cfg, "hw", None), reason=reason or "menu")
+        dlg.setWindowIcon(self.icon)
+        dlg.finished.connect(lambda result, d=dlg: self._on_welcome_done(d, result))
+        self._welcome = dlg
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+
+    def _on_welcome_done(self, dlg, result: int) -> None:
+        self._welcome = None
+        if dlg.downloaded:
+            self._refit_devices()  # 번역 엔진을 새로 받았다: 쓸 GPU 를 다시 살핀다
+        if result != QDialog.DialogCode.Accepted:
+            if not self._loader_started:
+                if self._welcome_reason():
+                    self._waiting_choice()  # 아직 고르지 않았거나 쓸 수 있는 것이 없다
+                else:
+                    self._start_loader()
+            return
+        if not self._loader_started:
+            self._sync_mt_menu()
+            self._start_loader()  # 고른 대로 (cfg.cloud_live) 올린다
+            return
+        self._set_live_mode(dlg.choice == "cloud", ask=False)  # 이미 돌고 있으면 바로 바꾼다 (준비 중이면 준비 끝에)
+
+    def _refit_devices(self) -> None:
+        """설치 직후 처음 화면에서 모델과 번역 엔진을 받은 뒤: 장치를 다시 찾아 설정을 이 PC 에 맞춘다 (main.build_config 와 같게)."""
+        from dataclasses import fields as dc_fields
+
+        from .hardware import detect, fit_devices
+
+        keep = dict(getattr(self.cfg, "keep_on_save", None) or {})
+        for k in [k for k in keep if "device" in k]:  # 켤 때 이 PC 에 맞춰 바꾼 장치는 설정 파일 값으로 되돌린 뒤 다시
+            setattr(self.cfg, k, keep.pop(k)[0])
+        names = [f.name for f in dc_fields(self.cfg) if "device" in f.name]
+        before = {k: getattr(self.cfg, k) for k in names}
+        try:
+            self.cfg.hw = detect(refresh=True)
+            self.cfg.hw_notes = fit_devices(self.cfg, self.cfg.hw)
+        except Exception as e:  # noqa: BLE001
+            print(f"[장치] 다시 찾지 못했습니다: {e}", flush=True)
+        for k, v in before.items():
+            if getattr(self.cfg, k) != v:
+                keep[k] = (v, getattr(self.cfg, k))
+        self.cfg.keep_on_save = keep
 
     # ================================================================== 로딩
     def _load(self) -> None:
@@ -291,6 +379,9 @@ class App:
 
     def _on_loaded(self) -> None:
         self.loaded = True
+        if bool(self.cfg.cloud_live) != (self.pipe.live is not None) and not self.pipe.live_fell_back:
+            # 준비하는 사이 처음 화면, 메뉴에서 바꿨다: 준비가 끝난 지금 그대로 바꾼다
+            QTimer.singleShot(0, lambda: self._set_live_mode(bool(self.cfg.cloud_live), ask=False))
         QTimer.singleShot(15000, self._check_update)  # 켤 때 하루 한 번 (준비가 끝나고 잠시 뒤)
         self.pipe.start_workers()
         self.a_session.setEnabled(True)
@@ -1414,6 +1505,7 @@ class App:
         m_exp.addAction(self._act("자막 파일 (SRT, 번역+원문)", lambda: self._export("srt")))
         m_exp.addAction(self._act("자막 파일 (SRT, 번역만)", lambda: self._export("srt_ko")))
         m.addAction(self._act("기록 폴더 열기", self._open_folder))
+        m.addAction(self._act("처음 화면 (이 PC 또는 클라우드 고르기)…", lambda: self.open_welcome("menu")))
         m.addAction(self._act("용어집, 설정…", self.open_settings))
         self.a_update = self._act("새 판 확인", lambda: self._check_update(manual=True))
         m.addAction(self.a_update)

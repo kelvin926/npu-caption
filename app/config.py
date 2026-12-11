@@ -71,7 +71,7 @@ MT_GGUF = "gemma-4-E4B_q4_0-it.gguf"
 MT_GGUF_DRAFT = "mtp-gemma-4-E4B-it-Q4_0.gguf"
 MT_MODEL = "local/A.X-4.0-Light-int4-cw-ov"
 OLD_MT_MODEL = "OpenVINO/Qwen3-8B-int4-cw-ov"  # 설정 버전 1 의 기본 번역 모델
-CONFIG_VERSION = 9
+CONFIG_VERSION = 10
 
 
 # macOS(Apple Silicon): 받아 적기를 Apple GPU(Metal) 에서 whisper.cpp 로 (OpenVINO 는 Metal 을 쓰지 못한다).
@@ -129,6 +129,8 @@ class Config:
     cloud_live: bool = False
     cloud_live_model: str = ""  # 비우면 기본 (gemini-4-live-translate)
     cloud_consent: bool = False  # 글, 소리가 그 회사로 나간다는 안내를 확인했는가
+    # 처음 화면(app/welcome.py)에서 이 PC 또는 클라우드를 골랐는가. 설치 파일은 모델을 받지 않고, 처음 켤 때 고른다
+    setup_done: bool = False
     # --- 새 판 (GitHub 릴리즈)
     update_check: bool = True  # 켤 때 하루 한 번 새 판이 있는지 본다 (app/updater.py)
     update_skip: str = ""  # '이 판은 건너뛰기' 한 판
@@ -251,6 +253,8 @@ class Config:
                     data["mt_device"] = "IGPU"  # 기본 번역을 내장 GPU 의 Gemma 4 로 (예전 기본값 NPU 였던 설정만)
                 if version < 9 and path == CONFIG_PATH and str(data.get("mt_device", "")).upper() != "NVIDIA":
                     data["summary_enabled"] = False  # 절전 모드는 요약을 돌리지 않는다 (2026-12-09 요청)
+                if version < 10 and path == CONFIG_PATH:
+                    data["setup_done"] = True  # 이미 쓰던 설치: 처음 화면을 띄우지 않는다 (모델은 설치 때 받았다)
                 if version < CONFIG_VERSION and path == CONFIG_PATH:
                     cfg.migrated = True  # 바뀐 설정을 파일에도 써 두게 (main.build_config)
                 data["config_version"] = CONFIG_VERSION

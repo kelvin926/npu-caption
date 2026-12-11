@@ -76,6 +76,52 @@ def target_code(name: str) -> str:
     return TARGET_CODES.get((name or "").strip(), "ko")
 
 
+def make_client(key: str):
+    from google import genai
+
+    opts = {"api_version": "v1beta"}
+    base = os.environ.get("GOOGLE_GEMINI_BASE_URL")  # 사내 프록시, 시험용 가짜 서버
+    if base:
+        opts["base_url"] = base
+    return genai.Client(api_key=key, http_options=opts)
+
+
+def probe_key(key: str, model: str = "", timeout: float = 20.0) -> None:
+    """그 키로 Gemini Live 에 한 번 연결해 보고 닫는다 (처음 화면의 '확인'). 안 되면 예외 (explain_error 로 풀어 씀)."""
+    from google.genai import types
+
+    client = make_client(key)
+    conf = types.LiveConnectConfig(
+        response_modalities=["AUDIO"],
+        translation_config=types.TranslationConfig(target_language_code="ko", echo_target_language=False))
+
+    async def run():
+        async with client.aio.live.connect(model=model or LIVE_MODELS[0], config=conf):
+            pass
+
+    asyncio.run(asyncio.wait_for(run(), timeout))
+
+
+def explain_error(e: BaseException) -> str:
+    """연결 실패를 처음 쓰는 사람이 알아들을 말로 (키 확인, 연결이 끊길 때)."""
+    s = f"{type(e).__name__} {e}".lower()
+    if "api key not valid" in s or "api_key_invalid" in s or "invalid api key" in s:
+        return "키가 맞지 않습니다. AI Studio 에서 키를 다시 복사해 붙여 넣어 주세요."
+    if "quota" in s or "resource_exhausted" in s or " 429" in s or "rate limit" in s:
+        return "요청 한도를 넘었습니다. 잠시 뒤 다시 확인해 주세요."
+    if "location" in s or "region" in s or "country" in s:
+        return "이 지역에서는 Gemini API 를 쓸 수 없다고 합니다."
+    if "permission" in s or " 403" in s or "forbidden" in s or "billing" in s:
+        return ("이 키로는 Gemini Live 를 쓸 수 없습니다 (프로젝트 권한이나 설정). "
+                "AI Studio 에서 새 프로젝트로 키를 만들어 보세요.")
+    if isinstance(e, (TimeoutError, asyncio.TimeoutError)) or "timed out" in s or "timeout" in s:
+        return "Google 서버가 답하지 않습니다. 인터넷 연결이나 회사 방화벽을 확인해 주세요."
+    if any(k in s for k in ("getaddrinfo", "connecterror", "connection refused", "network", "ssl", "proxy")):
+        return "Google 서버에 닿지 못했습니다. 인터넷 연결이나 프록시를 확인해 주세요."
+    first = (str(e).strip().splitlines() or [type(e).__name__])[0]
+    return f"연결하지 못했습니다: {first[:160]}"
+
+
 def _join(a: str, b: str) -> str:
     """조각 잇기: 조각은 앞에 빈칸을 달고 온다 (" for joining."). 빈칸을 하나로."""
     return re.sub(r"\s+", " ", f"{a}{b}").strip()
@@ -417,18 +463,12 @@ class LiveEngine:
         key = get_key("gemini")
         if not key:
             raise RuntimeError("Gemini API 키가 없습니다. 설정 > 클라우드 API 에서 넣어 주세요")
-        from google import genai
-
         self.cfg, self.ev, self.ids, self.glossary = cfg, events, ids, glossary
         self.mt_paused = mt_paused
         self.on_fail = on_fail or (lambda msg: None)
         self.model = live_model(cfg)
         self.target = target_code(getattr(cfg, "target_language", "한국어"))
-        opts = {"api_version": "v1beta"}
-        base = os.environ.get("GOOGLE_GEMINI_BASE_URL")  # 사내 프록시, 시험용 가짜 서버
-        if base:
-            opts["base_url"] = base
-        self.client = genai.Client(api_key=key, http_options=opts)
+        self.client = make_client(key)
         self.streams: dict[str, _Stream] = {}
         self._gates: dict[str, _Gate] = {}
         self._audio_t: dict[str, float] = {}

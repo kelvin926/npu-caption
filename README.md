@@ -60,13 +60,13 @@ Zoom, Teams, 브라우저 회의처럼 PC 에서 나는 소리를 이 PC 안에�
 
 1. [릴리즈](https://github.com/kelvin926/npu-caption/releases/latest)에서 `LiveTranslator-<판>-Setup.exe` 를 받아 실행합니다 (예: `LiveTranslator-1.3.0-Setup.exe`).
    서명하지 않은 프로그램이라 Windows 가 "PC 보호" 창을 띄우면 **추가 정보** 를 누른 뒤 **실행** 을 누르세요.
-2. 콘솔 창이 열리고 설치가 이어집니다. Python 3.12 가 없으면 설치할지 묻습니다.
-   이 PC 에 맞는 모델을 받느라 5\~20GB, 인터넷 속도에 따라 10분\~1시간 걸립니다 (NPU 가 있으면 NPU 용 번역 모델 변환에 20\~40분 더).
+2. 콘솔 창이 열리고 설치가 이어집니다. Python 3.12 가 없으면 설치할지 묻습니다. 모델은 아직 받지 않아 몇 분이면 끝납니다.
 3. 끝나면 '설치를 마쳤습니다' 창에서 바로 실행하거나, 나중에 시작 메뉴의 **Live Translator** 를 누릅니다. 작업 표시줄에 두려면 시작 메뉴에서 오른쪽 클릭한 뒤 **작업 표시줄에 고정** 을 누르세요.
+4. 처음 켜면 [처음 화면](#처음-화면-이-pc-또는-클라우드)에서 **이 PC 에서** 또는 **Gemini Live (클라우드)** 를 고릅니다.
 
 - 프로그램과 모델은 `%USERPROFILE%\.npu-caption` 아래에 들어갑니다. 관리자 권한은 필요 없습니다.
 - 새 판이 나오면 프로그램이 알려 주고, 메뉴의 `새 판 설치` 로 받아 설치합니다 (받은 파일은 GitHub 가 알려 주는 SHA-256 으로 확인). 받은 모델은 그대로 두고 프로그램만 바뀝니다. 설치 기록은 `%USERPROFILE%\.npu-caption\logs\install.log` 에 남습니다.
-- 처음 실행할 때는 NPU 용 컴파일로 몇 분 걸리고, 그다음부터는 20초 안팎에 준비됩니다.
+- 이 PC 엔진으로 처음 실행할 때는 NPU 용 컴파일로 몇 분 걸리고, 그다음부터는 20초 안팎에 준비됩니다.
 
 ### Windows 소스에서 설치 (개발용)
 
@@ -93,8 +93,8 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
    bash ~/Downloads/LiveTranslator-1.3.0-macOS-arm64/install.sh
    ```
 
-   Python 3.12 가상환경(시스템 Python 은 건드리지 않음), 번역 엔진(Metal), 모델(약 6GB)을 받고
-   `~/Applications` 에 **Live Translator** 앱을 만듭니다. 폴더 안의 `Live Translator 설치.command` 를 더블클릭해도 되는데,
+   Python 3.12 가상환경(시스템 Python 은 건드리지 않음)을 만들고
+   `~/Applications` 에 **Live Translator** 앱을 만듭니다. 번역 엔진(Metal)과 모델(약 6GB)은 처음 화면에서 **이 PC 에서** 를 고를 때 받습니다. 폴더 안의 `Live Translator 설치.command` 를 더블클릭해도 되는데,
    macOS 가 막으면 **시스템 설정 > 개인정보 보호 및 보안** 아래쪽의 **그래도 열기** 를 누르세요.
 3. `~/Applications` 의 **Live Translator** 를 엽니다. 처음 기록할 때 macOS 가 **마이크** 와
    **화면 및 시스템 오디오 녹음** 권한을 묻습니다 (PC 소리를 받는 데 필요). 허용한 뒤 프로그램을 다시 켜세요.
@@ -112,6 +112,25 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 
    빠진 시스템 패키지(parec, PortAudio, Vulkan, 한글 글꼴 등)가 있으면 `sudo apt-get install` 로 설치할지 묻습니다.
 3. 프로그램 메뉴의 **Live Translator** 를 누르거나, 터미널에서 `~/.npu-caption/program/run.sh` 로 실행합니다.
+   처음 켜면 이 PC 또는 클라우드를 고르는 화면이 나옵니다 (설치 때 모델까지 받으려면 `NPU_CAPTION_MODELS=1 bash install.sh`).
+
+### 처음 화면 (이 PC 또는 클라우드)
+
+설치 파일은 모델을 받지 않습니다. 처음 켜면 아래 둘 가운데 하나를 고르는 화면이 나오고, 고른 쪽에 필요한 일을 그 화면에서 마칩니다.
+PC 의 메모리, GPU, NPU 를 보고 맞는 쪽에 `이 PC 에 권장` 을 붙여 둡니다.
+
+| | 이 PC 에서 | Gemini Live (클라우드) |
+|---|---|---|
+| 맞는 PC | 내장 GPU, NPU, 외장 GPU 가 있고 메모리 16GB 이상 | 저사양 PC (메모리 16GB 미만, GPU, NPU 없음) |
+| 그 화면에서 하는 일 | 이 PC 에 맞는 모델 받기 (약 6\~26GB, 진행 막대, 멈추면 다음에 이어 받기) | Google AI Studio 키 만들기 안내, 키 붙여 넣기, 바로 연결해 확인 |
+| 인터넷 | 모델을 받은 뒤에는 필요 없음 | 회의 내내 필요 (소리가 Google 로 나감) |
+| 요금 | 없음 | 무료 등급으로 시작, 유료 등급은 1분에 약 $0.037 |
+
+- Gemini 키는 [Google AI Studio](https://aistudio.google.com/apikey) 에서 Google 계정으로 로그인하면 처음부터 하나 만들어져 있습니다.
+  목록에서 복사해 붙여 넣으면 되고, 없으면 `Create API key` 로 만듭니다. 키는 이 PC 의 비밀 보관함(Windows 자격 증명 관리자, macOS 키체인)에만 둡니다.
+- 클라우드를 고른 PC 에 요약 모델이 없으면 회의 요약도 같은 키로 Gemini 가 만듭니다.
+- 이 PC 를 고르면 받아 적기, 번역, 요약 어느 것도 클라우드로 보내지 않습니다 (클라우드 API 로 돌리던 작업도 이 PC 로 되돌립니다).
+- 나중에 바꾸려면 메뉴의 `처음 화면 (이 PC 또는 클라우드 고르기)…` 를 누르거나 메뉴 **모드** 에서 고릅니다.
 
 ### OS 마다 다른 점
 

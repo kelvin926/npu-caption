@@ -1,10 +1,13 @@
 ﻿# 처음 한 번 (설치 파일도 이것을 부른다): 가상환경 만들기, 패키지 설치, 이 PC 에 맞는 모델 받기
+# 설치 파일은 -SkipModels 로 모델을 받지 않는다: 프로그램을 처음 켜면 나오는 처음 화면(app/welcome.py)에서
+# '이 PC 에서' 를 고를 때 받는다. 클라우드(Gemini Live)를 고르는 저사양 PC 는 수 GB 를 받지 않아도 된다.
 # 가상환경, 모델은 용량이 커서 %USERPROFILE%\.npu-caption 아래에 둔다.
 # 준비물: Python 3.12 64비트. 없으면 물어본 뒤 설치한다 (winget, 안 되면 python.org 의 공식 설치 파일, 서명 확인)
 # 번역 엔진 llama.cpp(약 36MB)와 번역 모델 Gemma 4 E4B GGUF(약 5.2GB)도 받는다 (scripts\setup_dgpu.py).
 #   -Yes  : 묻지 않고 진행 (Python 설치 포함)
 #   -DGpu : 예전 이름 그대로 받아 준다 (지금은 늘 준비함)
-param([switch]$DGpu, [switch]$Yes)
+#   -SkipModels : 번역 엔진과 모델은 받지 않는다 (처음 화면에서 받음)
+param([switch]$DGpu, [switch]$Yes, [switch]$SkipModels)
 $ErrorActionPreference = 'Stop'
 $home_dir = if ($env:NPU_CAPTION_HOME) { $env:NPU_CAPTION_HOME } else { Join-Path $env:USERPROFILE '.npu-caption' }
 $venv = Join-Path $home_dir 'venv'
@@ -82,8 +85,12 @@ if (-not (Test-Path $py)) {
 }
 Invoke-Step 'pip 업데이트' { & $py -m pip install --upgrade pip }
 Invoke-Step '패키지 설치' { & $py -m pip install -r (Join-Path $PSScriptRoot 'requirements.txt') }
-Invoke-Step '번역 엔진, 모델 준비' { & $py (Join-Path $PSScriptRoot 'scripts\setup_dgpu.py') }
-Invoke-Step '모델 받기' { & $py (Join-Path $PSScriptRoot 'scripts\download_models.py') }
+if ($SkipModels) {
+    Write-Host "[설치] 모델은 지금 받지 않습니다. 프로그램을 처음 켜면 이 PC 또는 클라우드를 고르는 화면이 나옵니다."
+} else {
+    Invoke-Step '번역 엔진, 모델 준비' { & $py (Join-Path $PSScriptRoot 'scripts\setup_dgpu.py') }
+    Invoke-Step '모델 받기' { & $py (Join-Path $PSScriptRoot 'scripts\download_models.py') }
+}
 if (-not $env:NPU_CAPTION_INSTALLER) {
     Write-Host "`n설치 완료. 이어서 install.ps1 로 시작 메뉴 바로가기를 만들거나, run.bat 을 더블클릭해 바로 실행하세요."
     Write-Host "(처음 실행 때 NPU 컴파일로 몇 분 걸릴 수 있습니다)"

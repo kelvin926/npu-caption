@@ -72,13 +72,15 @@ try {
     Expand-Archive -Path (Join-Path $PSScriptRoot 'payload.zip') -DestinationPath $src -Force
     Write-Host "[설치] 프로그램 파일을 풀었습니다: $src"
 
-    if ($Quiet) { & (Join-Path $src 'setup.ps1') -Yes } else { & (Join-Path $src 'setup.ps1') }
+    # 모델은 받지 않는다: 처음 켜면 이 PC 또는 클라우드(Gemini Live)를 고르고, 이 PC 를 고를 때 그 화면에서 받는다
+    if ($Quiet) { & (Join-Path $src 'setup.ps1') -Yes -SkipModels } else { & (Join-Path $src 'setup.ps1') -SkipModels }
     & (Join-Path $src 'install.ps1')
 
     Write-Host ""
     Write-Host "  설치를 마쳤습니다. 시작 메뉴의 'Live Translator' 를 누르면 됩니다." -ForegroundColor Green
     $answer = Show-Box ("Live Translator $version 설치를 마쳤습니다.`n`n" +
         "시작 메뉴의 'Live Translator' 로 실행할 수 있습니다.`n" +
+        "처음 켜면 이 PC 에서 할지, 클라우드(Gemini Live)로 할지 고르는 화면이 나옵니다.`n" +
         "작업 표시줄에 두려면 시작 메뉴에서 오른쪽 클릭한 뒤 '작업 표시줄에 고정' 을 누르세요.`n`n" +
         "지금 실행할까요?") 'YesNo' 'Information'
     if ($answer -eq 'Yes') {

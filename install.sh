@@ -9,7 +9,8 @@
 # 1) Linux: 필요한 시스템 패키지 확인 (parec, PortAudio, Qt 화면, Vulkan, 한글 글꼴)
 # 2) Python 3.12 가상환경 (Astral 의 uv 로: 시스템 Python 을 건드리지 않는다) 과 패키지
 # 3) 프로그램을 ~/.npu-caption/program 에 복사
-# 4) 번역 엔진(llama.cpp)과 이 PC 에 맞는 모델 받기 (5~10GB)
+# 4) 모델은 받지 않는다: 처음 켜면 이 PC 또는 클라우드(Gemini Live)를 고르고, 이 PC 를 고를 때 받는다
+#    (NPU_CAPTION_MODELS=1 이면 지금 받는다)
 # 5) 실행 아이콘: macOS 는 ~/Applications/Live Translator.app, Linux 는 프로그램 메뉴의 Live Translator
 set -euo pipefail
 
@@ -49,8 +50,8 @@ esac
 
 say ""
 say "  Live Translator $VERSION 설치 ($([ "$PLATFORM" = mac ] && echo macOS || echo Linux))"
-say "  영어 회의를 한국어 자막으로 실시간 통역합니다. 모든 처리는 이 컴퓨터 안에서 합니다."
-say "  이 컴퓨터에 맞는 모델을 받습니다 (약 6GB, 인터넷 속도에 따라 10분에서 30분)."
+say "  영어 회의를 한국어 자막으로 실시간 통역합니다."
+say "  처음 켜면 이 컴퓨터에서 할지(모델 약 6GB 받기), 클라우드(Gemini Live)로 할지 고릅니다."
 say ""
 
 if [ "$PLATFORM" = mac ]; then
@@ -114,10 +115,14 @@ if [ "$SRC" != "$DEST" ]; then
 fi
 chmod +x "$DEST/run.sh" "$DEST/install.sh" 2>/dev/null || true
 
-# ------------------------------------------------------------------ 4) 번역 엔진과 모델
+# ------------------------------------------------------------------ 4) 번역 엔진과 모델 (처음 화면에서 받음)
 export PYTHONIOENCODING=utf-8
-"$PY" "$DEST/scripts/setup_dgpu.py" || fail "번역 엔진, 번역 모델을 준비하지 못했습니다"
-"$PY" "$DEST/scripts/download_models.py" || fail "모델을 받지 못했습니다"
+if [ "${NPU_CAPTION_MODELS:-0}" = 1 ]; then
+  "$PY" "$DEST/scripts/setup_dgpu.py" || fail "번역 엔진, 번역 모델을 준비하지 못했습니다"
+  "$PY" "$DEST/scripts/download_models.py" || fail "모델을 받지 못했습니다"
+else
+  say "[설치] 모델은 지금 받지 않습니다. 처음 켜면 나오는 화면에서 고릅니다."
+fi
 
 # ------------------------------------------------------------------ 5) 실행 아이콘
 APP_PATH=""
