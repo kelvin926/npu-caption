@@ -1151,7 +1151,8 @@ class App:
                 self._set_summary_enabled(False, announce=False, save=False)  # 요약 장치가 바뀌면 내렸다 다시 올린다
             # 고성능 모드는 요약을 NPU 에서 켜고, 절전 모드는 끈다 (노트 창에서 언제든 다시 켤 수 있음)
             # 요약을 CPU 에서만 돌릴 수 있는 PC 면 받아 적기가 느려지지 않게 저절로 켜지는 않는다
-            auto_on = nv and want.upper() != "CPU"
+            # (CPU 의 Gemma 4 엔진을 함께 쓰는 요약도: 요약을 만드는 30초 동안 번역이 10초 안팎 늦어진다)
+            auto_on = nv and want.upper() not in ("CPU", "CPU_LLAMA")
             self._set_summary_enabled(auto_on, announce=False)
             sm = f", 요약: {self._device_name(want)}" if auto_on else ", 요약 끔"
         if self._mt_is_cloud():

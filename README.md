@@ -57,6 +57,7 @@ Zoom, Teams, 브라우저 회의처럼 PC 에서 나는 소리를 이 PC 안에�
   OpenVINO 는 Intel 이 아닌 GPU 를 쓰지 못하고, whisper.cpp 는 Vulkan 판을 내놓지 않아서입니다 (스레드 12개 이상이면 쓸 만합니다).
 - NPU, Intel GPU 가 없는 PC (AMD, NVIDIA, Apple) 는 요약도 번역 엔진에서 합니다. 엔진 하나를 슬롯 둘로 띄워 번역과 요약이 함께 돌고,
   모델은 한 벌만 올립니다 (이 PC 의 내장 GPU 에서 요약을 쓰는 동안에도 번역 0.8\~2초). 요약 모델(Qwen3-8B)은 따로 받지 않습니다.
+  CPU 뿐인 PC 는 요약을 만드는 동안 번역이 10초 안팎 늦어져서 (이 PC 의 CPU 로 요약 한 번에 30초) 요약을 저절로 켜지 않습니다.
 - 외장 GPU 는 저절로 고르지 않습니다 (전력). 쓸 만한 내장 GPU 가 없는 데스크톱만 처음 화면에서 `이 PC 에서` 를 고를 때
   화면에 보인 대로 고성능 모드로 시작합니다.
 - 지원하지 않는 PC: Intel Mac, ARM Windows (Snapdragon), ARM Linux. 이 PC 엔진(OpenVINO)이 없어 Gemini Live 로만 씁니다.
