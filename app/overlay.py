@@ -864,7 +864,9 @@ class CaptionOverlay(QWidget):
             bg = QColor(14, 16, 22)
         alpha = max(3, int(self.cfg.overlay_opacity * 255))
         if self.idle and not self.rows:
-            alpha = 90 if self._hover else 3  # 기록 전에는 화면을 가리지 않게 (단추, 상태 글에는 따로 어두운 바탕)
+            # 기록 전: 반투명 (설정한 불투명도의 60%, 기본 0.78 이면 약 47%). 다 투명하면 창이 어디 있는지 안 보였다
+            # (2026-12-11 요청). 마우스를 올리면 설정한 불투명도 그대로
+            alpha = alpha if self._hover else max(60, int(alpha * 0.6))
         bg.setAlpha(alpha)
         p.fillPath(path, bg)
         edge_alpha = 14 if self.click_through else (60 if self._hover else 26)
