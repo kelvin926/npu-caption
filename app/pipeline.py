@@ -122,6 +122,52 @@ def filler_only(text: str) -> bool:
     return all(w in _FILLERS for w in words)
 
 
+_SPEAK_END = re.compile(r"[.?!…。？！][\"'”’)\]]*\s+(?=\S)")  # 끝난 문장 (뒤에 글이 이어짐)
+_SPEAK_CLAUSE = re.compile(r"[,，]\s+(?=\S)")
+_SPEAK_MARK = re.compile(r"[.?!…。？！,，][\"'”’)\]]*")  # 문장, 마디 끝
+_SPEAK_CLAUSE_CHARS = 20  # 쉼표에서 먼저 읽을 만한 마디 길이 (짧으면 억양이 끊겨 어색하다)
+_CJK_ONLY = re.compile(r"[\u3040-\u30ff\u4e00-\u9fff]")
+
+
+def ready_cut(text: str) -> int:
+    """흐르는 번역에서 지금 읽어도 될 앞부분의 길이: 끝난 문장들, 없으면 긴 마디 하나. 없으면 0."""
+    end = 0
+    for m in _SPEAK_END.finditer(text):
+        end = m.end()
+    if end:
+        return end
+    for m in _SPEAK_CLAUSE.finditer(text):
+        if m.start() >= _SPEAK_CLAUSE_CHARS:
+            return m.end()
+    return 0
+
+
+def speakable(text: str, target_language: str) -> bool:
+    """흐르는 중에 먼저 읽어도 될 번역인가 (깨진 글자, 다시 번역할 만한 출력은 확정을 기다린다)."""
+    if "\ufffd" in text:
+        return False
+    if target_language == "한국어":
+        return bool(_HANGUL.search(text)) and not _CJK_ONLY.search(text)
+    return True
+
+
+def unspoken(prev: str, text: str) -> str:
+    """확정 번역에서 아직 읽지 않은 부분 (흐르는 중에 prev 까지 읽었다)."""
+    if not prev:
+        return text
+    if text.startswith(prev):
+        return text[len(prev):]
+    a, b = " ".join(prev.split()), " ".join(text.split())
+    if b.startswith(a):
+        return b[len(a):]
+    # 확정 번역이 흐르던 것과 조금 달라졌다 (낱말 정리 등): 비슷하면 읽은 문장, 마디 수만큼 건너뛰고 나머지를 읽는다
+    if difflib.SequenceMatcher(None, a, b[:len(a) + 8]).ratio() >= 0.6:
+        k = len(_SPEAK_MARK.findall(a))
+        marks = list(_SPEAK_MARK.finditer(b))
+        return b[marks[k - 1].end():] if 0 < k <= len(marks) else ""
+    return ""  # 많이 다르면 (다시 번역) 같은 말을 두 번 읽지 않게 건너뛴다
+
+
 def _similar(a: str, b: str) -> float:
     a = re.sub(r"\W+", " ", a.lower()).strip()
     b = re.sub(r"\W+", " ", b.lower()).strip()
@@ -645,19 +691,39 @@ class Pipeline:
         return np.concatenate(parts) if parts else None
 
     def _on_translation_done(self, seg_id: int, text: str) -> None:
-        sp = self.speech
-        prev = self._spoken_tr.get(seg_id)
-        if prev is not None and (text == prev or not text.startswith(prev)):
-            return  # 같은 번역을 다시 알렸거나 고친 번역: 다시 읽지 않는다
-        new = text[len(prev):].strip() if prev is not None else text
+        """확정 번역: 아직 읽지 않은 부분을 읽는다 (번역이 흐르는 동안 끝난 문장은 이미 읽었다, _speak_partial)."""
+        prev = self._spoken_tr.get(seg_id, "")
+        if text == prev:
+            return  # 같은 번역을 다시 알렸다
+        new = unspoken(prev, text).strip()
         self._spoken_tr[seg_id] = text
         if len(self._spoken_tr) > 300:
             for k in list(self._spoken_tr)[:100]:
                 del self._spoken_tr[k]
-        if not new or sp is None:
+        if new:
+            self._say(seg_id, new)
+
+    def _speak_partial(self, seg_id: int, text: str) -> None:
+        """번역이 흐르는 동안 (확정 번역): 끝난 문장, 긴 문장의 끝난 마디는 번역이 다 끝나기 전에 읽기 시작한다."""
+        prev = self._spoken_tr.get(seg_id, "")
+        if not text.startswith(prev):
+            return  # 다시 번역하는 중 등: 확정 번역 때 마저 읽는다
+        new = text[len(prev):]
+        cut = ready_cut(new)
+        if cut <= 0:
+            return
+        chunk = new[:cut]
+        if not speakable(chunk, self.cfg.target_language):
+            return
+        self._spoken_tr[seg_id] = prev + chunk
+        self._say(seg_id, chunk.strip())
+
+    def _say(self, seg_id: int, text: str) -> None:
+        sp = self.speech
+        if sp is None or not text:
             return
         if not self._local_voice():
-            sp.note_spoken(new)  # Gemini Live 는 통역 모델이 소리로 들려준다 (에코 판정에만 적어 둔다)
+            sp.note_spoken(text)  # Gemini Live 는 통역 모델이 소리로 들려준다 (에코 판정에만 적어 둔다)
             return
         meta = self._voice_meta.get(seg_id)
         if meta is None:  # 앞 조각들과 합쳐 번역한 문장 등: 가장 가까운 앞 문장의 사람으로
@@ -666,7 +732,7 @@ class Pipeline:
         source, person, f0 = meta
         if source == "me" or not self._speech_ok():
             return
-        sp.say(new, source, person, f0)
+        sp.say(text, source, person, f0)
 
     def _live_audio(self, speaker: str, pcm: bytes, rate: int) -> None:
         """Gemini Live 통역 소리 (PC 소리, 대면 마이크 쪽만. 내 마이크 말의 통역은 틀지 않는다)."""
@@ -930,8 +996,8 @@ class Pipeline:
         speech = self.speech
         if text and speech is not None and speech.is_echo(text):
             text = ""  # 통역 소리가 마이크나 PC 소리로 다시 들어온 것
-        if text and speech is not None and seg.speaker != "me":
-            self._remember_voice(seg.seg_id, seg.speaker, person, seg.audio)
+        if text and speech is not None:  # 내 마이크 말도 적어 둔다 (그 번역은 읽지 않게)
+            self._remember_voice(seg.seg_id, seg.speaker, person, seg.audio if seg.speaker != "me" else None)
         if text and seg.speaker == "other":
             self._recent_other.append((seg.t_start, seg.t_end, text))
             self._recent_other = [x for x in self._recent_other if x[1] > seg.t_end - 30]
@@ -1150,8 +1216,14 @@ class Pipeline:
                 join = (lambda t, p=prefix: f"{p} {t}".strip())
                 # 흘려 보이지 않으면 화면의 미리 번역을 그대로 두었다가 확정 번역으로 한 번에 바꾼다
                 on_partial = None
-                if self.cfg.mt_stream:
-                    on_partial = (lambda t, i=target_id: self.ev.translation(i, join(t), False))
+                show = self.cfg.mt_stream
+                speak = self._local_voice() and job.speaker != "me"  # 통역 소리: 끝난 문장부터 먼저 읽는다
+                if show or speak:
+                    def on_partial(t, i=target_id, show=show, speak=speak):
+                        if show:
+                            self.ev.translation(i, join(t), False)
+                        if speak:
+                            self._speak_partial(i, join(t))
                 text, dt = self._mt_using.translate(job.text, ctx, on_partial=on_partial)
                 self._last_mt = dt
                 self._mt_fails = 0

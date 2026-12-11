@@ -48,10 +48,16 @@ F0_MARGIN = 15.0  # 이미 정한 목소리는 높이가 경계에서 이만큼 
 # 목소리마다의 높이 (Hz, 한국어 두 문장을 읽혀 잰 값, 2026-12-11)
 VOICE_F0 = {"M1": 155, "M2": 99, "M3": 103, "M4": 122, "M5": 88,
             "F1": 210, "F2": 250, "F3": 192, "F4": 190, "F5": 164}
-TTS_STEPS = 8  # 잡음을 걷어 내는 단계 수 (Supertone 기본 8. 줄이면 빠르지만 거칠어진다)
-BASE_SPEED = 1.05
-FAST_AFTER_S = 3.0  # 밀린 소리가 이만큼 넘으면 빠르게 읽는다
-SKIP_AFTER_S = 15.0  # 이만큼 넘게 밀리면 오래된 문장은 건너뛴다
+# 잡음을 걷어 내는 단계 수. Supertone 기본은 8 이지만 6 도 알아듣기는 같다 (한국어 12문장을 Whisper 로 받아 적은
+# 글자 오류율: 8 단계 0.8%, 6 단계 0%, 5 단계 0.5%, 4 단계 1.5%, 2026-12-11). 6 이면 한 문장 0.37 → 0.27초
+TTS_STEPS = 6
+BASE_SPEED = 1.1  # Supertone 기본 1.05 보다 조금 빠르게 (통역이 원문보다 길어 밀리지 않게)
+FAST_AFTER_S = 2.0  # 밀린 소리가 이만큼 넘으면 빠르게 읽는다 (그 두 배를 넘으면 더 빠르게)
+# 빠르기는 1.3배까지만: 1.25배는 알아듣기 그대로, 1.4배는 받아 적은 글자 오류율 9%, 1.6배 44% (2026-12-11)
+SPEEDS = (BASE_SPEED, 1.2, 1.3)
+PIECE_GAP_S = 0.12  # 문장 조각 사이 쉼
+MIN_PIECE_CHARS = 6  # 이보다 짧은 문장("네.")은 다음 문장과 함께 만든다
+SKIP_AFTER_S = 10.0  # 이만큼 넘게 밀리면 오래된 문장은 건너뛴다 (통역이 회의보다 10초 넘게 늦지 않게)
 LIVE_MAX_S = 10.0  # Gemini 통역 소리가 이만큼 넘게 쌓이면 (끊겼다 이어질 때 몰려옴) 오래된 것부터 버린다
 ECHO_WINDOW_S = 20.0
 ECHO_SIMILARITY = 0.5
@@ -213,11 +219,12 @@ def clean_text(text: str) -> str:
     return t
 
 
-def split_text(text: str, max_len: int = 120) -> list[str]:
-    """한 번에 읽을 만한 길이로 (문장 끝, 쉼표에서) 나눈다."""
+def split_text(text: str, max_len: int = 120, sentences: bool = False) -> list[str]:
+    """한 번에 읽을 만한 길이로 (문장 끝, 쉼표에서) 나눈다. sentences 면 문장마다 따로 (짧은 문장은 다음과 묶음)."""
     out, cur = [], ""
     for part in re.split(r"(?<=[.!?,])\s+", text):
-        if cur and len(cur) + 1 + len(part) > max_len:
+        if cur and (len(cur) + 1 + len(part) > max_len
+                    or (sentences and re.search(r"[.!?]$", cur) and len(cur) >= MIN_PIECE_CHARS)):
             out.append(cur)
             cur = part
         else:
@@ -227,23 +234,68 @@ def split_text(text: str, max_len: int = 120) -> list[str]:
     return out
 
 
-class Supertonic:
-    """Supertonic 3 으로 글을 소리로 (CPU, ONNX Runtime). synth() 는 한 스레드에서만 부른다."""
+class _OrtModel:
+    """ONNX Runtime 으로 한 모델 (OpenVINO 가 없을 때)."""
 
-    def __init__(self, path: Path = TTS_DIR, threads: int | None = None):
+    def __init__(self, path: Path, threads: int):
         import onnxruntime as ort
 
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = threads
+        opts.inter_op_num_threads = 1
+        self.s = ort.InferenceSession(str(path), opts, providers=["CPUExecutionProvider"])
+
+    def __call__(self, feeds: dict) -> np.ndarray:
+        return self.s.run(None, feeds)[0]
+
+
+class _OvModel:
+    """OpenVINO CPU 로 한 모델. 같은 ONNX 를 그대로 읽는다 (Intel CPU 에서 ONNX Runtime 보다 3배쯤 빠름)."""
+
+    def __init__(self, core, path: Path):
+        # 지연 우선: 문장 하나를 빨리 (성능 코어 위주로 알맞은 스레드 수를 OpenVINO 가 고른다)
+        self.cm = core.compile_model(str(path), "CPU", {"PERFORMANCE_HINT": "LATENCY"})
+        self.req = self.cm.create_infer_request()
+        self.out = self.cm.output(0)
+
+    def __call__(self, feeds: dict) -> np.ndarray:
+        return np.array(self.req.infer(feeds)[self.out], copy=True)
+
+
+class Supertonic:
+    """Supertonic 3 으로 글을 소리로 (CPU). synth() 는 한 스레드에서만 부른다.
+
+    OpenVINO CPU 로 돌린다 (한국어 6.5초 소리를 0.3초 안팎에, Core Ultra 7 356H, 2026-12-11).
+    OpenVINO 가 없거나 실패하면 ONNX Runtime (같은 소리, 3배쯤 느림).
+    내장 GPU 는 쓰지 않는다: 같은 길이를 되풀이하면 5배 빠르지만 문장 길이가 바뀔 때마다 다시 컴파일해
+    실제 회의에서는 한 문장에 17초가 걸렸다 (받아 적기, 번역도 내장 GPU 를 쓴다)."""
+
+    def __init__(self, path: Path = TTS_DIR, threads: int | None = None, backend: str = "auto"):
         onnx = Path(path) / "onnx"
         self.path = Path(path)
-        opts = ort.SessionOptions()
-        # 받아 적기, 번역과 CPU 를 나눠 쓰게 (한 문장에 0.1~0.3초면 충분)
-        opts.intra_op_num_threads = threads or max(1, min(4, (os.cpu_count() or 4) // 2))
-        opts.inter_op_num_threads = 1
-        prov = ["CPUExecutionProvider"]
-        self.dp = ort.InferenceSession(str(onnx / "duration_predictor.onnx"), opts, providers=prov)
-        self.enc = ort.InferenceSession(str(onnx / "text_encoder.onnx"), opts, providers=prov)
-        self.est = ort.InferenceSession(str(onnx / "vector_estimator.onnx"), opts, providers=prov)
-        self.voc = ort.InferenceSession(str(onnx / "vocoder.onnx"), opts, providers=prov)
+        names = ("duration_predictor", "text_encoder", "vector_estimator", "vocoder")
+        models = None
+        if backend in ("auto", "openvino"):
+            try:
+                import openvino as ov
+
+                from .config import CACHE_DIR
+
+                core = ov.Core()
+                try:
+                    core.set_property({"CACHE_DIR": str(CACHE_DIR / "supertonic")})  # 다음에 켤 때 빨리
+                except Exception:  # noqa: BLE001
+                    pass
+                models = [_OvModel(core, onnx / f"{n}.onnx") for n in names]
+                self.backend = "OpenVINO CPU"
+            except Exception:  # noqa: BLE001
+                if backend == "openvino":
+                    raise
+        if models is None:
+            # 스레드를 늘리면 효율 코어까지 써서 오히려 느려진다 (2 가 가장 빨랐음)
+            models = [_OrtModel(onnx / f"{n}.onnx", threads or 2) for n in names]
+            self.backend = "ONNX Runtime CPU"
+        self.dp, self.enc, self.est, self.voc = models
         cfgs = json.loads((onnx / "tts.json").read_text(encoding="utf-8"))
         self.sr = int(cfgs["ae"]["sample_rate"])
         self.chunk = int(cfgs["ae"]["base_chunk_size"]) * int(cfgs["ttl"]["chunk_compress_factor"])
@@ -270,33 +322,39 @@ class Supertonic:
         ttl, dp = self.style(voice)
         ids = self._ids(text, lang)
         mask = np.ones((1, 1, ids.shape[1]), np.float32)
-        dur, *_ = self.dp.run(None, {"text_ids": ids, "style_dp": dp, "text_mask": mask})
-        dur = dur / speed
-        emb, *_ = self.enc.run(None, {"text_ids": ids, "style_ttl": ttl, "text_mask": mask})
-        n_wav = int(float(dur[0]) * self.sr)
+        dur = self.dp({"text_ids": ids, "style_dp": dp, "text_mask": mask}) / speed
+        emb = self.enc({"text_ids": ids, "style_ttl": ttl, "text_mask": mask})
+        n_wav = int(float(np.ravel(dur)[0]) * self.sr)
         n_lat = max(1, (n_wav + self.chunk - 1) // self.chunk)
         xt = self._rng.standard_normal((1, self.ldim, n_lat)).astype(np.float32)
         lat_mask = np.ones((1, 1, n_lat), np.float32)
         total = np.array([steps], np.float32)
         for step in range(steps):
-            xt, *_ = self.est.run(None, {"noisy_latent": xt, "text_emb": emb, "style_ttl": ttl, "text_mask": mask,
-                                         "latent_mask": lat_mask, "current_step": np.array([step], np.float32),
-                                         "total_step": total})
-        wav, *_ = self.voc.run(None, {"latent": xt})
+            xt = self.est({"noisy_latent": xt, "text_emb": emb, "style_ttl": ttl, "text_mask": mask,
+                           "latent_mask": lat_mask, "current_step": np.array([step], np.float32), "total_step": total})
+        wav = self.voc({"latent": xt})
         return np.asarray(wav, np.float32).ravel()[:n_wav]
+
+    def pieces(self, text: str, lang: str) -> list[str]:
+        """한 번에 만들 조각: 문장마다 (긴 문장은 쉼표에서). 앞 조각을 트는 동안 다음 조각을 만든다."""
+        t = clean_text(text)
+        if not t or not re.search(r"\w", t):
+            return []
+        return split_text(t, 120 if lang in ("ko", "ja") else 300, sentences=True)
 
     def synth(self, text: str, lang: str, voice: str, speed: float = BASE_SPEED, steps: int = TTS_STEPS) -> np.ndarray:
         """글을 소리(self.sr, 모노, float32)로. 읽을 것이 없으면 빈 배열."""
-        t = clean_text(text)
-        if not t or not re.search(r"\w", t):
-            return np.zeros(0, np.float32)
         parts = []
-        gap = np.zeros(int(0.15 * self.sr), np.float32)
-        for chunk in split_text(t, 120 if lang in ("ko", "ja") else 300):
+        gap = np.zeros(int(PIECE_GAP_S * self.sr), np.float32)
+        for piece in self.pieces(text, lang):
             if parts:
                 parts.append(gap)
-            parts.append(self._one(chunk, lang, voice, speed, steps))
+            parts.append(self._one(piece, lang, voice, speed, steps))
         return np.concatenate(parts) if parts else np.zeros(0, np.float32)
+
+    def warm_up(self) -> None:
+        """첫 문장이 늦지 않게 한 번 돌려 둔다 (OpenVINO 는 첫 추론에 준비가 더 든다)."""
+        self._one("준비되었습니다.", "ko", "F1", BASE_SPEED, TTS_STEPS)
 
 
 # ---------------------------------------------------------------- 소리 내기
@@ -596,8 +654,13 @@ class Interpreter:
         if self._tts is None and not self._tts_failed:
             try:
                 t0 = time.perf_counter()
-                self._tts = self._tts_factory()
-                self.on_status(f"통역 목소리 준비 완료 ({time.perf_counter() - t0:.1f}초)")
+                tts = self._tts_factory()
+                warm = getattr(tts, "warm_up", None)
+                if warm is not None:
+                    warm()
+                self._tts = tts
+                where = getattr(tts, "backend", "")
+                self.on_status(f"통역 목소리 준비 완료 ({time.perf_counter() - t0:.1f}초{', ' + where if where else ''})")
             except Exception as e:  # noqa: BLE001
                 self._tts_failed = str(e) or type(e).__name__
                 self.on_status(f"통역 목소리 모델을 올리지 못했습니다: {self._tts_failed}")
@@ -633,16 +696,23 @@ class Interpreter:
         behind = self.out.backlog() + self._jobs.qsize() * 2.5
         if behind > SKIP_AFTER_S and self._jobs.qsize():
             return  # 너무 밀렸다: 이 문장은 건너뛰고 다음 문장으로 (동시통역사처럼)
-        speed = BASE_SPEED if behind < FAST_AFTER_S else (1.2 if behind < 2 * FAST_AFTER_S else 1.35)
-        try:
-            wav = tts.synth(text, lang, voice, speed=speed)
-        except Exception as e:  # noqa: BLE001
-            self.on_status(f"통역 목소리를 만들지 못했습니다: {e}")
-            return
-        self.last_voice = voice
+        speed = SPEEDS[0] if behind < FAST_AFTER_S else (SPEEDS[1] if behind < 2 * FAST_AFTER_S else SPEEDS[2])
+        # 문장마다 만들어 바로 넘긴다: 첫 문장을 트는 동안 다음 문장을 만든다 (긴 번역도 첫 소리가 늦지 않게)
+        pieces = tts.pieces(text, lang) if hasattr(tts, "pieces") else [text]
+        total = 0.0
         self.note_spoken(text)
-        self.spoken.append((time.monotonic(), voice, text, len(wav) / tts.sr))
-        self.out.put(wav, tts.sr)
+        for k, piece in enumerate(pieces):
+            try:
+                wav = tts.synth(piece, lang, voice, speed=speed)
+            except Exception as e:  # noqa: BLE001
+                self.on_status(f"통역 목소리를 만들지 못했습니다: {e}")
+                return
+            if k and len(wav):
+                wav = np.concatenate([np.zeros(int(PIECE_GAP_S * tts.sr), np.float32), wav])
+            total += len(wav) / tts.sr
+            self.out.put(wav, tts.sr)
+        self.last_voice = voice
+        self.spoken.append((time.monotonic(), voice, text, total))
 
     def wait_idle(self, timeout: float = 60.0) -> None:
         """읽을 문장, 낼 소리가 다 나갈 때까지 기다린다 (화면 없는 실행이 끝날 때)."""

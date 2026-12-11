@@ -4,6 +4,7 @@
 - 소리 내기(SpeechOut): 장치 대신 받기만 하는 쓰기 함수, WAV 파일
 - 통역사(Interpreter): 가짜 목소리 모델로 밀리면 빠르게, 너무 밀리면 건너뛰기, 에코 판정
 - 파이프라인: 확정 번역만 읽기, 꼬리만 더 읽기, 내 마이크 말은 읽지 않기, Gemini Live 소리 넘기기, 다시 받아 적힘 막기
+- 지연 줄이기: 번역이 흐르는 동안 끝난 문장부터 읽기, 문장마다 만들어 바로 틀기, 처음에 한 번 돌려 두기
 - Gemini Live: 통역 모델이 보낸 소리 조각을 통역 소리로 넘긴다
 - 받아 둔 모델이 있으면: Supertonic 3 으로 남녀 목소리를 만들어 높이를 잰다
 
@@ -28,7 +29,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from app import cloud_live, speech  # noqa: E402
 from app.config import Config  # noqa: E402
-from app.pipeline import Events, Pipeline  # noqa: E402
+from app.pipeline import Events, Pipeline, _MTJob, ready_cut, speakable, unspoken  # noqa: E402
 from app.speech import (  # noqa: E402
     SPEECH_WAIT, Interpreter, SpeechOut, VoiceBook, WavSink, clean_text, estimate_f0, is_virtual, same_device,
     split_text, tts_ready,
@@ -104,6 +105,11 @@ class TextTest(unittest.TestCase):
         self.assertEqual(clean_text("일정이… 늦어졌습니다 (확인 필요)"), "일정이, 늦어졌습니다.")
         self.assertEqual(clean_text("“좋아요” — 그렇게 합시다!"), '"좋아요" - 그렇게 합시다!')
         self.assertEqual(clean_text("  "), "")
+
+    def test_split_into_sentence_pieces(self):
+        self.assertEqual(split_text("네. 그렇게 하겠습니다. 오늘 오후에, 팀 전체에 보내겠습니다.", sentences=True),
+                         ["네. 그렇게 하겠습니다.", "오늘 오후에, 팀 전체에 보내겠습니다."])  # 아주 짧은 문장은 다음과 함께
+        self.assertEqual(split_text("하나입니다. 둘입니다."), ["하나입니다. 둘입니다."])  # 나누지 않으면 그대로
 
     def test_split_long_text(self):
         text = "첫 문장입니다. " * 30
@@ -238,14 +244,14 @@ class InterpreterTest(unittest.TestCase):
         self.assertFalse(it.is_echo("전혀 다른 이야기입니다"))
 
     def test_speeds_up_when_behind(self):
-        it = self.make(backlog=5.0)
+        it = self.make(backlog=3.0)
         it.say("밀린 문장입니다.", "other", 1, 110.0)
         it.wait_idle(5)
         self.assertEqual(self.tts.calls[0][3], 1.2)
         self.out._backlog = 8.0
         it.say("더 밀린 문장입니다.", "other", 1, 110.0)
         it.wait_idle(5)
-        self.assertEqual(self.tts.calls[1][3], 1.35)
+        self.assertEqual(self.tts.calls[1][3], 1.3)
 
     def test_unsupported_language_is_skipped_once_with_notice(self):
         it = self.make(lang="중국어")
@@ -254,6 +260,20 @@ class InterpreterTest(unittest.TestCase):
         it.wait_idle(5)
         self.assertEqual(self.tts.calls, [])
         self.assertEqual(sum("읽지 못합니다" in s for s in self.status), 1)
+
+    def test_plays_each_sentence_as_soon_as_made(self):
+        it = self.make()
+        self.tts.pieces = lambda text, lang: speech.split_text(text, sentences=True)
+        warmed = []
+        self.tts.warm_up = lambda: warmed.append(1)
+        it.say("일정이 이틀 늦어졌습니다. 금요일까지 검토를 마치겠습니다.", "other", 1, 110.0)
+        it.wait_idle(5)
+        self.assertEqual(warmed, [1])  # 모델을 올리고 한 번 돌려 둔다
+        self.assertEqual([c[0] for c in self.tts.calls], ["일정이 이틀 늦어졌습니다.", "금요일까지 검토를 마치겠습니다."])
+        n = int(FakeTTS.sr * FakeTTS().sec)
+        gap = int(speech.PIECE_GAP_S * FakeTTS.sr)
+        self.assertEqual([i[0] for i in self.out.items], [n, n + gap])  # 문장마다 따로 넘긴다 (둘째부터 앞에 쉼)
+        self.assertEqual(len(it.spoken), 1)
 
     def test_live_audio_goes_straight_out(self):
         it = self.make()
@@ -323,6 +343,70 @@ class PipelineSpeechTest(unittest.TestCase):
         self.assertEqual([s[0] for s in said], ["일정이 늦어졌습니다.", "금요일까지 마칩니다."])
         self.assertEqual(said[0][1:3], ("other", 2))
         self.assertGreater(said[0][3], 180)
+
+    def test_speaks_finished_sentences_while_translation_streams(self):
+        pipe = self.make()
+        pipe._remember_voice(4, "other", 1, voiced(110))
+        for t in ("일정이", "일정이 늦어졌", "일정이 늦어졌습니다.", "일정이 늦어졌습니다. 금요", "일정이 늦어졌습니다. 금요일까지 마칩니다."):
+            pipe._speak_partial(4, t)
+        self.assertEqual([s[0] for s in pipe.speech.said], ["일정이 늦어졌습니다."])  # 다음 글이 이어져야 끝난 문장
+        pipe.ev.translation(4, "일정이 늦어졌습니다. 금요일까지 마칩니다.", True)
+        self.assertEqual([s[0] for s in pipe.speech.said], ["일정이 늦어졌습니다.", "금요일까지 마칩니다."])
+        self.assertEqual(pipe.speech.said[1][1:3], ("other", 1))
+
+    def test_streaming_through_translation_loop(self):
+        pipe = self.make()
+        order = []
+
+        class StreamMT:
+            fast = True
+
+            def translate(self, text, ctx, on_partial=None):
+                for t in ("공급업체가 스키마를 바꿔서, ", "공급업체가 스키마를 바꿔서, 이전이 이틀 늦어졌습니다. 그래서",
+                          "공급업체가 스키마를 바꿔서, 이전이 이틀 늦어졌습니다. 그래서 금요일에 다시 봅니다."):
+                    if on_partial:
+                        on_partial(t)
+                        order.append(("partial", len(pipe.speech.said)))
+                order.append(("done", len(pipe.speech.said)))
+                return "공급업체가 스키마를 바꿔서, 이전이 이틀 늦어졌습니다. 그래서 금요일에 다시 봅니다.", 0.1
+
+        pipe.translator = StreamMT()
+        pipe._remember_voice(6, "other", 2, voiced(220))
+        pipe._remember_voice(8, "me", 0, None)
+        t = threading.Thread(target=pipe._mt_loop, daemon=True)
+        t.start()
+        try:
+            pipe._mt_q.put(_MTJob([6], "The vendor changed the schema, so the migration slipped two days."))
+            self.assertTrue(_wait(lambda: len(pipe.speech.said) == 2))
+            pipe._mt_q.put(_MTJob([8], "I will check.", speaker="me"))  # 내 마이크 말의 번역은 읽지 않는다
+            self.assertTrue(_wait(lambda: 8 in pipe._spoken_tr))
+        finally:
+            pipe._stop.set()
+            t.join(2)
+        self.assertEqual([s[0] for s in pipe.speech.said],
+                         ["공급업체가 스키마를 바꿔서, 이전이 이틀 늦어졌습니다.", "그래서 금요일에 다시 봅니다."])
+        self.assertEqual(order[1], ("partial", 1))  # 번역이 끝나기 전에 앞 문장을 읽기 시작했다
+        self.assertEqual(self.shown[-1][2], True)  # 화면은 흘려 보이지 않고 확정만 (설정대로)
+        self.assertTrue(all(done for _, _, done in self.shown))
+
+    def test_stream_helpers(self):
+        self.assertEqual(ready_cut("일정이 늦어졌"), 0)
+        self.assertEqual(ready_cut("늦어졌습니다. 금"), len("늦어졌습니다. "))
+        self.assertEqual(ready_cut("하나. 둘! 셋"), len("하나. 둘! "))  # 끝난 문장은 모두
+        self.assertEqual(ready_cut("짧은 마디, 이어서"), 0)  # 짧은 마디는 기다린다
+        long = "공급업체가 데이터베이스 스키마를 바꿔서, 이전이"
+        self.assertEqual(ready_cut(long), long.index("이전"))
+        self.assertTrue(speakable("일정이 늦어졌습니다.", "한국어"))
+        self.assertFalse(speakable("The schedule slipped.", "한국어"))  # 다시 번역할 만한 출력은 확정을 기다린다
+        self.assertFalse(speakable("일정이 遅れ 늦어졌습니다.", "한국어"))
+        self.assertFalse(speakable("일정이 \ufffd 늦어", "한국어"))
+        self.assertTrue(speakable("The schedule slipped.", "영어"))
+        self.assertEqual(unspoken("", "전부"), "전부")
+        self.assertEqual(unspoken("하나입니다. ", "하나입니다. 둘입니다."), "둘입니다.")
+        self.assertEqual(unspoken("하나입니다.  ", "하나입니다. 둘입니다."), " 둘입니다.")
+        self.assertEqual(unspoken("일정이 늦어졌습니다. ", "일정이 늦어졌어요. 금요일에 봅니다."), " 금요일에 봅니다.")
+        self.assertEqual(unspoken("일정이, 늦어졌습니다, ", "일정이, 늦어졌어요, 금요일에 봅니다."), " 금요일에 봅니다.")
+        self.assertEqual(unspoken("완전히 다른 번역입니다.", "새로 번역한 문장입니다."), "")
 
     def test_my_mic_is_not_read_and_unknown_uses_nearest_sentence(self):
         pipe = self.make()

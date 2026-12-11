@@ -211,8 +211,10 @@ macOS, Ubuntu 판은 GitHub 의 빌드 기계(macOS Apple Silicon, Ubuntu 24.04)
   (처음 켤 때 약 400MB 를 받을지 묻습니다. 받은 뒤에는 인터넷 없이).
   - 말한 사람의 목소리 높이를 재어 남녀를 가르고, 사람(`화자 1`, `화자 2` …)마다 높이가 가까운 목소리를 따로 붙입니다
     (남자 다섯, 여자 다섯). 말투, 감정까지 따라 하지는 않습니다.
-  - 3초 문장을 읽을 소리를 0.7초에 만듭니다 (이 PC 의 CPU). 번역이 확정되고 1초 안팎이면 들리기 시작합니다.
-  - 번역이 밀리면 조금 빠르게 읽고, 15초 넘게 밀리면 오래된 문장은 건너뜁니다. 내 마이크(`나`)의 말은 읽지 않습니다.
+  - 말이 끝나고 2초 안팎(가운데값 1.9초)이면 통역 소리가 들리기 시작합니다 (Core Ultra 7 356H, 번역 내장 GPU).
+    번역이 다 끝나기를 기다리지 않고 끝난 문장부터 읽고, 소리는 OpenVINO 로 CPU 에서 문장마다 0.3초 안팎에 만듭니다.
+    단계별 시간은 [사용 설명서](docs/GUIDE.md#통역-소리-이어폰으로-듣기)에 있습니다.
+  - 번역이 밀리면 조금 빠르게(1.3배까지) 읽고, 10초 넘게 밀리면 오래된 문장은 건너뜁니다. 내 마이크(`나`)의 말은 읽지 않습니다.
   - 읽는 언어: 한국어, 영어, 일본어, 독일어, 프랑스어, 스페인어, 베트남어 (중국어는 못 읽습니다).
 - **Gemini Live 모드**: 통역 모델이 번역을 소리로 보내 주므로 그 소리를 그대로 틀어 줍니다 (모델을 받지 않고, 요금도 더 들지 않음).
   - 말한 사람의 억양, 빠르기, 높낮이를 따릅니다. 다만 남녀가 가끔 어긋납니다
@@ -254,7 +256,7 @@ macOS, Ubuntu 판은 GitHub 의 빌드 기계(macOS Apple Silicon, Ubuntu 24.04)
 | 번역 (NPU 를 고를 때) | [A.X 4.0 Light](https://huggingface.co/skt/A.X-4.0-Light) (OpenVINO int4 로 변환) | NPU |
 | 요약, 제목 | [Qwen3-8B](https://huggingface.co/OpenVINO/Qwen3-8B-int4-cw-ov) (OpenVINO int4), NPU, Intel GPU 가 없으면 번역의 Gemma 4 | NPU, Intel GPU, 없으면 번역과 같은 GPU |
 | 사람 구분 | [WeSpeaker ResNet34-LM](https://huggingface.co/Wespeaker/wespeaker-voxceleb-resnet34-LM) | Intel GPU 또는 CPU |
-| 통역 소리 (고를 때만) | [Supertonic 3](https://huggingface.co/Supertone/supertonic-3) (ONNX, 가중치는 OpenRAIL-M) | CPU |
+| 통역 소리 (고를 때만) | [Supertonic 3](https://huggingface.co/Supertone/supertonic-3) (ONNX, 가중치는 OpenRAIL-M) | CPU (OpenVINO) |
 
 각 모델과 엔진은 해당 저장소의 라이선스를 따릅니다.
 
