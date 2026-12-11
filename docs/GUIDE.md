@@ -449,7 +449,7 @@ PC 소리와 '마이크만' 입력에서, 문장마다 목소리 특징(256차�
 | `app/overlay.py` | 반투명 자막 창: 창 높이만큼 문장 표시, 휠로 지난 문장 보기, 네 변 크기 조절, 마우스를 올리면 나오는 단추, 더블클릭 복사, 글자 색, 테두리 |
 | `app/panel.py`, `app/memo_edit.py` | 노트 창, 시각이 붙는 메모장 |
 | `app/assets/`, `scripts/make_ui_arrows.py` | 선택 상자, 숫자 칸의 화살표 그림 (스크립트로 그려 만듦, 보통, 흐림, 2배 크기) |
-| `app/cloud.py` | 클라우드 API 로 맡긴 받아 적기, 번역, 요약 (Gemini 만. Claude, OpenAI 는 1.4.0 다음 판에서 뺐고 예전 설정은 Gemini 로 읽음). 가장 싸고 빠른 모델만 |
+| `app/cloud.py` | 클라우드 API 로 맡긴 받아 적기, 번역, 요약 (Gemini 만. Claude, OpenAI 는 1.5.0 에서 뺐고 예전 설정은 Gemini 로 읽음). 가장 싸고 빠른 모델만 |
 | `app/cloud_live.py` | Gemini Live 통역: 소리 보내기(조용하면 멈춤), 끊기면 이어 붙여 다시 연결, 원문 조각과 번역 조각을 문장 줄로 짝 맞추기. 처음 화면의 키 확인(`probe_key`)과 오류 안내(`explain_error`) |
 | `app/welcome.py` | 처음 화면: 이 PC 사양과 판정, 이 PC 또는 Gemini Live 고르기, 모델 받기(진행 막대, 멈추기, 이어 받기), Gemini 키 만들기 안내와 확인 |
 | `app/assess.py` | 사양 판정: 작업마다 맡을 장치, 충분히 빠름, 쓸 수 있음, 느릴 수 있음, 지원 안 함과 그 까닭, 권장 사양 |
