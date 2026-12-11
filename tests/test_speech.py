@@ -5,6 +5,9 @@
 - 통역사(Interpreter): 가짜 목소리 모델로 밀리면 빠르게, 너무 밀리면 건너뛰기, 에코 판정
 - 파이프라인: 확정 번역만 읽기, 꼬리만 더 읽기, 내 마이크 말은 읽지 않기, Gemini Live 소리 넘기기, 다시 받아 적힘 막기
 - 지연 줄이기: 번역이 흐르는 동안 끝난 문장부터 읽기, 문장마다 만들어 바로 틀기, 처음에 한 번 돌려 두기
+- 소리 크기: 말소리를 -16 dBFS 로 맞추기, 꼭대기 부드럽게 누르기, Gemini 소리는 천천히 맞추기, 크기 10~200%
+- 빠른 말 따라가기: 앞뒤 무음 자르기, 6초 넘게 밀리면 밀린 문장 버리기, Gemini 소리는 밀리면 조용한 조각 건너뛰기,
+  마침표가 없어도 말을 멈춘 곳에서 번역
 - Gemini Live: 통역 모델이 보낸 소리 조각을 통역 소리로 넘긴다
 - 받아 둔 모델이 있으면: Supertonic 3 으로 남녀 목소리를 만들어 높이를 잰다
 
@@ -189,6 +192,46 @@ class SpeechOutTest(unittest.TestCase):
             self.assertAlmostEqual(float(data[-100:].mean()) / 32767, 0.25, places=2)
 
 
+def _db(x, sr=44100):
+    return speech.speech_db(np.asarray(x, np.float32), sr)
+
+
+class LoudnessTest(unittest.TestCase):
+    def tone(self, amp, sec=1.0, sr=44100):
+        t = np.arange(int(sr * sec)) / sr
+        return (amp * np.sin(2 * np.pi * 200 * t)).astype(np.float32)
+
+    def test_quiet_speech_is_raised_to_target(self):
+        x = self.tone(0.06)  # RMS 약 -27 dBFS (Supertonic 보다 조금 작음)
+        y = x * speech.gain_for(_db(x))
+        self.assertAlmostEqual(_db(y), speech.TARGET_DB, delta=0.5)
+        self.assertIsNone(_db(np.zeros(4410)))
+        self.assertEqual(speech.gain_for(None), 1.0)
+        self.assertLessEqual(speech.gain_for(-90.0), 10 ** (speech.MAX_GAIN_DB / 20) + 1e-6)  # 잡음을 한없이 키우지 않음
+
+    def test_trim_silence_keeps_short_margins(self):
+        sr = 44100
+        x = np.concatenate([np.zeros(int(0.5 * sr)), self.tone(0.3, 1.0), np.zeros(int(0.6 * sr))]).astype(np.float32)
+        y = speech.trim_silence(x, sr)
+        self.assertAlmostEqual(len(y) / sr, 1.0 + speech.TRIM_LEAD_S + speech.TRIM_TAIL_S, delta=0.03)
+        self.assertEqual(len(speech.trim_silence(np.zeros(sr, np.float32), sr)), 0)
+
+    def test_soft_limit_never_exceeds_full_scale(self):
+        y = speech.soft_limit(self.tone(1.0) * 2.0)
+        self.assertLessEqual(float(np.abs(y).max()), 1.0)
+        small = self.tone(0.5)
+        np.testing.assert_array_equal(speech.soft_limit(small), small)  # 작은 소리는 그대로
+
+    def test_leveler_follows_stream_smoothly(self):
+        lv = speech.Leveler()
+        chunks = [lv(self.tone(0.05, 0.25, 24000), 24000) for _ in range(12)]
+        self.assertAlmostEqual(_db(np.concatenate(chunks[-4:]), 24000), speech.TARGET_DB, delta=1.0)
+        joined = np.concatenate(chunks)
+        self.assertLess(float(np.abs(np.diff(joined)).max()), 0.1)  # 배율이 조각 경계에서 튀지 않음
+        silence = lv(np.zeros(6000, np.float32), 24000)
+        self.assertEqual(float(np.abs(silence).max()), 0.0)
+
+
 class FakeTTS:
     sr = 44100
 
@@ -213,6 +256,10 @@ class FakeOut:
 
     def backlog(self):
         return self._backlog
+
+    def clear(self):
+        dropped, self._backlog = self._backlog, 0.0
+        return dropped
 
     def set_device(self, name):
         self.device = name
@@ -244,14 +291,14 @@ class InterpreterTest(unittest.TestCase):
         self.assertFalse(it.is_echo("전혀 다른 이야기입니다"))
 
     def test_speeds_up_when_behind(self):
-        it = self.make(backlog=3.0)
+        it = self.make(backlog=1.5)
         it.say("밀린 문장입니다.", "other", 1, 110.0)
         it.wait_idle(5)
         self.assertEqual(self.tts.calls[0][3], 1.2)
-        self.out._backlog = 8.0
+        self.out._backlog = 4.0
         it.say("더 밀린 문장입니다.", "other", 1, 110.0)
         it.wait_idle(5)
-        self.assertEqual(self.tts.calls[1][3], 1.3)
+        self.assertEqual(self.tts.calls[1][3], 1.25)
 
     def test_unsupported_language_is_skipped_once_with_notice(self):
         it = self.make(lang="중국어")
@@ -274,6 +321,32 @@ class InterpreterTest(unittest.TestCase):
         gap = int(speech.PIECE_GAP_S * FakeTTS.sr)
         self.assertEqual([i[0] for i in self.out.items], [n, n + gap])  # 문장마다 따로 넘긴다 (둘째부터 앞에 쉼)
         self.assertEqual(len(it.spoken), 1)
+
+    def test_drops_backlog_when_far_behind(self):
+        it = self.make(backlog=speech.LAG_LIMIT_S + 2)
+        it.say("새 문장입니다.", "other", 1, 110.0)
+        it.wait_idle(5)
+        self.assertAlmostEqual(it.dropped, speech.LAG_LIMIT_S + 2)  # 밀린 소리는 버리고
+        self.assertEqual(len(self.tts.calls), 1)  # 새 문장부터 읽는다
+        self.assertEqual(self.tts.calls[0][3], speech.BASE_SPEED)
+
+    def test_live_audio_skips_silence_only_when_behind(self):
+        it = self.make()
+        quiet = np.zeros(6000, np.int16).tobytes()
+        it.live_audio(quiet, 24000)
+        self.assertEqual(len(self.out.items), 1)  # 밀리지 않았으면 쉼도 그대로
+        self.out._backlog = speech.LIVE_CATCHUP_S + 1
+        it.live_audio(quiet, 24000)
+        self.assertEqual(len(self.out.items), 1)  # 밀려 있으면 조용한 조각은 건너뛴다
+        it.live_audio((np.full(6000, 3000, np.int16)).tobytes(), 24000)
+        self.assertEqual(len(self.out.items), 2)  # 말소리는 그대로
+
+    def test_volume_is_kept_in_range(self):
+        it = self.make()
+        it.set_volume(5.0)
+        self.assertEqual(self.out.volume, speech.VOLUME_RANGE[1])
+        it.set_volume(0.0)
+        self.assertEqual(self.out.volume, speech.VOLUME_RANGE[0])
 
     def test_live_audio_goes_straight_out(self):
         it = self.make()
@@ -407,6 +480,33 @@ class PipelineSpeechTest(unittest.TestCase):
         self.assertEqual(unspoken("일정이 늦어졌습니다. ", "일정이 늦어졌어요. 금요일에 봅니다."), " 금요일에 봅니다.")
         self.assertEqual(unspoken("일정이, 늦어졌습니다, ", "일정이, 늦어졌어요, 금요일에 봅니다."), " 금요일에 봅니다.")
         self.assertEqual(unspoken("완전히 다른 번역입니다.", "새로 번역한 문장입니다."), "")
+
+    def test_translates_at_pause_without_period_when_speaking(self):
+        from app.stt import STTResult
+        from app.vad import Segment
+
+        def run(speech_on, split=False):
+            pipe = self.make()
+            if not speech_on:
+                pipe.speech = None
+            pipe.translator = mock.Mock(fast=True)
+            pipe.stt = mock.Mock()
+            pipe.stt.transcribe.return_value = STTResult("Okay let's get started we have a lot to cover today", "en", 0.1)
+            seg = Segment(seg_id=1, audio=voiced(110), t_start=0.0, t_end=1.2, final=True, speaker="other")
+            seg.split = split
+            pipe._transcribe_final(seg, 1)
+            jobs = [j for j in list(pipe._mt_q.queue) if not j.draft]
+            return [j.text for j in jobs], pipe._pending
+
+        jobs, pending = run(True)
+        # 마침표가 없어도 바로 (끊긴 말일 수도 있다고 번역기에 '…' 로 알린다)
+        self.assertEqual(jobs, ["Okay let's get started we have a lot to cover today…"])
+        self.assertEqual(pending, [])
+        jobs, pending = run(False)
+        self.assertEqual(jobs, [])  # 통역 소리가 꺼져 있으면 예전처럼 이어지는 말을 기다린다
+        self.assertEqual(len(pending), 1)
+        jobs, pending = run(True, split=True)
+        self.assertEqual(jobs, [])  # 너무 길어 자른 조각(말하는 중)은 기다린다
 
     def test_my_mic_is_not_read_and_unknown_uses_nearest_sentence(self):
         pipe = self.make()

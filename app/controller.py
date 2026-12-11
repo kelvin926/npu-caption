@@ -13,7 +13,8 @@ from dataclasses import fields
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QActionGroup, QCursor, QIcon
 from PySide6.QtNetwork import QLocalServer
-from PySide6.QtWidgets import QApplication, QDialog, QInputDialog, QMenu, QMessageBox, QSystemTrayIcon, QTabWidget
+from PySide6.QtWidgets import (QApplication, QDialog, QInputDialog, QMenu, QMessageBox, QSystemTrayIcon, QTabWidget,
+                               QWidgetAction)
 
 from .config import APP_NAME, APP_TAGLINE, APP_VERSION, IPC_NAME, LANGUAGES, LIVE_DIR, SESSIONS_DIR, Config, fmt_hotkey
 from .glossary import Glossary
@@ -1418,13 +1419,41 @@ class App:
             gl.addAction(a)
             m.addAction(a)
         m.addSeparator()
-        gv = QActionGroup(m)
-        for label, vol in (("크게", 1.0), ("보통", 0.7), ("작게", 0.4)):
-            a = QAction(f"소리 {label}", m, checkable=True)
-            a.setChecked(abs(self.cfg.speak_volume - vol) < 0.05)
-            a.triggered.connect(lambda _=False, v=vol: self._set_speak_volume(v))
-            gv.addAction(a)
-            m.addAction(a)
+        m.addAction(self._speak_volume_action(m))
+
+    def _speak_volume_action(self, menu: QMenu) -> QWidgetAction:
+        """메뉴 안의 소리 크기 막대 (10~200%, 끌면 바로 바뀌고 놓으면 저장). 100% 면 회의 소리만큼."""
+        from PySide6.QtWidgets import QHBoxLayout, QLabel, QSlider, QWidget
+
+        from .speech import VOLUME_RANGE
+
+        box = QWidget(menu)
+        lay = QHBoxLayout(box)
+        lay.setContentsMargins(12, 6, 12, 6)
+        lay.setSpacing(8)
+        lay.addWidget(QLabel("소리 크기", box))
+        slider = QSlider(Qt.Orientation.Horizontal, box)
+        slider.setRange(int(VOLUME_RANGE[0] * 100), int(VOLUME_RANGE[1] * 100))
+        slider.setSingleStep(10)
+        slider.setPageStep(20)
+        slider.setFixedWidth(160)
+        slider.setValue(int(round(self.cfg.speak_volume * 100)))
+        slider.setToolTip("100% = 회의 소리만큼. 그래도 작으면 200% 까지 (꼭대기는 부드럽게 눌러 찢어지지 않음)")
+        value = QLabel(f"{slider.value()}%", box)
+        value.setMinimumWidth(40)
+        lay.addWidget(slider)
+        lay.addWidget(value)
+
+        def changed(v: int) -> None:
+            value.setText(f"{v}%")
+            self._set_speak_volume(v / 100, save=not slider.isSliderDown())
+
+        slider.valueChanged.connect(changed)
+        slider.sliderReleased.connect(lambda: self._set_speak_volume(slider.value() / 100))
+        act = QWidgetAction(menu)
+        act.setDefaultWidget(box)
+        self._speak_slider = slider
+        return act
 
     def _set_speak_device(self, name: str) -> None:
         self.cfg.speak_device = name
@@ -1432,9 +1461,13 @@ class App:
         if self.pipe.speech is not None:
             self.pipe.speech.set_device(name)
 
-    def _set_speak_volume(self, v: float) -> None:
+    def _set_speak_volume(self, v: float, save: bool = True) -> None:
+        from .speech import VOLUME_RANGE
+
+        v = min(VOLUME_RANGE[1], max(VOLUME_RANGE[0], float(v)))
         self.cfg.speak_volume = v
-        self.cfg.save()
+        if save:
+            self.cfg.save()
         if self.pipe.speech is not None:
             self.pipe.speech.set_volume(v)
 

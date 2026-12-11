@@ -52,6 +52,7 @@ class Segment:
     final: bool
     speaker: str = "other"  # "other" = PC 소리(상대), "me" = 내 마이크, "room" = 마이크만(대면, 여러 사람)
     dropped: bool = False  # 중간 결과를 보여 줬지만 잡음으로 판정돼 버려진 문장
+    split: bool = False  # 말을 멈춰서가 아니라 너무 길어서 자른 조각 (말이 이어지는 중)
 
 
 def loudness(audio: np.ndarray) -> float:
@@ -263,7 +264,9 @@ class Segmenter:
 
     def _finalize(self, n_frames: int, keep_triggered: bool = False) -> None:
         if self.speech_frames >= self.min_speech and n_frames > 0:
-            self.on_segment(self._make(n_frames, final=True))
+            seg = self._make(n_frames, final=True)
+            seg.split = keep_triggered
+            self.on_segment(seg)
         elif self.partial_sent:
             # 너무 짧은 잡음이라 버리지만, 화면에 중간 결과가 떠 있으면 지우도록 알린다
             seg = self._make(0, final=True)

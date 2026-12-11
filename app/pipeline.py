@@ -125,6 +125,7 @@ def filler_only(text: str) -> bool:
 _SPEAK_END = re.compile(r"[.?!…。？！][\"'”’)\]]*\s+(?=\S)")  # 끝난 문장 (뒤에 글이 이어짐)
 _SPEAK_CLAUSE = re.compile(r"[,，]\s+(?=\S)")
 _SPEAK_MARK = re.compile(r"[.?!…。？！,，][\"'”’)\]]*")  # 문장, 마디 끝
+_SPEAK_MIN_WORDS = 6  # 통역 소리를 켜면 마침표가 없어도 말을 멈춘 곳에서 번역할 길이
 _SPEAK_CLAUSE_CHARS = 20  # 쉼표에서 먼저 읽을 만한 마디 길이 (짧으면 억양이 끊겨 어색하다)
 _CJK_ONLY = re.compile(r"[\u3040-\u30ff\u4e00-\u9fff]")
 
@@ -1022,6 +1023,11 @@ class Pipeline:
             self._pending_person = person
             self._pending_last = now
             self._advance_pending()
+            if (self._pending and not seg.split and seg.speaker != "me" and self._local_voice()
+                    and unit_size(self._pending_text()) >= _SPEAK_MIN_WORDS):
+                # 통역 소리: 말을 멈춘 곳(0.5초)이면 마침표가 없어도 번역한다. 받아 적기가 마침표를 빠뜨리면
+                # 말이 끝나지 않은 줄 알고 다음 말까지 기다려, 빠르게 이어 말할 때 통역이 5초씩 밀렸다
+                self._submit_pending()
         else:
             self._submit_pending()  # 한국어 문장이 끼면 미뤄 둔 말은 바로 번역
         return text

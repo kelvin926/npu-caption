@@ -52,19 +52,97 @@ VOICE_F0 = {"M1": 155, "M2": 99, "M3": 103, "M4": 122, "M5": 88,
 # 글자 오류율: 8 단계 0.8%, 6 단계 0%, 5 단계 0.5%, 4 단계 1.5%, 2026-12-11). 6 이면 한 문장 0.37 → 0.27초
 TTS_STEPS = 6
 BASE_SPEED = 1.1  # Supertone 기본 1.05 보다 조금 빠르게 (통역이 원문보다 길어 밀리지 않게)
-FAST_AFTER_S = 2.0  # 밀린 소리가 이만큼 넘으면 빠르게 읽는다 (그 두 배를 넘으면 더 빠르게)
-# 빠르기는 1.3배까지만: 1.25배는 알아듣기 그대로, 1.4배는 받아 적은 글자 오류율 9%, 1.6배 44% (2026-12-11)
-SPEEDS = (BASE_SPEED, 1.2, 1.3)
+FAST_AFTER_S = 1.0  # 밀린 소리가 이만큼 넘으면 빠르게 읽는다 (그 두 배를 넘으면 더 빠르게)
+# 빠르기는 1.25배까지만. 한국어 12문장을 Whisper 로 다시 받아 적은 글자 오류율: 1.2배 0.3%, 1.25배 0%,
+# 1.3배 1.7% (한 문장은 17%), 1.4배 9%, 1.6배 44% (2026-12-11)
+SPEEDS = (BASE_SPEED, 1.2, 1.25)
 PIECE_GAP_S = 0.12  # 문장 조각 사이 쉼
 MIN_PIECE_CHARS = 6  # 이보다 짧은 문장("네.")은 다음 문장과 함께 만든다
-SKIP_AFTER_S = 10.0  # 이만큼 넘게 밀리면 오래된 문장은 건너뛴다 (통역이 회의보다 10초 넘게 늦지 않게)
-LIVE_MAX_S = 10.0  # Gemini 통역 소리가 이만큼 넘게 쌓이면 (끊겼다 이어질 때 몰려옴) 오래된 것부터 버린다
+# 새 문장을 읽으려 할 때 아직 틀지 않은 소리가 이만큼 넘게 밀려 있으면, 지금 나오는 문장만 마저 틀고 밀린 문장들은 버린다
+# (통역이 말보다 계속 늦어지지 않게, 동시통역사처럼). 자막에는 모두 남는다.
+LAG_LIMIT_S = 6.0
+# 만든 소리 앞뒤의 조용한 부분: Supertonic 은 한 문장(평균 3초)에 앞 0.45초, 뒤 0.57초가 조용했다 (2026-12-11).
+# 이만큼만 남기고 잘라 문장 사이가 늘어지지 않게 한다
+TRIM_LEAD_S = 0.04
+TRIM_TAIL_S = 0.10
+JOB_GAP_S = 0.2  # 앞 문장 소리가 아직 나오는 중일 때 다음 문장 앞에 두는 쉼
+LIVE_MAX_S = 8.0  # Gemini 통역 소리가 이만큼 넘게 쌓이면 (끊겼다 이어질 때 몰려옴) 오래된 것부터 버린다
+LIVE_CATCHUP_S = 1.0  # Gemini 통역 소리가 이만큼 넘게 밀려 있으면 말 사이의 조용한 조각을 건너뛴다
 ECHO_WINDOW_S = 20.0
 ECHO_SIMILARITY = 0.5
 _VIRTUAL = ("cable", "vb-audio", "virtual", "voicemeeter", "blackhole", "loopback")
 
 
+# 소리 크기: 통역 소리를 회의 소리만큼 크게 맞춘다. Supertonic 은 말소리 RMS 약 -24 dBFS, Gemini Live 는 -19~-23 dBFS 로
+# 회의, 동영상 소리(-14~-18)보다 작았다 (2026-12-11). 말소리 RMS 를 -16 dBFS 에 맞추고 사용자 크기(10~200%)를 곱한 뒤
+# 넘치는 꼭대기는 부드럽게 눌러(soft limit) 찢어지지 않게 한다.
+TARGET_DB = -16.0
+MAX_GAIN_DB = 18.0
+VOLUME_RANGE = (0.1, 2.0)
 SPEECH_WAIT = "wait"  # pipeline.speech_blocked: 통역 소리 장치를 아직 여는 중
+
+
+def speech_db(x: np.ndarray, sr: int) -> float | None:
+    """말소리 부분(30ms 조각 중 소리가 있는 것)의 RMS (dBFS). 거의 조용하면 None."""
+    n = max(1, int(sr * 0.03))
+    if len(x) < n:
+        return None
+    fr = np.asarray(x[: len(x) // n * n], np.float32).reshape(-1, n)
+    r = np.sqrt((fr * fr).mean(axis=1))
+    act = r[r > max(1e-3, float(r.max()) * 0.1)]
+    if not len(act):
+        return None
+    return float(20 * np.log10(np.sqrt((act * act).mean()) + 1e-12))
+
+
+def gain_for(db: float | None) -> float:
+    """말소리를 TARGET_DB 로 맞출 배율 (-12~+18 dB 안에서)."""
+    if db is None:
+        return 1.0
+    return float(10 ** (min(MAX_GAIN_DB, max(-12.0, TARGET_DB - db)) / 20))
+
+
+def trim_silence(x: np.ndarray, sr: int, lead: float = TRIM_LEAD_S, tail: float = TRIM_TAIL_S) -> np.ndarray:
+    """앞뒤의 조용한 부분을 lead, tail 초만 남기고 잘라 낸다 (10ms 조각의 크기가 가장 큰 조각의 3% 아래면 조용함)."""
+    n = max(1, int(sr * 0.01))
+    if len(x) < 3 * n:
+        return x
+    e = np.sqrt((np.asarray(x[: len(x) // n * n], np.float32).reshape(-1, n) ** 2).mean(axis=1))
+    on = np.flatnonzero(e > max(1e-4, float(e.max()) * 0.03))
+    if not len(on):
+        return x[:0]
+    a = max(0, on[0] * n - int(lead * sr))
+    b = min(len(x), (on[-1] + 1) * n + int(tail * sr))
+    return x[a:b]
+
+
+def soft_limit(y: np.ndarray, knee: float = 0.8) -> np.ndarray:
+    """knee 를 넘는 꼭대기만 부드럽게 눌러 1.0 을 넘지 않게 (그냥 자르면 찢어지는 소리가 난다)."""
+    a = np.abs(y)
+    over = a > knee
+    if not over.any():
+        return y
+    y = y.copy()
+    room = 1.0 - knee
+    y[over] = np.sign(y[over]) * (knee + room * np.tanh((a[over] - knee) / room))
+    return y
+
+
+class Leveler:
+    """흘러 들어오는 소리(Gemini Live)의 크기를 천천히 맞춘다: 말소리 크기를 지수 평균으로 따라가고, 배율은 조각 안에서 이어지게."""
+
+    def __init__(self):
+        self.db: float | None = None
+        self.gain = 1.0
+
+    def __call__(self, x: np.ndarray, sr: int) -> np.ndarray:
+        d = speech_db(x, sr)
+        if d is not None:
+            self.db = d if self.db is None else 0.8 * self.db + 0.2 * d
+        g = gain_for(self.db)
+        ramp = np.linspace(self.gain, g, len(x), endpoint=False, dtype=np.float32) if len(x) else x
+        self.gain = g
+        return (x * ramp).astype(np.float32)
 
 
 def is_virtual(name: str) -> bool:
@@ -440,10 +518,13 @@ class SpeechOut:
         with self._cv:
             return self._queued + max(0.0, self.playing_until - time.monotonic())
 
-    def clear(self) -> None:
+    def clear(self) -> float:
+        """아직 틀지 않은 소리를 버린다 (지금 나오는 조각은 마저). 버린 길이(초)를 돌려준다."""
         with self._cv:
+            dropped = self._queued
             self._q.clear()
             self._queued = 0.0
+            return dropped
 
     def set_device(self, name: str) -> None:
         self.device = name or ""
@@ -535,7 +616,7 @@ class SpeechOut:
             if item is not None:
                 x, sr = item
                 y = x if sr == rate else soxr.resample(x, sr, rate).astype(np.float32)
-                y = np.clip(y * self.volume, -1.0, 1.0)
+                y = soft_limit(y * self.volume)
                 for i in range(0, len(y), block):
                     if self._stop.is_set() or self._reopen.is_set():
                         return
@@ -605,6 +686,7 @@ class Interpreter:
         self.on_status = on_status
         self.out = out or SpeechOut(getattr(cfg, "speak_device", ""), getattr(cfg, "speak_volume", 1.0), on_status)
         self.voices = VoiceBook()
+        self._level = Leveler()
         self._tts = None
         self._tts_factory = tts_factory or _local_tts
         self.can_local = tts_factory is not None or tts_ready()  # 이 PC 목소리 모델이 있는가 (만들 때 한 번 봄)
@@ -616,6 +698,7 @@ class Interpreter:
         self._busy = False
         self.last_voice = ""
         self.spoken: list[tuple[float, str, str, float]] = []  # (시각, 목소리, 글, 소리 길이) 화면 없는 실행, 시험용
+        self.dropped = 0.0  # 너무 밀려 버린 소리 (초)
         self._worker = threading.Thread(target=self._synth_loop, name="speech-synth", daemon=True)
         self._worker.start()
 
@@ -636,7 +719,9 @@ class Interpreter:
     # ---- Gemini Live
     def live_audio(self, pcm: bytes, rate: int = 24000) -> None:
         x = np.frombuffer(pcm, np.int16).astype(np.float32) / 32768.0
-        self.out.put(x, rate, max_backlog=LIVE_MAX_S)
+        if self.out.backlog() > LIVE_CATCHUP_S and speech_db(x, rate) is None:
+            return  # 밀려 있으면 말 사이의 조용한 조각은 건너뛰어 따라잡는다
+        self.out.put(self._level(x, rate), rate, max_backlog=LIVE_MAX_S)
 
     # ---- 이 PC
     def lang(self) -> str:
@@ -693,9 +778,12 @@ class Interpreter:
                 self.on_status("이 PC 의 통역 목소리는 이 번역 언어를 읽지 못합니다 (한국어, 영어, 일본어, 독일어, "
                                "프랑스어, 스페인어, 베트남어만)")
             return
+        if self._jobs.qsize() and self.out.backlog() > LAG_LIMIT_S / 2:
+            return  # 뒤에 더 새 문장이 기다리고 소리도 밀려 있다: 이 문장은 건너뛴다
+        if self.out.backlog() > LAG_LIMIT_S:
+            # 너무 밀렸다: 지금 나오는 문장만 마저 틀고 밀린 문장들은 버린 뒤 이 문장부터 (동시통역사처럼)
+            self.dropped += self.out.clear()
         behind = self.out.backlog() + self._jobs.qsize() * 2.5
-        if behind > SKIP_AFTER_S and self._jobs.qsize():
-            return  # 너무 밀렸다: 이 문장은 건너뛰고 다음 문장으로 (동시통역사처럼)
         speed = SPEEDS[0] if behind < FAST_AFTER_S else (SPEEDS[1] if behind < 2 * FAST_AFTER_S else SPEEDS[2])
         # 문장마다 만들어 바로 넘긴다: 첫 문장을 트는 동안 다음 문장을 만든다 (긴 번역도 첫 소리가 늦지 않게)
         pieces = tts.pieces(text, lang) if hasattr(tts, "pieces") else [text]
@@ -707,8 +795,11 @@ class Interpreter:
             except Exception as e:  # noqa: BLE001
                 self.on_status(f"통역 목소리를 만들지 못했습니다: {e}")
                 return
-            if k and len(wav):
-                wav = np.concatenate([np.zeros(int(PIECE_GAP_S * tts.sr), np.float32), wav])
+            wav = trim_silence(wav, tts.sr)  # 앞뒤 조용한 부분이 문장의 3분의 1이었다
+            wav = (wav * gain_for(speech_db(wav, tts.sr))).astype(np.float32)  # 회의 소리만큼 크게
+            gap = PIECE_GAP_S if k else (JOB_GAP_S if self.out.backlog() > 0.05 else 0.0)
+            if gap and len(wav):
+                wav = np.concatenate([np.zeros(int(gap * tts.sr), np.float32), wav])
             total += len(wav) / tts.sr
             self.out.put(wav, tts.sr)
         self.last_voice = voice
@@ -724,7 +815,7 @@ class Interpreter:
         self.out.set_device(name)
 
     def set_volume(self, v: float) -> None:
-        self.out.volume = float(v)
+        self.out.volume = min(VOLUME_RANGE[1], max(VOLUME_RANGE[0], float(v)))
 
     def close(self) -> None:
         self._closed = True
