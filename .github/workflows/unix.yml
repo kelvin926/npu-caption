@@ -76,6 +76,18 @@ jobs:
           grep -q "번역 준비 완료" metal-run.log || { echo "Apple GPU 번역 엔진이 준비되지 않았습니다"; exit 1; }
           ~/.npu-caption/venv/bin/python scripts/check_run_log.py metal-run.log 0
 
+      - name: 요약까지 (NPU, Intel GPU 가 없으면 번역과 같은 엔진에서)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          ~/.npu-caption/venv/bin/python -m app.main --headless --file "$RUNNER_TEMP/en.wav" --summary 2>&1 | tee summary-run.log
+          grep -E "요약 모델 준비 중|요약 준비 완료|n_slots|오류" summary-run.log | head -10
+          if [ "$RUNNER_OS" = Linux ]; then
+            # Linux 기계는 GPU 가 없어 번역도 요약도 CPU 의 Gemma 4 엔진 하나를 슬롯 둘로 나눠 쓴다
+            grep -q "번역과 같은 엔진" summary-run.log || { echo "요약이 번역 엔진을 함께 쓰지 않았습니다"; exit 1; }
+            awk '/===== 최종 요약 =====/{f=1} f' summary-run.log | grep -q "^### " || { echo "최종 요약이 없습니다"; exit 1; }
+          fi
+
       - name: (Linux) PC 소리 받기 그대로 받아 적기, 번역
         if: ${{ !cancelled() && runner.os == 'Linux' }}
         shell: bash

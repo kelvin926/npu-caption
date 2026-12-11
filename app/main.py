@@ -22,6 +22,7 @@ def parse_args(argv=None):
     ap.add_argument("--headless", action="store_true", help="화면 없이 콘솔에만 출력")
     ap.add_argument("--no-mt", action="store_true", help="번역 끄기 (원문만)")
     ap.add_argument("--no-summary", action="store_true", help="요약 끄기")
+    ap.add_argument("--summary", action="store_true", help="요약 켜기 (설정과 상관없이)")
     ap.add_argument("--stt-device", help="음성 인식 장치 (NPU, GPU.0, CPU)")
     ap.add_argument("--mt-device", help="번역 장치 (NPU, NVIDIA, GPU.0, CPU)")
     ap.add_argument("--summary-device", help="요약 장치 (GPU.0, NPU, CPU)")
@@ -40,6 +41,8 @@ def build_config(args) -> Config:
         cfg.mt_enabled = False
     if args.no_summary:
         cfg.summary_enabled = False
+    elif getattr(args, "summary", False):
+        cfg.summary_enabled = True
     if args.stt_device:
         cfg.stt_device = args.stt_device
     if args.mt_device:
@@ -126,8 +129,13 @@ def run_headless(args, cfg: Config) -> int:
     if cfg.summary_enabled:
         from .summarizer import Summarizer, SummaryWorker
 
-        print(f"[상태] 요약 모델 준비 중… ({cfg.summary_device})", flush=True)
-        worker = SummaryWorker(cfg, Summarizer(cfg, glossary), pipe.clock,
+        from .gpu_llm import resolve_summary_device
+
+        print(f"[상태] 요약 모델 준비 중… ({resolve_summary_device(cfg.summary_device, cfg.mt_device)})", flush=True)
+        summarizer = Summarizer(cfg, glossary)
+        shared = getattr(summarizer.llm, "shared_engine", False)
+        print(f"[상태] 요약 준비 완료 ({summarizer.device}{', 번역과 같은 엔진' if shared else ''})", flush=True)
+        worker = SummaryWorker(cfg, summarizer, pipe.clock,
                                on_done=lambda t, dt: print(f"\n===== 요약 갱신 ({dt:.1f}s) =====\n{t}\n", flush=True),
                                on_error=lambda m: print(f"[오류] {m}", flush=True),
                                yield_to=pipe.summary_should_wait)
