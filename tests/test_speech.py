@@ -1,0 +1,447 @@
+"""통역 소리 (app/speech.py) 시험: 소리를 내지 않고.
+
+- 목소리 높이 재기, 남녀 가르기, 사람마다 목소리 나눠 주기
+- 소리 내기(SpeechOut): 장치 대신 받기만 하는 쓰기 함수, WAV 파일
+- 통역사(Interpreter): 가짜 목소리 모델로 밀리면 빠르게, 너무 밀리면 건너뛰기, 에코 판정
+- 파이프라인: 확정 번역만 읽기, 꼬리만 더 읽기, 내 마이크 말은 읽지 않기, Gemini Live 소리 넘기기, 다시 받아 적힘 막기
+- Gemini Live: 통역 모델이 보낸 소리 조각을 통역 소리로 넘긴다
+- 받아 둔 모델이 있으면: Supertonic 3 으로 남녀 목소리를 만들어 높이를 잰다
+
+  python -m unittest tests.test_speech -v
+"""
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+import threading
+import time
+import types
+import unittest
+import wave
+from pathlib import Path
+from unittest import mock
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from app import cloud_live, speech  # noqa: E402
+from app.config import Config  # noqa: E402
+from app.pipeline import Events, Pipeline  # noqa: E402
+from app.speech import (  # noqa: E402
+    SPEECH_WAIT, Interpreter, SpeechOut, VoiceBook, WavSink, clean_text, estimate_f0, is_virtual, same_device,
+    split_text, tts_ready,
+)
+
+try:
+    from test_live import FakeServer, Recorder, _engine, _wait  # discover -s tests
+except ImportError:  # python -m unittest tests.test_speech
+    from tests.test_live import FakeServer, Recorder, _engine, _wait
+
+
+def voiced(f0: float, sec: float = 1.2, sr: int = 16000) -> np.ndarray:
+    """목소리 비슷한 소리: 기본 주파수와 배음, 약간의 떨림."""
+    t = np.arange(int(sr * sec)) / sr
+    f = f0 * (1 + 0.02 * np.sin(2 * np.pi * 3 * t))
+    ph = 2 * np.pi * np.cumsum(f) / sr
+    x = 0.3 * np.sin(ph) + 0.2 * np.sin(2 * ph) + 0.1 * np.sin(3 * ph) + 0.05 * np.sin(4 * ph)
+    return (x + 0.005 * np.random.default_rng(1).standard_normal(len(x))).astype(np.float32)
+
+
+class PitchTest(unittest.TestCase):
+    def test_estimates_male_and_female_pitch(self):
+        for f0 in (90, 120, 150, 190, 230, 290):
+            got = estimate_f0(voiced(f0))
+            self.assertIsNotNone(got)
+            self.assertLess(abs(got - f0) / f0, 0.06, (f0, got))
+        self.assertEqual(VoiceBook.gender(estimate_f0(voiced(110))), "M")
+        self.assertEqual(VoiceBook.gender(estimate_f0(voiced(215))), "F")
+
+    def test_no_pitch_for_silence_noise_or_short(self):
+        self.assertIsNone(estimate_f0(np.zeros(16000, np.float32)))
+        self.assertIsNone(estimate_f0(voiced(150, sec=0.2)))
+        noise = (0.2 * np.random.default_rng(0).standard_normal(16000)).astype(np.float32)
+        self.assertIsNone(estimate_f0(noise))
+
+
+class VoiceBookTest(unittest.TestCase):
+    def test_each_person_gets_own_voice_close_to_their_pitch(self):
+        b = VoiceBook()
+        deep = [b.voice_for("other", 1, f) for f in (95, 100, 92)]
+        self.assertEqual(len(set(deep)), 1)
+        self.assertTrue(deep[0].startswith("M"))
+        self.assertLess(abs(speech.VOICE_F0[deep[0]] - 95), 15)
+        high = b.voice_for("other", 2, 240)
+        self.assertTrue(high.startswith("F"))
+        other_man = b.voice_for("other", 3, 100)
+        self.assertTrue(other_man.startswith("M"))
+        self.assertNotEqual(other_man, deep[0])  # 다른 사람은 되도록 다른 목소리
+        self.assertEqual(b.voice_for("other", 1, None), deep[0])  # 높이를 못 재도 그 사람 목소리
+
+    def test_borderline_voice_does_not_flip(self):
+        b = VoiceBook()
+        first = b.voice_for("room", 1, 150)
+        self.assertTrue(first.startswith("M"))
+        for f in (165, 168, 162, 170):  # 경계(160) 근처를 오가도 그대로
+            self.assertEqual(b.voice_for("room", 1, f), first)
+        for _ in range(10):  # 한참 높은 쪽으로 기울면 바꾼다
+            v = b.voice_for("room", 1, 230)
+        self.assertTrue(v.startswith("F"))
+
+    def test_unknown_person_keeps_one_voice_per_gender(self):
+        b = VoiceBook()
+        vs = [b.voice_for("other", 0, f) for f in (100, 230, 120, 205, None)]
+        self.assertTrue(vs[0].startswith("M") and vs[1].startswith("F"))
+        self.assertEqual(vs[0], vs[2])
+        self.assertEqual(vs[1], vs[3])
+        self.assertEqual(vs[4], vs[3])  # 못 재면 바로 앞 목소리
+
+
+class TextTest(unittest.TestCase):
+    def test_clean_text(self):
+        self.assertEqual(clean_text("회의를 시작합니다"), "회의를 시작합니다.")
+        self.assertEqual(clean_text("일정이… 늦어졌습니다 (확인 필요)"), "일정이, 늦어졌습니다.")
+        self.assertEqual(clean_text("“좋아요” — 그렇게 합시다!"), '"좋아요" - 그렇게 합시다!')
+        self.assertEqual(clean_text("  "), "")
+
+    def test_split_long_text(self):
+        text = "첫 문장입니다. " * 30
+        parts = split_text(text.strip(), 120)
+        self.assertGreater(len(parts), 1)
+        self.assertTrue(all(len(p) <= 120 for p in parts))
+        self.assertEqual(" ".join(parts), text.strip())
+
+    def test_devices(self):
+        self.assertTrue(is_virtual("CABLE Input (VB-Audio Virtual Cable)"))
+        self.assertTrue(is_virtual("BlackHole 2ch"))
+        self.assertFalse(is_virtual("Headphones (AirPods Pro)"))
+        self.assertTrue(same_device("PC 소리 (스피커(Realtek(R) Audio))", "스피커(Realtek(R) Audio)"))
+        self.assertTrue(same_device("Microsoft Teams 소리 (Headphones (AirPods))", "Headphones (AirPods)"))
+        self.assertFalse(same_device("PC 소리 (스피커(Realtek(R) Audio))", "Headphones (AirPods)"))
+        self.assertFalse(same_device("PC 소리", ""))
+
+
+class Sink:
+    """소리를 내지 않고 받기만 하는 장치."""
+
+    def __init__(self):
+        self.parts: list[np.ndarray] = []
+        self.rates: list[int] = []
+
+    def __call__(self, rate):
+        self.rates.append(rate)
+        return self.parts.append
+
+    def total(self):
+        return sum(len(p) for p in self.parts)
+
+
+class SpeechOutTest(unittest.TestCase):
+    def test_plays_in_order_resampled_with_volume(self):
+        sink = Sink()
+        out = SpeechOut(volume=0.5, opener=sink)
+        try:
+            out.put(np.full(12000, 0.8, np.float32), 24000)  # 0.5초
+            out.put(np.full(4800, -0.4, np.float32), 48000)  # 0.1초
+            self.assertTrue(_wait(lambda: sink.total() >= 24000 + 4800 - 200, 5))
+            self.assertEqual(sink.rates, [48000])
+            y = np.concatenate(sink.parts)
+            self.assertAlmostEqual(float(np.median(y[1000:20000])), 0.4, places=2)
+            self.assertAlmostEqual(float(np.median(y[-3000:])), -0.2, places=2)
+            self.assertTrue(_wait(lambda: out.backlog() < 0.05, 3))
+        finally:
+            out.close()
+
+    def test_drops_oldest_when_over_limit(self):
+        out = SpeechOut(opener=lambda r: (lambda y: time.sleep(10)))  # 장치가 멈춘 것처럼
+        try:
+            for _ in range(5):
+                out.put(np.zeros(24000, np.float32), 24000, max_backlog=2.5)
+            self.assertLessEqual(out._queued, 2.5 + 1e-6)
+            out.clear()
+            self.assertEqual(out._queued, 0.0)
+        finally:
+            out._stop.set()
+
+    def test_wav_sink_for_headless_runs(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "out.wav")
+            with mock.patch.dict(os.environ, {"NPU_CAPTION_SPEECH_WAV": path}):
+                out = SpeechOut()
+            try:
+                out.put(np.full(4800, 0.25, np.float32), 48000)
+                self.assertTrue(_wait(lambda: out.backlog() < 0.01, 3))
+                self.assertIn("out.wav", out.device_name)
+            finally:
+                out.close()
+                out._opener.f.close()
+            with wave.open(path) as w:
+                self.assertEqual(w.getframerate(), 48000)
+                data = np.frombuffer(w.readframes(w.getnframes()), np.int16)
+            self.assertGreaterEqual(len(data), 4800)
+            self.assertAlmostEqual(float(data[-100:].mean()) / 32767, 0.25, places=2)
+
+
+class FakeTTS:
+    sr = 44100
+
+    def __init__(self, sec=0.5):
+        self.calls = []
+        self.sec = sec
+
+    def synth(self, text, lang, voice, speed=1.05):
+        self.calls.append((text, lang, voice, round(speed, 2)))
+        return np.full(int(self.sr * self.sec), 0.1, np.float32)
+
+
+class FakeOut:
+    def __init__(self, backlog=0.0):
+        self.items = []
+        self._backlog = backlog
+        self.device_name = "Headphones"
+        self.volume = 1.0
+
+    def put(self, x, sr, max_backlog=None):
+        self.items.append((len(x), sr, max_backlog))
+
+    def backlog(self):
+        return self._backlog
+
+    def set_device(self, name):
+        self.device = name
+
+    def close(self):
+        pass
+
+
+class InterpreterTest(unittest.TestCase):
+    def make(self, backlog=0.0, lang="한국어"):
+        cfg = Config()
+        cfg.target_language = lang
+        self.tts, self.out, self.status = FakeTTS(), FakeOut(backlog), []
+        it = Interpreter(cfg, on_status=self.status.append, out=self.out, tts_factory=lambda: self.tts)
+        self.addCleanup(it.close)
+        return it
+
+    def test_reads_with_voice_by_pitch(self):
+        it = self.make()
+        it.say("데이터베이스 이전이 늦어졌습니다.", "other", 1, 105.0)
+        it.say("보안 검토는 금요일까지 하겠습니다.", "other", 2, 225.0)
+        it.wait_idle(5)
+        self.assertEqual([c[1] for c in self.tts.calls], ["ko", "ko"])
+        self.assertTrue(self.tts.calls[0][2].startswith("M"))
+        self.assertTrue(self.tts.calls[1][2].startswith("F"))
+        self.assertEqual([i[1] for i in self.out.items], [44100, 44100])
+        self.assertEqual([v for _, v, _, _ in it.spoken], [c[2] for c in self.tts.calls])
+        self.assertTrue(it.is_echo("데이터베이스 이전이 늦어졌습니다"))  # 방금 읽은 문장이 다시 들어오면
+        self.assertFalse(it.is_echo("전혀 다른 이야기입니다"))
+
+    def test_speeds_up_when_behind(self):
+        it = self.make(backlog=5.0)
+        it.say("밀린 문장입니다.", "other", 1, 110.0)
+        it.wait_idle(5)
+        self.assertEqual(self.tts.calls[0][3], 1.2)
+        self.out._backlog = 8.0
+        it.say("더 밀린 문장입니다.", "other", 1, 110.0)
+        it.wait_idle(5)
+        self.assertEqual(self.tts.calls[1][3], 1.35)
+
+    def test_unsupported_language_is_skipped_once_with_notice(self):
+        it = self.make(lang="중국어")
+        it.say("会议开始。", "other", 1, 110.0)
+        it.say("下一句。", "other", 1, 110.0)
+        it.wait_idle(5)
+        self.assertEqual(self.tts.calls, [])
+        self.assertEqual(sum("읽지 못합니다" in s for s in self.status), 1)
+
+    def test_live_audio_goes_straight_out(self):
+        it = self.make()
+        pcm = (np.full(2400, 1000, np.int16)).tobytes()
+        it.live_audio(pcm, 24000)
+        self.assertEqual(self.out.items, [(2400, 24000, speech.LIVE_MAX_S)])
+
+    def test_missing_model_reports_once(self):
+        cfg = Config()
+        status = []
+        it = Interpreter(cfg, on_status=status.append, out=FakeOut(),
+                         tts_factory=mock.Mock(side_effect=RuntimeError("모델이 없습니다")))
+        self.addCleanup(it.close)
+        it.say("하나", "other", 1, 110.0)
+        it.say("둘", "other", 1, 110.0)
+        it.wait_idle(5)
+        self.assertEqual(sum("올리지 못했습니다" in s for s in status), 1)
+
+
+class FakeSpeech:
+    def __init__(self, can_local=True):
+        self.said, self.noted, self.live = [], [], []
+        self.can_local = can_local
+        self.out = types.SimpleNamespace(device_name="Headphones (AirPods)")
+
+    def say(self, text, source, person, f0):
+        self.said.append((text, source, person, f0))
+
+    def note_spoken(self, text):
+        self.noted.append(text)
+
+    def live_audio(self, pcm, rate):
+        self.live.append((len(pcm), rate))
+
+    def is_echo(self, text):
+        return False
+
+    def preload(self):
+        pass
+
+    def close(self):
+        pass
+
+
+class PipelineSpeechTest(unittest.TestCase):
+    def make(self, live=False, **cfg_kw):
+        cfg = Config()
+        for k, v in cfg_kw.items():
+            setattr(cfg, k, v)
+        self.shown, self.status = [], []
+        pipe = Pipeline(cfg, Events(translation=lambda i, t, d: self.shown.append((i, t, d)),
+                                    status=self.status.append))
+        pipe.speech = FakeSpeech()
+        if live:
+            pipe.live = mock.Mock()
+        return pipe
+
+    def test_reads_only_finished_translations_and_new_tail(self):
+        pipe = self.make()
+        pipe._remember_voice(3, "other", 2, voiced(220))
+        pipe.ev.translation(3, "일정이", False)  # 생성 중인 번역은 읽지 않는다
+        pipe.ev.translation(3, "일정이 늦어졌습니다.", True)
+        pipe.ev.translation(3, "일정이 늦어졌습니다.", True)  # 같은 번역을 다시 알려도 한 번만
+        pipe.ev.translation(3, "일정이 늦어졌습니다. 금요일까지 마칩니다.", True)  # 꼬리가 붙으면 붙은 만큼만
+        self.assertEqual(len(self.shown), 4)  # 화면에는 그대로 보인다
+        said = pipe.speech.said
+        self.assertEqual([s[0] for s in said], ["일정이 늦어졌습니다.", "금요일까지 마칩니다."])
+        self.assertEqual(said[0][1:3], ("other", 2))
+        self.assertGreater(said[0][3], 180)
+
+    def test_my_mic_is_not_read_and_unknown_uses_nearest_sentence(self):
+        pipe = self.make()
+        pipe._voice_meta[5] = ("me", 0, 120.0)
+        pipe.ev.translation(5, "제가 말한 것", True)
+        self.assertEqual(pipe.speech.said, [])
+        pipe._voice_meta[7] = ("other", 1, 100.0)
+        pipe.ev.translation(8, "합쳐 번역한 문장", True)  # 합친 줄: 바로 앞 문장의 사람으로
+        self.assertEqual(pipe.speech.said[0][1:], ("other", 1, 100.0))
+
+    def test_live_mode_plays_model_audio_and_only_notes_text(self):
+        pipe = self.make(live=True)
+        pipe.ev.translation(1, "안녕하세요.", True)
+        self.assertEqual(pipe.speech.said, [])
+        self.assertEqual(pipe.speech.noted, ["안녕하세요."])
+        pipe._live_audio("other", b"\0\0" * 100, 24000)
+        pipe._live_audio("me", b"\0\0" * 100, 24000)  # 내 마이크 말의 통역은 틀지 않는다
+        pipe.mt_paused = True
+        pipe._live_audio("other", b"\0\0" * 100, 24000)  # 번역을 멈추면 통역 소리도
+        self.assertEqual(pipe.speech.live, [(200, 24000)])
+
+    def test_live_mode_with_this_pc_voice(self):
+        pipe = self.make(live=True, speak_live_voice="local")
+        feed = pipe.feeder("other")
+        a = voiced(210, sec=2.0)
+        for k in range(20):  # 0.1초씩
+            feed(a[k * 1600:(k + 1) * 1600], 0.1 * (k + 1))
+        pipe._live_audio("other", b"\0\0" * 100, 24000)
+        self.assertEqual(pipe.speech.live, [])  # 통역 모델 소리는 쓰지 않는다
+        pipe.ev.final(9, "Good morning.", "en", 0.4, 1.8, "other", True, 0)
+        pipe.ev.translation(9, "좋은 아침입니다.", True)
+        text, source, person, f0 = pipe.speech.said[0]
+        self.assertEqual((text, source, person), ("좋은 아침입니다.", "other", 0))
+        self.assertLess(abs(f0 - 210), 15)
+        pipe.speech.can_local = False  # 이 PC 목소리 모델이 없으면 통역 모델 목소리로
+        pipe._live_audio("other", b"\0\0" * 100, 24000)
+        self.assertEqual(len(pipe.speech.live), 1)
+
+    def test_blocks_when_capture_would_hear_it_again(self):
+        pipe = self.make()
+        src = types.SimpleNamespace(excludes_self=True, device_name="PC 전체 소리")
+        pipe.sources["other"] = src
+        self.assertEqual(pipe.speech_blocked(), "")  # 이 프로그램 소리는 빠진다
+        src.excludes_self = False
+        src.device_name = "PC 소리 (CABLE Output (VB-Audio Virtual Cable))"
+        self.assertEqual(pipe.speech_blocked(), "")  # 회의 소리는 가상 케이블로
+        with mock.patch("app.osutil.IS_WIN", True):
+            src.device_name = "Microsoft Teams 소리 (Headphones (AirPods))"
+            self.assertNotEqual(pipe.speech_blocked(), "")  # 같은 이어폰으로 내면 다시 받아 적힌다
+            pipe._voice_meta[1] = ("other", 1, 110.0)
+            pipe.ev.translation(1, "읽으면 안 됩니다.", True)
+            pipe.ev.translation(3, "이것도", True)
+            self.assertEqual(pipe.speech.said, [])
+            self.assertEqual(sum("CABLE Input" in s for s in self.status), 1)  # 알림은 한 번
+            src.device_name = "Microsoft Teams 소리 (스피커(Realtek(R) Audio))"
+            self.assertEqual(pipe.speech_blocked(), "")  # 회의는 스피커, 통역은 이어폰
+            pipe.speech.out.device_name = ""
+            self.assertEqual(pipe.speech_blocked(), SPEECH_WAIT)  # 장치를 여는 중: 알리지 않고 기다린다
+        with mock.patch("app.osutil.IS_WIN", False):  # Linux: 기본 출력 모니터
+            src.device_name = "PC 소리 (Built-in Audio Analog Stereo)"
+            self.assertNotEqual(pipe.speech_blocked(), "")
+            pipe.cfg.speak_device = "USB Headset"
+            self.assertEqual(pipe.speech_blocked(), "")
+
+    def test_set_speech_creates_and_closes_interpreter(self):
+        pipe = self.make()
+        pipe.speech = None
+        made = mock.Mock()
+        made.can_local = True
+        with mock.patch("app.speech.Interpreter", return_value=made) as cls:
+            pipe.set_speech(True)
+            cls.assert_called_once()
+            made.preload.assert_called_once()
+            pipe.set_speech(False)
+        made.close.assert_called_once()
+        self.assertIsNone(pipe.speech)
+
+
+def _audio_msg(pcm: bytes, mime="audio/pcm;rate=24000"):
+    part = types.SimpleNamespace(inline_data=types.SimpleNamespace(data=pcm, mime_type=mime))
+    sc = types.SimpleNamespace(input_transcription=None, output_transcription=None,
+                               model_turn=types.SimpleNamespace(parts=[part]))
+    return types.SimpleNamespace(server_content=sc, session_resumption_update=None, go_away=None)
+
+
+class LiveAudioTest(unittest.TestCase):
+    def test_model_audio_is_passed_on(self):
+        self.assertEqual(cloud_live.pcm_rate("audio/pcm;rate=16000"), 16000)
+        self.assertEqual(cloud_live.pcm_rate(None), 24000)
+        server = FakeServer(go_away=False)
+        server.script = lambda n: [_audio_msg(b"\1\0" * 480), _audio_msg(b"\2\0" * 240, "audio/pcm")]
+        got = []
+        eng = _engine(server, Recorder(), audio_out=lambda sp, pcm, rate: got.append((sp, len(pcm), rate)))
+        try:
+            loud = np.full(1600, 0.1, np.float32)
+            for k in range(10):
+                eng.feed("other", loud, 0.1 * (k + 1))
+            self.assertTrue(_wait(lambda: len(got) == 2))
+            self.assertEqual(got, [("other", 960, 24000), ("other", 480, 24000)])
+        finally:
+            eng.close()
+
+
+@unittest.skipUnless(tts_ready(), "Supertonic 3 모델을 받아 두지 않음")
+class SupertonicTest(unittest.TestCase):
+    def test_male_and_female_voices_differ_in_pitch(self):
+        import soxr
+
+        tts = speech.Supertonic()
+        f0 = {}
+        for v in ("M2", "F1"):
+            wav = tts.synth("회의를 시작하겠습니다. 오늘 안건은 두 가지입니다.", "ko", v)
+            self.assertGreater(len(wav) / tts.sr, 1.5)
+            self.assertLess(float(np.abs(wav).max()), 1.01)
+            f0[v] = estimate_f0(soxr.resample(wav, tts.sr, 16000))
+        self.assertEqual(VoiceBook.gender(f0["M2"]), "M")
+        self.assertEqual(VoiceBook.gender(f0["F1"]), "F")
+        self.assertEqual(len(tts.synth("...", "en", "F1")), 0)  # 읽을 것이 없으면 빈 소리
+
+
+if __name__ == "__main__":
+    unittest.main()

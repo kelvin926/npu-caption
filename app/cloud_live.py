@@ -66,6 +66,12 @@ FAIL_SPAN_S = 8.0  # 첫 실패부터 이만큼 지났으면 이 PC 의 엔진�
 BACKOFF_S = 0.5  # 다시 연결하기 전 기다림 (실패할수록 두 배, 4초까지)
 
 
+def pcm_rate(mime: str | None) -> int:
+    """'audio/pcm;rate=24000' -> 24000 (적혀 있지 않으면 Live API 의 출력 기본값 24 kHz)."""
+    m = re.search(r"rate=(\d+)", mime or "")
+    return int(m.group(1)) if m else 24000
+
+
 def live_model(cfg) -> str:
     """설정의 Live 모델 (고를 수 없는 이름이면 기본)."""
     m = (getattr(cfg, "cloud_live_model", "") or "").strip()
@@ -443,6 +449,13 @@ class _Stream:
                 ot = sc.output_transcription
                 if ot is not None and ot.text:
                     self.aligner.on_out(ot.text)
+                out = self.eng.audio_out
+                mt = getattr(sc, "model_turn", None)
+                if out is not None and mt is not None:  # 통역 소리 (24 kHz 16비트 PCM 조각)
+                    for part in mt.parts or ():
+                        blob = getattr(part, "inline_data", None)
+                        if blob is not None and blob.data:
+                            out(self.speaker, blob.data, pcm_rate(blob.mime_type))
 
 
 def _short(e: Exception) -> str:
@@ -457,7 +470,8 @@ class LiveEngine:
     device = "CLOUD"
 
     def __init__(self, cfg, events, ids: Callable[[], int], glossary=None,
-                 mt_paused: Callable[[], bool] = lambda: False, on_fail: Callable[[str], None] | None = None):
+                 mt_paused: Callable[[], bool] = lambda: False, on_fail: Callable[[str], None] | None = None,
+                 audio_out: Callable[[str, bytes, int], None] | None = None):
         from .cloud import get_key
 
         key = get_key("gemini")
@@ -466,6 +480,7 @@ class LiveEngine:
         self.cfg, self.ev, self.ids, self.glossary = cfg, events, ids, glossary
         self.mt_paused = mt_paused
         self.on_fail = on_fail or (lambda msg: None)
+        self.audio_out = audio_out  # 통역 소리 (입력, 16비트 PCM, 표본 수): 고르면 이어폰으로 (app/speech.py)
         self.model = live_model(cfg)
         self.target = target_code(getattr(cfg, "target_language", "한국어"))
         self.client = make_client(key)
@@ -486,7 +501,7 @@ class LiveEngine:
         from google.genai import types
 
         return types.LiveConnectConfig(
-            response_modalities=["AUDIO"],  # 통역 모델은 소리로 답한다 (받기만 하고 틀지 않는다)
+            response_modalities=["AUDIO"],  # 통역 모델은 소리로 답한다 (통역 소리를 켜면 이어폰으로 튼다)
             input_audio_transcription=types.AudioTranscriptionConfig(),
             output_audio_transcription=types.AudioTranscriptionConfig(),
             translation_config=types.TranslationConfig(target_language_code=self.target, echo_target_language=False),

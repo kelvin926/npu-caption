@@ -23,6 +23,8 @@ def parse_args(argv=None):
     ap.add_argument("--no-mt", action="store_true", help="번역 끄기 (원문만)")
     ap.add_argument("--no-summary", action="store_true", help="요약 끄기")
     ap.add_argument("--summary", action="store_true", help="요약 켜기 (설정과 상관없이)")
+    ap.add_argument("--speak", action="store_true",
+                    help="통역 소리: 번역을 소리로 기본 출력에 (NPU_CAPTION_SPEECH_WAV=파일 이면 소리 대신 파일로)")
     ap.add_argument("--stt-device", help="음성 인식 장치 (NPU, GPU.0, CPU)")
     ap.add_argument("--mt-device", help="번역 장치 (NPU, NVIDIA, GPU.0, CPU)")
     ap.add_argument("--summary-device", help="요약 장치 (GPU.0, NPU, CPU)")
@@ -125,6 +127,8 @@ def run_headless(args, cfg: Config) -> int:
     )
     pipe = Pipeline(cfg, ev, glossary)
     pipe.load_models()
+    if getattr(args, "speak", False):
+        pipe.set_speech(True)
     worker = None
     if cfg.summary_enabled:
         from .summarizer import Summarizer, SummaryWorker
@@ -165,6 +169,12 @@ def run_headless(args, cfg: Config) -> int:
         pass
     pipe.detach_source(key)
     pipe.wait_idle(120)
+    if pipe.speech is not None:
+        pipe.speech.wait_idle(60)
+        print(f"[상태] 통역 소리: {len(pipe.speech.spoken)}문장 읽음 "
+              f"({', '.join(sorted({v for _, v, _, _ in pipe.speech.spoken})) or '없음'})", flush=True)
+        for _, voice, text, sec in pipe.speech.spoken[:30]:
+            print(f"         {voice} {sec:4.1f}s  {text}", flush=True)
     duration = pipe.clock()
     if pipe.recorder is not None:
         pipe.recorder.close()

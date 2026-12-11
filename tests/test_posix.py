@@ -218,6 +218,20 @@ class PaCompatTest(unittest.TestCase):
             info = pa_compat.PyAudio().get_default_input_device_info()
         self.assertEqual((info["index"], info["maxInputChannels"], info["defaultSampleRate"]), (3, 1, 48000.0))
 
+    def test_output_starts_on_open_like_pyaudio(self):
+        from app import pa_compat
+
+        fake = mock.Mock()
+        out = fake.RawOutputStream.return_value
+        out.active = True
+        with mock.patch.object(pa_compat, "_sd", return_value=fake):
+            s = pa_compat.PyAudio().open(format=pa_compat.paFloat32, channels=2, rate=48000, output=True)
+            out.start.assert_called_once()  # 시작하지 않은 출력에 쓰면 sounddevice 는 오류
+            s.start_stream()  # 이미 시작했으면 다시 시작하지 않는다
+            out.start.assert_called_once()
+            s.write(b"\0" * 16)
+            out.write.assert_called_once()
+
 
 @unittest.skipUnless(sys.platform == "darwin", "macOS ScreenCaptureKit")
 class MacFrameworkTest(unittest.TestCase):

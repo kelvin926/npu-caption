@@ -6,6 +6,7 @@ UI 와는 콜백(Events)으로만 연결되므로, 화면 없이(콘솔) 실행�
 """
 from __future__ import annotations
 
+import collections
 import difflib
 import queue
 import re
@@ -175,6 +176,28 @@ class Pipeline:
         self.cfg = cfg
         self.ev = events
         self.glossary = glossary
+        # 통역 소리 (app/speech.Interpreter, 고를 때만): 확정 번역을 소리로 이어폰에 (set_speech)
+        self.speech = None
+        self._voice_meta: dict[int, tuple[str, int, float | None]] = {}  # 문장 id -> (입력, 사람, 목소리 높이)
+        self._spoken_tr: dict[int, str] = {}  # 문장 id -> 읽은 번역 (꼬리가 붙으면 붙은 만큼만 더 읽는다)
+        self._speech_warned = ""
+        self._ring: dict[str, collections.deque] = {}  # Gemini Live + 이 PC 목소리: 입력별 최근 소리 (목소리 높이용)
+        shown = events.translation
+        finals = events.final
+
+        def final(i, text, lang, a, b, sp, tr, person) -> None:
+            finals(i, text, lang, a, b, sp, tr, person)
+            if text and self.live is not None and self._local_voice() and sp != "me":
+                self._remember_voice(i, sp, person, self._ring_audio(sp, a, b))
+
+        events.final = final
+
+        def translation(i: int, t: str, done: bool) -> None:
+            shown(i, t, done)
+            if done and t and self.speech is not None:
+                self._on_translation_done(i, t)
+
+        events.translation = translation
         self._audio_q: queue.Queue[tuple[str, np.ndarray, float]] = queue.Queue()
         self._stt_q: queue.Queue[Segment] = queue.Queue()
         self._mt_q: queue.Queue[_MTJob] = queue.Queue()
@@ -257,7 +280,7 @@ class Pipeline:
 
         self.ev.status("Gemini Live 연결 확인 중…")
         eng = LiveEngine(self.cfg, self.ev, self._ids, self.glossary, mt_paused=lambda: self.mt_paused,
-                         on_fail=self._live_failed)
+                         on_fail=self._live_failed, audio_out=self._live_audio)
         try:
             eng.check()
         except Exception:
@@ -543,6 +566,115 @@ class Pipeline:
         self._stt_wake.set()
         if self.live is not None:
             self.live.close()
+        self.set_speech(False)
+
+    # ------------------------------------------------------------------ 통역 소리 (이어폰으로 듣기)
+    def set_speech(self, on: bool) -> None:
+        """통역 소리 켜기/끄기. 켜면 확정 번역을 소리로 (Gemini Live 는 통역 모델의 소리를 그대로)."""
+        old, self.speech = self.speech, None
+        if old is not None:
+            old.close()
+        self._speech_warned = ""
+        if on:
+            from .speech import Interpreter
+
+            self.speech = Interpreter(self.cfg, on_status=self.ev.status)
+            if self._local_voice():
+                self.speech.preload()  # 첫 문장이 늦지 않게 목소리 모델을 미리 올린다
+
+    def speech_blocked(self) -> str:
+        """통역 소리를 내면 PC 소리 받기에 다시 들어가는가: 그 까닭 ("" 이면 내도 된다, SPEECH_WAIT 이면 장치를 여는 중).
+
+        'PC 전체 소리(이 프로그램 제외)', 앱 하나만 받기, macOS 화면 녹화는 이 프로그램 소리가 빠진다.
+        회의 앱 장치를 통째로 받을 때(새 Teams 등), Linux 의 기본 출력 모니터는 그 장치가 가상 케이블이거나
+        통역 소리가 다른 장치로 나갈 때만."""
+        from .osutil import IS_WIN
+        from .speech import SPEECH_WAIT, is_virtual, same_device
+
+        src = self.sources.get("other")
+        if src is None or not hasattr(src, "excludes_self") or getattr(src, "excludes_self", False):
+            return ""
+        cap = getattr(src, "device_name", "") or ""
+        if is_virtual(cap):
+            return ""
+        if IS_WIN:
+            out = self.speech.out.device_name if self.speech is not None else ""
+            if not out:
+                return SPEECH_WAIT
+            if not same_device(cap, out):
+                return ""
+            return (f"통역 소리가 회의 소리와 같은 장치({out})로 나가 다시 받아 적히므로 내지 않습니다. 회의 앱의 스피커를 "
+                    "'CABLE Input' 으로 정하고 '회의 소리 듣기' 를 켜거나, 통역 소리 장치를 이어폰 같은 다른 장치로 고르세요")
+        want = self.cfg.speak_device
+        if want and not same_device(cap, want):
+            return ""  # Linux: 기본 출력의 모니터를 받으므로 다른 장치를 골랐을 때만
+        return ("통역 소리가 회의 소리를 받는 기본 출력으로 나가 다시 받아 적히므로 내지 않습니다. "
+                "메뉴 '통역 소리 장치' 에서 이어폰 같은 다른 장치를 고르세요")
+
+    def _speech_ok(self) -> bool:
+        from .speech import SPEECH_WAIT
+
+        why = self.speech_blocked()
+        if why and why != SPEECH_WAIT and why != self._speech_warned:
+            self.ev.status(why)
+        self._speech_warned = why
+        return not why
+
+    def _local_voice(self) -> bool:
+        """통역 소리를 이 PC 목소리(Supertonic)로 읽는가 (이 PC 모드, 또는 Gemini Live 에서 고르고 모델이 있을 때.
+        모델이 없으면 Gemini Live 는 통역 모델 목소리로)."""
+        sp = self.speech
+        return sp is not None and (self.live is None or (self.cfg.speak_live_voice == "local" and sp.can_local))
+
+    def _remember_voice(self, seg_id: int, source: str, person: int, audio: np.ndarray | None) -> None:
+        from .speech import estimate_f0
+
+        f0 = estimate_f0(audio, _SR) if audio is not None and len(audio) else None
+        self._voice_meta[seg_id] = (source, person, f0)
+        if len(self._voice_meta) > 300:
+            for k in list(self._voice_meta)[:100]:
+                del self._voice_meta[k]
+
+    def _ring_audio(self, source: str, t0: float, t1: float) -> np.ndarray | None:
+        """Gemini Live 의 한 문장 소리 (문장 시각은 받아 적힌 때로 어림잡은 것이라 앞을 조금 넉넉히)."""
+        ring = self._ring.get(source)
+        if not ring:
+            return None
+        lo, hi = t0 - 0.5, t1 + 0.3
+        parts = [a for t_end, a in list(ring) if t_end - len(a) / _SR < hi and t_end > lo]
+        return np.concatenate(parts) if parts else None
+
+    def _on_translation_done(self, seg_id: int, text: str) -> None:
+        sp = self.speech
+        prev = self._spoken_tr.get(seg_id)
+        if prev is not None and (text == prev or not text.startswith(prev)):
+            return  # 같은 번역을 다시 알렸거나 고친 번역: 다시 읽지 않는다
+        new = text[len(prev):].strip() if prev is not None else text
+        self._spoken_tr[seg_id] = text
+        if len(self._spoken_tr) > 300:
+            for k in list(self._spoken_tr)[:100]:
+                del self._spoken_tr[k]
+        if not new or sp is None:
+            return
+        if not self._local_voice():
+            sp.note_spoken(new)  # Gemini Live 는 통역 모델이 소리로 들려준다 (에코 판정에만 적어 둔다)
+            return
+        meta = self._voice_meta.get(seg_id)
+        if meta is None:  # 앞 조각들과 합쳐 번역한 문장 등: 가장 가까운 앞 문장의 사람으로
+            near = [k for k in self._voice_meta if k <= seg_id]
+            meta = self._voice_meta[max(near)] if near else ("other", 0, None)
+        source, person, f0 = meta
+        if source == "me" or not self._speech_ok():
+            return
+        sp.say(new, source, person, f0)
+
+    def _live_audio(self, speaker: str, pcm: bytes, rate: int) -> None:
+        """Gemini Live 통역 소리 (PC 소리, 대면 마이크 쪽만. 내 마이크 말의 통역은 틀지 않는다)."""
+        sp = self.speech
+        if (sp is None or speaker == "me" or self.mt_paused or self.paused or self._local_voice()
+                or not self._speech_ok()):
+            return
+        sp.live_audio(pcm, rate)
 
     def set_paused(self, paused: bool) -> None:
         self.paused = paused
@@ -577,6 +709,11 @@ class Pipeline:
             live = self.live
             if live is not None:  # Gemini Live: 소리를 그대로 클라우드로 (이 PC 에서 문장을 나누지 않는다)
                 live.feed(speaker, audio, t_end)
+                if audio.size and speaker != "me" and self._local_voice():  # 목소리 높이를 잴 최근 30초
+                    ring = self._ring.setdefault(speaker, collections.deque())
+                    ring.append((t_end, audio))
+                    while ring and ring[0][0] < t_end - 30.0:
+                        ring.popleft()
                 return
             self._audio_q.put((speaker, audio, t_end))
         return feed
@@ -790,6 +927,11 @@ class Pipeline:
         text = r.text
         if text and seg.speaker == "me" and self._is_echo(text, seg.t_start, seg.t_end):
             text = ""  # 스피커 소리가 마이크로 다시 들어온 것
+        speech = self.speech
+        if text and speech is not None and speech.is_echo(text):
+            text = ""  # 통역 소리가 마이크나 PC 소리로 다시 들어온 것
+        if text and speech is not None and seg.speaker != "me":
+            self._remember_voice(seg.seg_id, seg.speaker, person, seg.audio)
         if text and seg.speaker == "other":
             self._recent_other.append((seg.t_start, seg.t_end, text))
             self._recent_other = [x for x in self._recent_other if x[1] > seg.t_end - 30]

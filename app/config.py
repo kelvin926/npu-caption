@@ -178,6 +178,14 @@ class Config:
     # 소리 켬: 가상 오디오 장치(VB-CABLE)로 받은 회의 소리를 이어폰, 스피커로도 내보낸다 (app/speaker_relay.py).
     # Teams, Zoom 스피커를 'CABLE Input' 으로 정해 두면, 끔 = 소리 없이 자막만, 켬 = 들으면서 자막
     speaker_monitor: bool = False
+    # 통역 소리 (동시통역처럼 이어폰으로): 번역을 소리로 들려준다 (app/speech.py). Gemini Live 는 통역 모델의 소리
+    # (말한 사람의 목소리를 따름), 이 PC 는 Supertonic 3 (목소리 높이로 남녀, 사람마다 다른 목소리)
+    speak_enabled: bool = False
+    speak_device: str = ""  # 통역 소리를 낼 장치 이름 ("" = 기본 출력)
+    speak_volume: float = 1.0
+    # Gemini Live 에서 누구 목소리로: "gemini" = 통역 모델의 소리 (말투, 억양을 따르지만 남녀가 가끔 어긋남),
+    # "local" = 이 PC 의 Supertonic 3 (말한 사람의 목소리 높이로 남녀를 확실히, 말투는 따르지 않음)
+    speak_live_voice: str = "gemini"
     # 마이크만(대면) 모드: 지금 대화보다 이만큼(dB) 넘게 작은 문장은 주변 소리(옆자리 말소리, 음악)로 보고 버린다. 0 = 끔
     room_gate_db: float = 12.0
     # 마이크만(대면) 모드: Windows 소리 보정(잡음 제거, 목소리 집중, 자동 음량) 없이 마이크 원음으로 받는다.

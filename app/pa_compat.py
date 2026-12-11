@@ -52,7 +52,9 @@ class Stream:
             self._s = sd.RawInputStream(device=input_device_index, callback=self._on_input if stream_callback else None,
                                         **kw)
         else:
+            # PyAudio 처럼 열자마자 시작한다 (sounddevice 는 시작하지 않은 출력에 write 하면 'Stream is stopped')
             self._s = sd.RawOutputStream(device=output_device_index, **kw)
+            self._s.start()
 
     def _on_input(self, indata, frames, time_info, status):
         res = self._cb(bytes(indata), frames, time_info, status)
@@ -60,7 +62,8 @@ class Stream:
             raise _sd().CallbackStop
 
     def start_stream(self) -> None:
-        self._s.start()
+        if not self._s.active:  # 이미 시작한 것을 다시 시작하면 sounddevice 는 오류를 낸다 (PyAudio 는 그냥 지나감)
+            self._s.start()
 
     def stop_stream(self) -> None:
         if not self._closed:

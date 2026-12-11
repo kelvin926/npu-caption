@@ -55,6 +55,7 @@ class Bridge(QObject):
     update_error = Signal(str, bool)
     update_progress = Signal(float)
     update_ready = Signal(object, str)  # (받은 파일 경로 또는 None, 오류)
+    speech_model = Signal(str)  # 통역 목소리 모델 받기를 마침 ("" 이면 받음, 아니면 오류)
 
 
 def make_icon(font_family: str) -> QIcon:
@@ -393,6 +394,8 @@ class App:
             self._set_speaker(True, announce=False)
         else:
             self._sync_sound(False)
+        if self.cfg.speak_enabled:  # 통역 소리도 지난번 그대로 (모델이 없으면 묻지 않고 안내만)
+            self._set_speak(True, announce=False, ask=False)
         # 준비하는 동안 바꾼 것 맞추기: 요약 켜기/끄기, 번역 장치
         # (요약 모델이 실패했거나, 외장 GPU 를 못 써서 NPU 로 대신한 때는 다시 시도하지 않는다)
         want_summary = self.cfg.summary_enabled and not self._summary_load_failed
@@ -738,6 +741,7 @@ class App:
         b.update_error.connect(self._on_update_error)
         b.update_progress.connect(lambda f: self.panel.set_status(f"새 판 받는 중… {f * 100:.0f}%"))
         b.update_ready.connect(self._on_update_ready)
+        b.speech_model.connect(self._on_speech_model)
         self.overlay.start_requested.connect(self.start_session)
         self.overlay.live_requested.connect(lambda: self.start_session(live_only=True))
         self.overlay.device_requested.connect(lambda: self.m_mt.exec(QCursor.pos()))
@@ -1249,6 +1253,14 @@ class App:
         self._sync_mt_menu()
         self.overlay.toast("Gemini Live 로 받아 적고 번역합니다 (클라우드)" if on else
                            f"이 PC 의 엔진으로 받아 적고 번역합니다 ({self._mt_label()})", 3.5)
+        if self.cfg.speak_enabled and self.pipe.speech is not None and self.pipe._local_voice():
+            from .speech import tts_ready
+
+            if tts_ready():
+                self.pipe.speech.preload()
+            else:
+                self._on_status("이 PC 모드의 통역 목소리 모델이 없어 통역 소리를 내지 않습니다 "
+                                "(메뉴 '통역 소리 듣기' 를 껐다 켜면 받습니다)")
         if after and not on:
             self._set_mt_device(after)
         if self.session is not None:
@@ -1298,6 +1310,133 @@ class App:
         self._sync_sound(on)
         if announce:
             self.overlay.toast("회의 소리 켬 (이어폰이나 스피커로 듣습니다)" if on else "회의 소리 끔 (소리를 내지 않음)", 2.5)
+
+    def _set_speak(self, on: bool, announce: bool = True, ask: bool = True) -> None:
+        """통역 소리 (번역을 소리로 이어폰에) 켜기/끄기. 이 PC 목소리 모델이 없으면 받을지 묻는다
+        (이 PC 모드는 받아야 켜지고, Gemini Live 는 받는 동안 통역 모델 목소리로)."""
+        from .speech import tts_ready
+
+        if on and not tts_ready() and (not self.cfg.cloud_live or self.cfg.speak_live_voice == "local"):
+            if ask:
+                self._ask_speech_model()
+            elif not self.cfg.cloud_live:
+                self._on_status("이 PC 의 통역 목소리 모델이 없어 통역 소리를 내지 않습니다 "
+                                "(메뉴 '통역 소리 듣기' 를 다시 켜면 받습니다)")
+            if not self.cfg.cloud_live:
+                self._sync_speak(False)
+                return
+        self.cfg.speak_enabled = on
+        self.cfg.save()
+        self.pipe.set_speech(on)
+        self._sync_speak(on)
+        if announce:
+            self.overlay.toast("통역 소리 켬 (이어폰으로 들으세요. 스피커로 틀면 마이크로 다시 들어갑니다)" if on
+                               else "통역 소리 끔", 3)
+
+    def _ask_speech_model(self) -> bool:
+        """이 PC 목소리 모델(Supertonic 3)을 받을지 묻고, 받기로 하면 뒤에서 받는다 (다 받으면 _on_speech_model).
+        받는 중이거나 받기로 했으면 True."""
+        from .speech import TTS_SIZE_MB
+
+        if getattr(self, "_speech_downloading", False):
+            return True
+        ok = QMessageBox.question(
+            self.panel if self.panel.isVisible() else None, "통역 소리",
+            f"이 PC 에서 번역을 읽어 줄 목소리 모델(Supertonic 3, 약 {TTS_SIZE_MB}MB)을 받을까요?\n\n"
+            "Hugging Face 의 Supertone 공식 저장소에서 받고, 받은 뒤에는 인터넷 없이 이 PC 에서만 읽습니다. "
+            "말한 사람의 목소리 높이로 남녀를 골라 사람마다 다른 목소리로 읽습니다.")
+        if ok != QMessageBox.StandardButton.Yes:
+            return False
+        self._speech_downloading = True
+        self.overlay.toast(f"통역 목소리 모델을 받는 중… (약 {TTS_SIZE_MB}MB)", 4)
+        self.panel.set_status("통역 목소리 모델을 받는 중…")
+        threading.Thread(target=self._download_speech, name="speech-download", daemon=True).start()
+        return True
+
+    def _set_speak_live_voice(self, voice: str) -> None:
+        """Gemini Live 에서 통역 모델 목소리 / 이 PC 목소리."""
+        from .speech import tts_ready
+
+        if voice == "local" and not tts_ready() and not self._ask_speech_model():
+            return  # 받지 않으면 통역 모델 목소리 그대로
+        self.cfg.speak_live_voice = voice  # 받는 동안은 통역 모델 목소리로 (다 받으면 이 PC 목소리로)
+        self.cfg.save()
+        if self.pipe.speech is not None and self.pipe._local_voice():
+            self.pipe.speech.preload()
+
+    def _download_speech(self) -> None:
+        from .speech import download_tts
+
+        try:
+            download_tts()
+        except Exception as e:  # noqa: BLE001
+            self.b.speech_model.emit(str(e).splitlines()[0][:200] if str(e) else type(e).__name__)
+            return
+        self.b.speech_model.emit("")
+
+    def _on_speech_model(self, err: str) -> None:
+        self._speech_downloading = False
+        if err:
+            self._on_error(f"통역 목소리 모델을 받지 못했습니다: {err}")
+            return
+        self.overlay.toast("통역 목소리 모델을 받았습니다", 3)
+        self._set_speak(True, announce=not self.cfg.speak_enabled)  # 켜 두었으면 새 모델로 다시
+
+    def _sync_speak(self, on: bool) -> None:
+        self.a_speak.blockSignals(True)
+        self.a_speak.setChecked(on)
+        self.a_speak.blockSignals(False)
+
+    def _fill_speak_menu(self) -> None:
+        """통역 소리를 낼 장치 (기본 출력, 이어폰 이름들)와 크기."""
+        from .speech import list_outputs
+
+        m = self.m_speak
+        m.clear()
+        g = QActionGroup(m)
+        try:
+            names = list_outputs()
+        except Exception:  # noqa: BLE001
+            names = []
+        cur = self.cfg.speak_device or ""
+        items = [("기본 출력 장치 (바뀌면 따라감)", "")] + [(n, n) for n in names]
+        if cur and cur not in names:  # 고른 장치가 빠져 있으면 기본 출력으로 낸다
+            items.append((f"{cur} (연결 안 됨, 기본 출력으로)", cur))
+        for label, value in items:
+            a = QAction(label, m, checkable=True)
+            a.setChecked(value == cur)
+            a.triggered.connect(lambda _=False, v=value: self._set_speak_device(v))
+            g.addAction(a)
+            m.addAction(a)
+        m.addSeparator()
+        gl = QActionGroup(m)
+        for label, value in (("Gemini Live: 통역 모델 목소리 (말투를 따름)", "gemini"),
+                             ("Gemini Live: 이 PC 목소리 (남녀를 확실히)", "local")):
+            a = QAction(label, m, checkable=True)
+            a.setChecked((self.cfg.speak_live_voice or "gemini") == value)
+            a.triggered.connect(lambda _=False, v=value: self._set_speak_live_voice(v))
+            gl.addAction(a)
+            m.addAction(a)
+        m.addSeparator()
+        gv = QActionGroup(m)
+        for label, vol in (("크게", 1.0), ("보통", 0.7), ("작게", 0.4)):
+            a = QAction(f"소리 {label}", m, checkable=True)
+            a.setChecked(abs(self.cfg.speak_volume - vol) < 0.05)
+            a.triggered.connect(lambda _=False, v=vol: self._set_speak_volume(v))
+            gv.addAction(a)
+            m.addAction(a)
+
+    def _set_speak_device(self, name: str) -> None:
+        self.cfg.speak_device = name
+        self.cfg.save()
+        if self.pipe.speech is not None:
+            self.pipe.speech.set_device(name)
+
+    def _set_speak_volume(self, v: float) -> None:
+        self.cfg.speak_volume = v
+        self.cfg.save()
+        if self.pipe.speech is not None:
+            self.pipe.speech.set_volume(v)
 
     def _sync_sound(self, on: bool) -> None:
         self.a_sound.blockSignals(True)
@@ -1478,6 +1617,12 @@ class App:
         self.a_sound.setVisible(IS_WIN)  # VB-CABLE 중계는 Windows 에서만
         self.a_sound.setToolTip("Teams, Zoom 스피커를 'CABLE Input' 으로 정해 두면, 여기서 소리를 켜고 끕니다")
         m.addAction(self.a_sound)
+        self.a_speak = self._act("통역 소리 듣기 (이어폰으로, 동시통역처럼)", self._set_speak, True, cfg.speak_enabled)
+        self.a_speak.setToolTip("번역을 소리로 들려줍니다. Gemini Live 는 말한 사람의 목소리를 따르고, 이 PC 는 목소리 높이로 "
+                                "남녀를 골라 사람마다 다른 목소리로 읽습니다. 이어폰으로 들으세요")
+        m.addAction(self.a_speak)
+        self.m_speak = m.addMenu("통역 소리 장치, 크기")
+        self.m_speak.aboutToShow.connect(self._fill_speak_menu)
         m.addSeparator()
 
         self.m_input = m.addMenu("소리 입력")
