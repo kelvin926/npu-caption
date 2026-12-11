@@ -1,5 +1,6 @@
 """처음 화면: 받아 적기와 번역을 이 PC 에서 할지, Gemini Live(클라우드)로 할지 고르고, 그에 필요한 일을 한 화면에서 마친다.
 
+- 위에 이 PC 의 사양(CPU, 메모리 또는 Apple 의 통합 메모리, GPU, NPU)과 판정을 보여 주고 권장하는 쪽에 표시한다.
 - 이 PC 에서: 이 PC 에 맞는 모델을 받는다 (scripts/setup_dgpu.py, scripts/download_models.py 를 차례로 돌리고 진행을 보여 줌).
   설치 파일은 모델을 받지 않는다: 클라우드를 고를 저사양 PC 가 수 GB 를 받지 않게.
 - Gemini Live: Google AI Studio 에서 키를 만드는 방법을 보여 주고, 붙여 넣은 키로 한 번 연결해 확인한 뒤 비밀 보관함에 둔다.
@@ -10,7 +11,6 @@
 from __future__ import annotations
 
 import os
-import platform
 import re
 import shutil
 import subprocess
@@ -22,11 +22,12 @@ from pathlib import Path
 from PySide6.QtCore import QObject, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QGuiApplication
 from PySide6.QtWidgets import (
-    QDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QProgressBar, QPushButton, QVBoxLayout, QWidget,
+    QDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QProgressBar, QPushButton, QVBoxLayout, QWidget,
 )
 
+from .assess import SPEC, assess
 from .config import DATA_DIR, MODELS_DIR, PROJECT_DIR, STT_GGML, VAD_PATH, model_dir
-from .panel import ACCENT, BG, CARD, LINE, MONO, MUTED, OK_GREEN, RAISED, REC_RED, STYLE, TEXT, TEXT2
+from .panel import ACCENT, AMBER, BG, CARD, LINE, MONO, MUTED, OK_GREEN, RAISED, REC_RED, STYLE, TEXT, TEXT2
 
 KEY_PAGE = "https://aistudio.google.com/apikey"  # Google AI Studio 의 API 키 화면 (처음이면 키가 이미 하나 있다)
 PENDING = MODELS_DIR / ".setup-pending"  # 이 화면에서 모델을 받기 시작했고 아직 다 받지 못함 (멈춤, 꺼짐)
@@ -61,8 +62,9 @@ def local_missing(cfg) -> list[str]:
 
 
 def download_estimate(hw) -> tuple[float, float]:
-    """(받을 양, 다 받은 뒤 남는 양) GB, 대략. scripts/download_models.py 가 장치에 맞춰 고르는 것과 같은 기준."""
-    get = keep = 6.0  # 번역 Gemma 4 E4B (5.2GB), 받아 적기 Whisper (0.8GB), 작은 모델들
+    """(받을 양, 다 받은 뒤 남는 양) GB, 대략. scripts/download_models.py 가 장치에 맞춰 고르는 것과 같은 기준.
+    NVIDIA, AMD, Apple GPU 만 있는 PC 는 요약도 번역 모델(Gemma 4)로 해서 요약 모델을 따로 받지 않는다."""
+    get = keep = 6.0  # 번역 Gemma 4 E4B (5.2GB), 받아 적기 Whisper (0.8GB, Mac 은 whisper.cpp 용), 작은 모델들
     if hw is not None and (hw.npu or hw.ov_gpu):
         get, keep = get + 4.5, keep + 4.5  # 요약 Qwen3-8B
     if hw is not None and hw.npu:
@@ -70,46 +72,20 @@ def download_estimate(hw) -> tuple[float, float]:
     return get, keep
 
 
-def nvidia_name() -> str:
-    """NVIDIA 그래픽카드 이름 (드라이버의 nvidia-smi 로, 없으면 ""). 설치 직후에는 llama.cpp 가 없어 이것으로 본다."""
-    exe = shutil.which("nvidia-smi")
-    if not exe:
-        return ""
-    try:
-        out = subprocess.run([exe, "--query-gpu=name", "--format=csv,noheader"], capture_output=True, text=True,
-                             timeout=5, creationflags=_NO_WINDOW, encoding="utf-8", errors="replace")
-    except (OSError, subprocess.SubprocessError):
-        return ""
-    lines = [x.strip() for x in out.stdout.splitlines() if x.strip()] if out.returncode == 0 else []
-    return lines[0] if lines else ""
-
-
-def recommend(hw, nvidia: str = "") -> tuple[str, str]:
-    """('local' 또는 'cloud', 까닭)."""
-    ram = float(getattr(hw, "ram_gb", 0) or 0)
-    apple = sys.platform == "darwin" and platform.machine() == "arm64"
-    strong = bool(hw is not None and (hw.npu or hw.ov_gpu or hw.dgpu or hw.apple_gpu)) or bool(nvidia) or apple
-    if ram and ram < 15:
-        return "cloud", f"메모리가 {ram:.0f}GB 라 이 PC 에서 모델을 돌리면 느리고 다른 프로그램도 버벅일 수 있습니다."
-    if not strong:
-        return "cloud", "번역에 쓸 GPU 나 NPU 가 보이지 않아, 이 PC 로 돌리면 자막이 많이 늦습니다."
-    return "local", "이 PC 의 GPU, NPU 로 충분히 빠르게 돌릴 수 있습니다."
-
-
-def describe(hw, nvidia: str = "") -> str:
-    text = hw.describe() if hw is not None else "장치를 확인하지 못함"
-    if nvidia and nvidia.lower() not in text.lower():
-        text = f"{nvidia}, " + text
-    return text
+def recommend(hw) -> tuple[str, str]:
+    """('local' 또는 'cloud', 까닭). 사양 판정은 app/assess.py."""
+    a = assess(hw)
+    return a.recommend, a.verdict
 
 
 DEVICE_KEYS = ("stt_device", "mt_device", "mt_device_saver", "summary_device", "summary_device_fast")
 
 
-def apply_choice(cfg, which: str) -> None:
+def apply_choice(cfg, which: str, assessment=None) -> None:
     """고른 쪽에 맞춰 설정을 바꾼다 (저장은 부르는 쪽).
 
     local: 어떤 작업도 클라우드로 보내지 않는다 (카드의 '이 PC 밖으로 나가지 않습니다' 를 지킨다).
+      쓸 만한 내장 GPU 가 없고 외장 GPU 가 있는 PC 는 화면이 보여 준 대로 번역을 외장 GPU(고성능 모드)로 시작한다.
     cloud: Gemini Live 를 켠다. 이 PC 에 요약 모델이 없으면 (설치 직후) 요약도 같은 키로 Gemini 가 만든다.
     """
     from .cloud import is_cloud
@@ -122,6 +98,8 @@ def apply_choice(cfg, which: str) -> None:
         for k in DEVICE_KEYS:
             if is_cloud(getattr(cfg, k, "")):
                 setattr(cfg, k, getattr(base, k))
+        if assessment is not None and assessment.mt_device == "NVIDIA":
+            cfg.mt_device = "NVIDIA"
         cfg.cloud_live = False
     else:
         cfg.cloud_live = True
@@ -288,6 +266,11 @@ QFrame#Choice:hover {{ border-color: rgba(237,237,237,0.22); }}
 QFrame#Choice[selected="true"] {{ border: 1px solid {ACCENT}; background: #161b24; }}
 QFrame#Choice:disabled {{ background: {BG}; }}
 QFrame#Detail {{ background: {CARD}; border: 1px solid {LINE}; border-radius: 14px; }}
+QFrame#Spec {{ background: transparent; border: 1px solid {LINE}; border-radius: 12px; }}
+QLabel#SpecName {{ color: {MUTED}; font-size: 12px; }}
+QLabel#SpecValue {{ color: {TEXT2}; font-size: 12px; }}
+QLabel#Verdict {{ color: {TEXT}; font-size: 13px; }}
+QLabel#Plan {{ color: {TEXT2}; font-size: 12px; }}
 QProgressBar {{ background: {RAISED}; border: none; border-radius: 3px; max-height: 6px; min-height: 6px; }}
 QProgressBar::chunk {{ background: {ACCENT}; border-radius: 3px; }}
 """
@@ -348,7 +331,7 @@ class ChoiceCard(QFrame):
 class WelcomeDialog(QDialog):
     """처음 화면. 고르고 '시작하기' 를 누르면 cfg 를 바꿔 저장하고 accept (choice = 'local' 또는 'cloud')."""
 
-    def __init__(self, cfg, parent=None, hw=None, nvidia: str | None = None, reason: str = "first"):
+    def __init__(self, cfg, parent=None, hw=None, reason: str = "first"):
         super().__init__(parent)
         from .cloud import get_key, mask
 
@@ -375,8 +358,8 @@ class WelcomeDialog(QDialog):
             except Exception:  # noqa: BLE001
                 hw = None
         self.hw = hw
-        self.nvidia = nvidia if nvidia is not None else ("" if hw is not None and hw.dgpu else nvidia_name())
-        self.recommended, why = recommend(hw, self.nvidia)
+        self.assessment = assess(hw)
+        self.recommended = self.assessment.recommend
         self.est_get, self.est_keep = download_estimate(hw)
         self.saved_key = get_key("gemini")
 
@@ -393,9 +376,9 @@ class WelcomeDialog(QDialog):
         v.addSpacing(6)
         v.addWidget(_label("영어 회의를 한국어 자막으로 띄웁니다. 고른 방법은 나중에 메뉴 '모드' 에서 언제든 바꿀 수 있습니다.",
                            "Sub"))
-        v.addSpacing(4)
-        v.addWidget(_label(f"이 PC: {describe(hw, self.nvidia)}. {why}", "Small"))
-        v.addSpacing(16)
+        v.addSpacing(14)
+        v.addWidget(self._spec_panel())
+        v.addSpacing(12)
 
         cards = QHBoxLayout()
         cards.setSpacing(12)
@@ -403,7 +386,7 @@ class WelcomeDialog(QDialog):
             "소리와 글이 이 PC 밖으로 나가지 않습니다",
             "요금이 없고, 모델을 받은 뒤에는 인터넷 없이도 됩니다",
             f"처음 한 번 모델 약 {self.est_get:.0f}GB 를 받습니다",
-            "내장 GPU, NPU, 외장 GPU 가 있는 PC 에 맞습니다",
+            "NVIDIA, AMD, Intel, Apple GPU 에서 돕니다",
         ])
         self.card_cloud = ChoiceCard("Gemini Live (클라우드)", [
             "이 PC 는 거의 일하지 않아 저사양 PC 에 맞습니다",
@@ -412,6 +395,11 @@ class WelcomeDialog(QDialog):
             "회의 소리가 Google 의 서버로 나갑니다",
         ])
         (self.card_local if self.recommended == "local" else self.card_cloud).tag.setText("이 PC 에 권장")
+        if not self.assessment.supported:  # Intel Mac, ARM Windows 등: 이 PC 엔진을 돌릴 수 없다
+            self.card_local.tag.setText("이 PC 는 지원 안 함")
+            for lab in self.card_local.findChildren(QLabel):  # 고를 수 없는 카드는 흐리게
+                lab.setStyleSheet(f"color: {MUTED};")
+            self.card_local.setEnabled(False)
         self.card_local.clicked.connect(lambda: self._pick("local"))
         self.card_cloud.clicked.connect(lambda: self._pick("cloud"))
         cards.addWidget(self.card_local, 1)
@@ -448,13 +436,56 @@ class WelcomeDialog(QDialog):
         self._debounce.setInterval(600)
         self._debounce.timeout.connect(self._verify_typed)
 
-        if reason == "models":
+        if not self.assessment.supported:
+            start = "cloud"
+        elif reason == "models":
             start = "local"
         elif reason == "key" or (reason != "first" and cfg.cloud_live):
             start = "cloud"
         else:
             start = self.recommended
         self._pick(start)
+
+    # ------------------------------------------------------------------ 이 PC 사양
+    _LEVEL_COLOR = {"ok": OK_GREEN, "warn": AMBER, "bad": REC_RED, "info": MUTED}
+    _VERDICT = {"good": ("충분히 빠름", OK_GREEN), "ok": ("쓸 수 있음", OK_GREEN), "slow": ("느릴 수 있음", AMBER),
+                "no": ("이 PC 엔진 지원 안 함", REC_RED)}
+
+    def _spec_panel(self) -> QWidget:
+        a = self.assessment
+        box = QFrame()
+        box.setObjectName("Spec")
+        v = QVBoxLayout(box)
+        v.setContentsMargins(16, 12, 16, 12)
+        v.setSpacing(8)
+        head = QHBoxLayout()
+        head.setSpacing(8)
+        head.addWidget(_label("이 PC", "CardLine", wrap=False))
+        head.addStretch(1)
+        text, color = self._VERDICT.get(a.level, ("", MUTED))
+        dot = _Dot()
+        dot.set(color)
+        head.addWidget(dot, 0, Qt.AlignmentFlag.AlignVCenter)
+        tag = _label(text, "", wrap=False)
+        tag.setStyleSheet(f"color: {color}; font-size: 12px; font-weight: 600;")
+        head.addWidget(tag)
+        v.addLayout(head)
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(4)
+        grid.setColumnMinimumWidth(1, 52)
+        grid.setColumnStretch(2, 1)
+        for i, r in enumerate(a.rows):
+            d = _Dot()
+            d.set(self._LEVEL_COLOR.get(r.level, MUTED))
+            grid.addWidget(d, i, 0, Qt.AlignmentFlag.AlignVCenter)
+            grid.addWidget(_label(r.name, "SpecName", wrap=False), i, 1)
+            grid.addWidget(_label(r.value, "SpecValue"), i, 2)
+        v.addLayout(grid)
+        v.addSpacing(2)
+        v.addWidget(_label(a.verdict, "Verdict"))
+        v.addWidget(_label(SPEC, "Small"))
+        return box
 
     # ------------------------------------------------------------------ 이 PC 에서
     def _local_page(self) -> QWidget:
@@ -463,6 +494,21 @@ class WelcomeDialog(QDialog):
         v = QVBoxLayout(box)
         v.setContentsMargins(20, 16, 20, 16)
         v.setSpacing(8)
+        if self.assessment.plan:  # 작업마다 맡을 장치 (둘째 줄은 다른 모드일 때)
+            grid = QGridLayout()
+            grid.setHorizontalSpacing(24)
+            grid.setVerticalSpacing(2)
+            for col, (task, dev) in enumerate(self.assessment.plan):
+                grid.addWidget(_label(task, "SpecName", wrap=False), 0, col)
+                grid.addWidget(_label(dev, "Plan"), 1, col, Qt.AlignmentFlag.AlignTop)
+                grid.setColumnStretch(col, 1)
+            v.addLayout(grid)
+            line = QFrame()
+            line.setFixedHeight(1)
+            line.setStyleSheet(f"background: {LINE};")
+            v.addSpacing(4)
+            v.addWidget(line)
+            v.addSpacing(4)
         row = QHBoxLayout()
         row.setSpacing(10)
         self.local_dot = _Dot()
@@ -705,6 +751,8 @@ class WelcomeDialog(QDialog):
     def _pick(self, which: str) -> None:
         if which == "cloud" and self.downloader is not None and self.downloader.running():
             return
+        if which == "local" and not self.assessment.supported:
+            return
         self.choice_view = which
         self.card_local.set_selected(which == "local")
         self.card_cloud.set_selected(which == "cloud")
@@ -758,7 +806,7 @@ class WelcomeDialog(QDialog):
                 except Exception as e:  # noqa: BLE001
                     QMessageBox.warning(self, "키 저장", f"키를 저장하지 못했습니다: {e}")
                     return
-        apply_choice(self.cfg, self.choice_view)
+        apply_choice(self.cfg, self.choice_view, self.assessment)
         self.cfg.save()
         self.choice = self.choice_view
         self.accept()

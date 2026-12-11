@@ -32,107 +32,6 @@ def _cfg(**kw) -> Config:
     return c
 
 
-class _FakeClaudeStream:
-    def __init__(self, pieces, stop="end_turn"):
-        self.text_stream = iter(pieces)
-        self._stop = stop
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *a):
-        return False
-
-    def get_final_message(self):
-        return types.SimpleNamespace(stop_reason=self._stop)
-
-
-class ClaudeTest(unittest.TestCase):
-    def _llm(self, model, pieces=("안녕", "하세요"), stop="end_turn"):
-        calls = []
-
-        class Messages:
-            def stream(self_inner, **kw):
-                calls.append(("plain", kw))
-                return _FakeClaudeStream(pieces, stop)
-
-        class Beta:
-            messages = types.SimpleNamespace(stream=lambda **kw: (calls.append(("beta", kw)),
-                                                                  _FakeClaudeStream(pieces, stop))[1])
-
-        fake = types.SimpleNamespace(messages=Messages(), beta=Beta())
-        with mock.patch.object(cloud, "get_key", return_value="sk-ant-test"), \
-                mock.patch.object(cloud, "_client", return_value=fake):
-            llm = cloud.CloudLLM(_cfg(cloud_mt_provider="claude", cloud_mt_model=model), "mt")
-        return llm, calls
-
-    def test_streams_haiku_without_thinking(self):
-        llm, calls = self._llm("")  # 비우면 기본 모델 (가장 싸고 빠른 claude-haiku-5-5)
-        seen = []
-        out = llm.chat("번역하라", "Hello", 64, on_partial=seen.append, history=[("Hi", "안녕")])
-        self.assertEqual(out, "안녕하세요")
-        self.assertEqual(seen, ["안녕", "안녕하세요"])  # 써지는 대로 자막에
-        kind, kw = calls[0]
-        self.assertEqual(kind, "plain")  # 서버 쪽 대체(beta) 없이
-        self.assertEqual(kw["model"], "claude-haiku-5-5")
-        self.assertNotIn("fallbacks", kw)
-        self.assertEqual(kw["thinking"], {"type": "disabled"})  # 번역은 생각 없이
-        self.assertEqual(kw["output_config"], {"effort": "low"})
-        self.assertGreater(kw["max_tokens"], 64)
-        self.assertEqual(kw["messages"][0], {"role": "user", "content": "Hi"})
-        self.assertFalse(llm.previews)  # 미리 번역은 켰을 때만 (요금)
-
-    def test_old_expensive_model_becomes_haiku_and_refusal_raises(self):
-        llm, calls = self._llm("claude-opus-5-5", stop="refusal")  # 예전 판 설정
-        with self.assertRaises(RuntimeError):
-            llm.chat("s", "u", 32)
-        self.assertEqual(calls[0][1]["model"], "claude-haiku-5-5")
-
-    def test_summary_keeps_thinking_with_low_effort(self):
-        calls = []
-        fake = types.SimpleNamespace(messages=types.SimpleNamespace(
-            stream=lambda **kw: (calls.append(kw), _FakeClaudeStream(("요약",)))[1]))
-        with mock.patch.object(cloud, "get_key", return_value="k"), mock.patch.object(cloud, "_client", return_value=fake):
-            cloud.CloudLLM(_cfg(cloud_summary_provider="claude"), "summary").chat("s", "u", 300)
-        self.assertNotIn("thinking", calls[0])
-        self.assertEqual(calls[0]["output_config"], {"effort": "low"})
-
-    def test_stop_early(self):
-        llm, _ = self._llm("", pieces=("a", "b", "c"))
-        out = llm.chat("s", "u", 32, should_stop=lambda: True)
-        self.assertEqual(out, "a")
-
-    def test_no_key(self):
-        with mock.patch.object(cloud, "get_key", return_value=""):
-            with self.assertRaises(RuntimeError):
-                cloud.CloudLLM(_cfg(), "mt")
-
-
-class OpenAITest(unittest.TestCase):
-    def test_responses_stream_and_reasoning_retry(self):
-        calls = []
-
-        def create(**kw):
-            calls.append(kw)
-            if "reasoning" in kw and len(calls) == 1:
-                raise ValueError("Unsupported parameter: reasoning.effort")
-            return iter([types.SimpleNamespace(type="response.created"),
-                         types.SimpleNamespace(type="response.output_text.delta", delta="좋은 "),
-                         types.SimpleNamespace(type="response.output_text.delta", delta="아침"),
-                         types.SimpleNamespace(type="response.completed")])
-
-        fake = types.SimpleNamespace(responses=types.SimpleNamespace(create=create))
-        with mock.patch.object(cloud, "get_key", return_value="sk-test"), \
-                mock.patch.object(cloud, "_client", return_value=fake):
-            llm = cloud.CloudLLM(_cfg(cloud_summary_provider="openai"), "summary")
-            out = llm.chat("요약하라", "회의 내용", 200)
-        self.assertEqual(out, "좋은 아침")
-        self.assertEqual(calls[0]["model"], "gpt-6-luna")
-        self.assertEqual(calls[0]["reasoning"], {"effort": "low"})
-        self.assertNotIn("reasoning", calls[1])  # 추론 정도를 받지 않는 모델이면 빼고 다시
-        self.assertEqual(calls[1]["instructions"], "요약하라")
-
-
 class GeminiTest(unittest.TestCase):
     def test_interactions_stream(self):
         calls = []
@@ -188,27 +87,60 @@ class GeminiTest(unittest.TestCase):
                 cloud.CloudLLM(_cfg(cloud_mt_provider="gemini"), "mt").chat("s", "Hi", 32)
         self.assertEqual(len(calls), 1)
 
+    def test_summary_thinks_low_and_stop_early(self):
+        calls = []
+
+        def create(**kw):
+            calls.append(kw)
+            ev = lambda t: types.SimpleNamespace(event_type="step.delta", delta=types.SimpleNamespace(type="text", text=t))
+            return iter([ev("a"), ev("b"), ev("c")])
+
+        fake = types.SimpleNamespace(interactions=types.SimpleNamespace(create=create))
+        with mock.patch.object(cloud, "get_key", return_value="k"), mock.patch.object(cloud, "_client", return_value=fake):
+            llm = cloud.CloudLLM(_cfg(), "summary")
+            self.assertEqual(llm.chat("s", "u", 300, should_stop=lambda: True), "a")
+        self.assertEqual(calls[0]["generation_config"], {"thinking_level": "low"})
+        self.assertFalse(llm.previews)  # 미리 번역은 켰을 때만 (요금)
+
+    def test_no_key(self):
+        with mock.patch.object(cloud, "get_key", return_value=""):
+            with self.assertRaises(RuntimeError):
+                cloud.CloudLLM(_cfg(), "mt")
+
 
 class ModelChoiceTest(unittest.TestCase):
     def test_only_cheapest_fast_models(self):
-        self.assertEqual(cloud.model_choices("claude", "mt"), ["claude-haiku-5-5"])
-        self.assertEqual(cloud.model_choices("openai", "summary"), ["gpt-6-luna"])
-        self.assertEqual(cloud.model_choices("openai", "stt"), ["gpt-transcribe"])
+        self.assertEqual(list(cloud.PROVIDERS), ["gemini"])  # Claude, OpenAI 는 뺐다 (2026-12-11)
         self.assertEqual(cloud.model_choices("gemini", "mt"), ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"])
-        self.assertEqual(cloud.model_choices("claude", "stt"), [])
+        self.assertEqual(cloud.model_choices("claude", "mt"), [])
         for (prov, task), model in cloud.DEFAULT_MODELS.items():
             self.assertEqual(cloud.model_choices(prov, task)[0], model)
             self.assertTrue(cloud.model_note(model, task))  # 설정 창에 요금이 보인다
 
     def test_old_settings_are_coerced(self):
-        for prov, task, old, want in (("claude", "summary", "claude-opus-5-5", "claude-haiku-5-5"),
-                                      ("openai", "mt", "gpt-6.1-terra", "gpt-6-luna"),
-                                      ("openai", "stt", "gpt-live-transcribe", "gpt-transcribe"),
+        for prov, task, old, want in (("claude", "summary", "claude-opus-5-5", "gemini-3.5-flash-lite"),
+                                      ("openai", "mt", "gpt-6.1-terra", "gemini-3.5-flash-lite"),
+                                      ("openai", "stt", "gpt-transcribe", "gemini-3.5-flash-lite"),
                                       ("gemini", "summary", "gemini-4-carbon", "gemini-3.5-flash-lite"),
                                       ("gemini", "stt", "gemini-4-hydrogen", "gemini-3.5-flash-lite"),
                                       ("gemini", "mt", "gemini-3.1-flash-lite", "gemini-3.1-flash-lite")):
             cfg = _cfg(**{f"cloud_{task}_provider": prov, f"cloud_{task}_model": old})
-            self.assertEqual(cloud.model_for(cfg, task), (prov, want))
+            self.assertEqual(cloud.model_for(cfg, task), ("gemini", want))  # 예전 설정의 claude, openai 도 gemini 로
+
+    def test_config_migration_to_gemini(self):
+        from app import config as C
+
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "config.json"
+            path.write_text(json.dumps({"config_version": 10, "cloud_mt_provider": "claude",
+                                        "cloud_mt_model": "claude-haiku-5-5", "cloud_stt_provider": "openai",
+                                        "cloud_summary_provider": "gemini",
+                                        "cloud_summary_model": "gemini-3.1-flash-lite"}), encoding="utf-8")
+            with mock.patch.object(C, "CONFIG_PATH", path), mock.patch.object(C, "PROJECT_CONFIG", Path(d) / "x.json"):
+                cfg = C.Config.load()
+        self.assertEqual((cfg.cloud_mt_provider, cfg.cloud_mt_model), ("gemini", ""))
+        self.assertEqual(cfg.cloud_stt_provider, "gemini")
+        self.assertEqual(cfg.cloud_summary_model, "gemini-3.1-flash-lite")  # Gemini 로 고른 것은 그대로
 
 
 class CloudSTTTest(unittest.TestCase):
@@ -216,19 +148,6 @@ class CloudSTTTest(unittest.TestCase):
         data = cloud.wav_bytes(np.zeros(1600, np.float32) + 0.5)
         with wave.open(io.BytesIO(data)) as w:
             self.assertEqual((w.getnchannels(), w.getsampwidth(), w.getframerate(), w.getnframes()), (1, 2, 16000, 1600))
-
-    def test_openai_transcribe(self):
-        calls = []
-        fake = types.SimpleNamespace(audio=types.SimpleNamespace(transcriptions=types.SimpleNamespace(
-            create=lambda **kw: (calls.append(kw), types.SimpleNamespace(text=" Good morning. "))[1])))
-        with mock.patch.object(cloud, "get_key", return_value="sk"), mock.patch.object(cloud, "_client", return_value=fake):
-            stt = cloud.CloudSTT(_cfg(cloud_stt_provider="openai"))
-            text = stt.generate(np.zeros(16000, np.float32), "en", "LiDAR, SimLingo")
-        self.assertEqual(text, "Good morning.")
-        self.assertEqual(calls[0]["model"], "gpt-transcribe")
-        self.assertEqual(calls[0]["language"], "en")
-        self.assertEqual(calls[0]["prompt"], "LiDAR, SimLingo")
-        self.assertEqual(calls[0]["file"][2], "audio/wav")
 
     def test_gemini_transcribe_and_auto_language(self):
         calls = []
@@ -243,10 +162,6 @@ class CloudSTTTest(unittest.TestCase):
         self.assertEqual(items[1]["type"], "audio")
         self.assertEqual(items[1]["mime_type"], "audio/wav")
         self.assertNotIn("(", items[0]["text"].split(".")[0])  # 자동이면 언어를 정하지 않는다
-
-    def test_claude_cannot_transcribe(self):
-        with self.assertRaises(RuntimeError):
-            cloud.CloudSTT(_cfg(cloud_stt_provider="claude"))
 
     def test_speech_recognizer_uses_cloud_engine(self):
         from app.stt import SpeechRecognizer
@@ -274,14 +189,14 @@ class KeyTest(unittest.TestCase):
             self.assertEqual(cloud.key_source("gemini"), "saved")
             cloud.set_key("gemini", "")  # 지우기
             self.assertEqual(cloud.get_key("gemini"), "env-key")
-        self.assertEqual(cloud.mask("sk-ant-api03-abcdefghijklmnop"), "sk-ant-…mnop")
+        self.assertEqual(cloud.mask("AIzaSyA-abcdefghijklmnop"), "AIzaSyA…mnop")
 
 
 class TranslatorCloudTest(unittest.TestCase):
     def test_translator_and_previews_off(self):
         from app.translator import Translator
 
-        llm = mock.Mock(fast=True, external=True, label="Claude claude-opus-5-5", previews=False)
+        llm = mock.Mock(fast=True, external=True, label="Gemini gemini-3.5-flash-lite", previews=False)
         with mock.patch.object(cloud, "CloudLLM", return_value=llm):
             t = Translator(_cfg(mt_device="CLOUD"), device="CLOUD")
         self.assertIs(t.llm, llm)
@@ -295,7 +210,7 @@ def _sse(events: list[tuple[str, dict]]) -> bytes:
 
 
 class _FakeAPI:
-    """세 회사 API 의 응답 모양을 흉내 내는 작은 HTTP 서버 (스트리밍 포함). 받은 요청을 기록한다."""
+    """Gemini API 의 응답 모양을 흉내 내는 작은 HTTP 서버 (스트리밍 포함). 받은 요청을 기록한다."""
 
     def __init__(self):
         import http.server
@@ -310,13 +225,7 @@ class _FakeAPI:
 
             def do_GET(self):  # noqa: N802  모델 목록
                 api.requests.append((self.path, b""))
-                if "/v1/models" in self.path and self.headers.get("anthropic-version"):
-                    body = {"data": [{"id": "claude-opus-5-5", "type": "model", "display_name": "x",
-                                      "created_at": "2026-01-01T00:00:00Z"}], "has_more": False,
-                            "first_id": "claude-opus-5-5", "last_id": "claude-opus-5-5"}
-                else:
-                    body = {"object": "list", "data": [{"id": "gpt-6.1-terra", "object": "model", "created": 0,
-                                                        "owned_by": "openai"}]}
+                body = {"models": [{"name": "models/gemini-3.5-flash-lite"}, {"name": "models/text-embedding-9"}]}
                 self._send(200, "application/json", json.dumps(body).encode())
 
             def do_POST(self):  # noqa: N802
@@ -327,36 +236,7 @@ class _FakeAPI:
                 except ValueError:
                     body = raw
                 api.requests.append((path, body))
-                if path.startswith("/v1/messages"):
-                    events = [("message_start", {"type": "message_start", "message": {
-                        "id": "msg_1", "type": "message", "role": "assistant", "model": body["model"], "content": [],
-                        "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": 9, "output_tokens": 1}}}),
-                        ("content_block_start", {"type": "content_block_start", "index": 0,
-                                                 "content_block": {"type": "text", "text": ""}})]
-                    for piece in ("여러분, ", "좋은 아침입니다."):
-                        events.append(("content_block_delta", {"type": "content_block_delta", "index": 0,
-                                                               "delta": {"type": "text_delta", "text": piece}}))
-                    events += [("content_block_stop", {"type": "content_block_stop", "index": 0}),
-                               ("message_delta", {"type": "message_delta", "delta": {"stop_reason": "end_turn",
-                                                                                     "stop_sequence": None},
-                                                  "usage": {"output_tokens": 6}}),
-                               ("message_stop", {"type": "message_stop"})]
-                    self._send(200, "text/event-stream", _sse(events))
-                elif path.startswith("/v1/responses"):
-                    resp = {"id": "resp_1", "object": "response", "created_at": 0, "status": "in_progress",
-                            "model": body["model"], "output": [], "parallel_tool_calls": True, "tool_choice": "auto",
-                            "tools": []}
-                    events = [("response.created", {"type": "response.created", "sequence_number": 0, "response": resp})]
-                    for i, piece in enumerate(("좋은 ", "아침입니다.")):
-                        events.append(("response.output_text.delta", {
-                            "type": "response.output_text.delta", "sequence_number": i + 1, "item_id": "m1",
-                            "output_index": 0, "content_index": 0, "delta": piece, "logprobs": []}))
-                    events.append(("response.completed", {"type": "response.completed", "sequence_number": 9,
-                                                          "response": {**resp, "status": "completed"}}))
-                    self._send(200, "text/event-stream", _sse(events))
-                elif path.startswith("/v1/audio/transcriptions"):
-                    self._send(200, "application/json", json.dumps({"text": "Good morning, everyone."}).encode())
-                elif "/interactions" in path:
+                if "/interactions" in path:
                     if isinstance(body, dict) and body.get("stream"):
                         events = [("interaction.created", {"event_type": "interaction.created",
                                                            "interaction": {"id": "i1", "status": "in_progress"}})]
@@ -390,22 +270,19 @@ class _FakeAPI:
 
 def _have_sdks() -> bool:
     try:
-        import anthropic  # noqa: F401
-        import openai  # noqa: F401
         from google import genai  # noqa: F401
         return True
     except ImportError:
         return False
 
 
-@unittest.skipUnless(_have_sdks(), "anthropic, openai, google-genai 가 설치되어 있어야 함")
+@unittest.skipUnless(_have_sdks(), "google-genai 가 설치되어 있어야 함")
 class RealSDKFakeServerTest(unittest.TestCase):
     """실제 SDK 가 보내는 요청과 스트리밍 응답 읽기를 가짜 서버로 끝까지 확인 (인터넷, 키 없이)."""
 
     def setUp(self):
         self.api = _FakeAPI()
-        env = {"ANTHROPIC_BASE_URL": self.api.url, "OPENAI_BASE_URL": self.api.url + "/v1",
-               "GOOGLE_GEMINI_BASE_URL": self.api.url}
+        env = {"GOOGLE_GEMINI_BASE_URL": self.api.url}
         self.env = mock.patch.dict("os.environ", env)
         self.env.start()
         self.keys = mock.patch.object(cloud, "get_key", return_value="test-key")
@@ -415,34 +292,6 @@ class RealSDKFakeServerTest(unittest.TestCase):
         self.keys.stop()
         self.env.stop()
         self.api.close()
-
-    def test_claude_translation_stream(self):
-        llm = cloud.CloudLLM(_cfg(cloud_mt_provider="claude"), "mt")
-        seen = []
-        self.assertEqual(llm.chat("번역하라", "Good morning, everyone.", 64, on_partial=seen.append),
-                         "여러분, 좋은 아침입니다.")
-        self.assertEqual(seen[0], "여러분, ")
-        path, body = self.api.requests[-1]
-        self.assertTrue(path.startswith("/v1/messages"))
-        self.assertEqual(body["model"], "claude-haiku-5-5")
-        self.assertNotIn("fallbacks", body)
-        self.assertEqual(body["thinking"], {"type": "disabled"})
-        self.assertEqual(body["output_config"], {"effort": "low"})
-        self.assertTrue(body["stream"])
-
-    def test_openai_summary_stream_and_transcribe(self):
-        llm = cloud.CloudLLM(_cfg(cloud_summary_provider="openai"), "summary")
-        self.assertEqual(llm.chat("요약하라", "회의", 200), "좋은 아침입니다.")
-        body = self.api.requests[-1][1]
-        self.assertEqual(body["model"], "gpt-6-luna")
-        self.assertEqual(body["reasoning"], {"effort": "low"})
-        self.assertEqual(body["instructions"], "요약하라")
-        stt = cloud.CloudSTT(_cfg(cloud_stt_provider="openai"))
-        self.assertEqual(stt.generate(np.zeros(16000, np.float32), "en", "LiDAR"), "Good morning, everyone.")
-        path, raw = self.api.requests[-1]
-        self.assertTrue(path.startswith("/v1/audio/transcriptions"))
-        self.assertIn(b"gpt-transcribe", raw)
-        self.assertIn(b"RIFF", raw)  # WAV 가 그대로 올라갔다
 
     def test_gemini_translation_stream_and_transcribe(self):
         llm = cloud.CloudLLM(_cfg(cloud_mt_provider="gemini"), "mt")
@@ -461,8 +310,7 @@ class RealSDKFakeServerTest(unittest.TestCase):
         self.assertEqual(body["generation_config"], {"thinking_level": "minimal"})
 
     def test_list_models(self):
-        self.assertEqual(cloud.list_models("claude", "k"), ["claude-opus-5-5"])
-        self.assertEqual(cloud.list_models("openai", "k"), ["gpt-6.1-terra"])
+        self.assertEqual(cloud.list_models("gemini", "k"), ["gemini-3.5-flash-lite"])
 
 
 # ====================================================================== 새 판

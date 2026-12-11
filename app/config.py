@@ -71,7 +71,7 @@ MT_GGUF = "gemma-4-E4B_q4_0-it.gguf"
 MT_GGUF_DRAFT = "mtp-gemma-4-E4B-it-Q4_0.gguf"
 MT_MODEL = "local/A.X-4.0-Light-int4-cw-ov"
 OLD_MT_MODEL = "OpenVINO/Qwen3-8B-int4-cw-ov"  # 설정 버전 1 의 기본 번역 모델
-CONFIG_VERSION = 10
+CONFIG_VERSION = 11
 
 
 # macOS(Apple Silicon): 받아 적기를 Apple GPU(Metal) 에서 whisper.cpp 로 (OpenVINO 는 Metal 을 쓰지 못한다).
@@ -116,12 +116,12 @@ class Config:
     mt_gguf_draft: str = MT_GGUF_DRAFT  # 함께 올리는 MTP 머리 (추측 디코딩, 문장당 0.49 → 0.34초). "" 이면 끔
     # 즉시 번역: 문장이 끝나기를 기다리지 않고 받아 적는 대로 바로 (임시) 번역을 띄우고, 문장이 끝나면 고친다.
     # 끄면 짧은 문장, 끊긴 말을 다음 말과 묶어 번역해 조금 더 정확하지만 한두 문장 늦게 뜬다.
-    # --- 클라우드 API (고를 때만: 설정 > 클라우드 API). 장치 값 "CLOUD" 인 작업만 그 회사로 보낸다 (app/cloud.py)
-    cloud_stt_provider: str = "openai"  # 받아 적기: openai, gemini (Claude 는 소리를 받지 않는다)
-    cloud_stt_model: str = ""  # 비우면 그 회사의 기본 모델
-    cloud_mt_provider: str = "claude"  # 번역: claude, openai, gemini
+    # --- 클라우드 API (고를 때만: 설정 > 클라우드 API). 장치 값 "CLOUD" 인 작업만 Gemini 로 보낸다 (app/cloud.py)
+    cloud_stt_provider: str = "gemini"  # 제공 회사는 gemini 하나 (2026-12-11 Claude, OpenAI 를 뺐다)
+    cloud_stt_model: str = ""  # 비우면 기본 모델
+    cloud_mt_provider: str = "gemini"
     cloud_mt_model: str = ""
-    cloud_summary_provider: str = "claude"
+    cloud_summary_provider: str = "gemini"
     cloud_summary_model: str = ""
     cloud_previews: bool = False  # 말하는 도중의 미리 번역도 API 로 (요청이 몇 배로 늘어 요금이 커진다)
     # Gemini Live: 받아 적기와 번역을 함께 Google 의 실시간 통역 모델로 (app/cloud_live.py). 메뉴 '모드' 의 세 번째.
@@ -255,6 +255,11 @@ class Config:
                     data["summary_enabled"] = False  # 절전 모드는 요약을 돌리지 않는다 (2026-12-09 요청)
                 if version < 10 and path == CONFIG_PATH:
                     data["setup_done"] = True  # 이미 쓰던 설치: 처음 화면을 띄우지 않는다 (모델은 설치 때 받았다)
+                if version < 11:  # Claude, OpenAI 를 뺐다: 그쪽으로 맡기던 작업은 Gemini 의 기본 모델로
+                    for task in ("stt", "mt", "summary"):
+                        if data.get(f"cloud_{task}_provider", "gemini") != "gemini":
+                            data[f"cloud_{task}_provider"] = "gemini"
+                            data[f"cloud_{task}_model"] = ""
                 if version < CONFIG_VERSION and path == CONFIG_PATH:
                     cfg.migrated = True  # 바뀐 설정을 파일에도 써 두게 (main.build_config)
                 data["config_version"] = CONFIG_VERSION

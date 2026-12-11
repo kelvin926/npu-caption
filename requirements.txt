@@ -6,9 +6,7 @@ soxr
 onnxruntime
 huggingface_hub
 psutil
-# 클라우드 API (고를 때만 씀, app/cloud.py): 각 회사의 공식 SDK, API 키는 OS 비밀 보관함에
-anthropic
-openai
+# 클라우드 API (고를 때만 씀, app/cloud.py, app/cloud_live.py): Google 공식 SDK, API 키는 OS 비밀 보관함에
 google-genai>=3.9  # Gemini Live 통역 (TranslationConfig)
 keyring
 # Windows: WASAPI 루프백, 장치 조회

@@ -10,6 +10,9 @@ llm.LLM 과 같은 chat()을 제공하므로 번역기는 엔진을 몰라도 �
   자연스러웠다. MTP(여러 토큰을 미리 맞혀 보는 작은 머리, 0.06GB)를 함께 올리면 문장당 0.34초로 A.X(0.39초)보다 빠르다.
 - 대화 형식: A.X 는 예전처럼 직접 만들고, 다른 모델은 GGUF 안의 형식을 서버(/apply-template)로 만든다.
 - 프로그램이 어떻게 끝나든 엔진도 같이 끝나도록 Windows 작업 개체(Job)에 넣는다 (외장 GPU 가 잠들 수 있게).
+- 요약도 같은 엔진에서 (NPU, Intel GPU 가 없는 PC: NVIDIA, AMD, Apple GPU): 엔진을 슬롯 둘(-np 2)로 띄워 번역은 0번,
+  요약은 1번 슬롯에서 함께 돌린다. 한 슬롯이면 요약을 쓰는 동안(수십 초) 번역이 기다려야 한다. 2026-12-11 이 PC 의
+  내장 GPU 에서: 번역만 0.5~0.7초, 요약을 쓰는 동안 0.8~1.7초 (기다리지 않음), 모델은 한 벌만 올린다.
 """
 from __future__ import annotations
 
@@ -32,7 +35,9 @@ SERVER_EXE = LLAMA_DIR / ("llama-server.exe" if sys.platform == "win32" else "ll
 NVIDIA = "NVIDIA"  # 설정의 장치 이름 (번역만): 외장 GPU (NVIDIA 뿐 아니라 AMD, Intel Arc 외장도. 예전 이름 그대로 둔다)
 IGPU = "IGPU"  # 설정의 장치 이름 (번역만): 내장 GPU 에서 llama.cpp (OpenVINO 의 "GPU.0" 과 따로)
 CPU_LLAMA = "CPU_LLAMA"  # 설정의 장치 이름 (번역만): GPU 가 없을 때 CPU 에서 llama.cpp (문장당 2.6초 안팎)
-_CTX = 4096
+_CTX = 4096  # 번역 슬롯
+_SUMMARY_CTX = 8192  # 요약 슬롯 (지금까지 요약 + 새 발언 + 메모)
+MT_SHARED = "MT"  # 요약 장치 값: 번역과 같은 엔진 (app/hardware.py 와 같은 값)
 _STOPS = ["<|im_end|>", "<|endoftext|>", "<|im_start|>"]
 
 
@@ -52,6 +57,24 @@ def is_cpu_llama(device: str) -> bool:
 def is_llama(device: str) -> bool:
     """llama.cpp 엔진(이 파일)으로 번역하는 장치인가 (외장 GPU, 내장 GPU, 또는 CPU)."""
     return is_nvidia(device) or is_igpu(device) or is_cpu_llama(device)
+
+
+def shares_summary(cfg: Config) -> bool:
+    """요약이 번역 엔진을 함께 쓰도록 되어 있는가 (그러면 엔진을 슬롯 둘로 띄운다)."""
+    return any((getattr(cfg, k, "") or "").strip().upper() == MT_SHARED
+               for k in ("summary_device", "summary_device_fast"))
+
+
+def resolve_summary_device(device: str, mt_device: str) -> str:
+    """요약 장치 값 MT(번역과 같은 엔진)를 실제 장치로: 번역이 llama.cpp 면 그 장치, 아니면 (클라우드, Gemini Live)
+    내장 GPU, 없으면 CPU. 외장 GPU 는 번역을 그리로 고른 때만 (저절로 고르지 않는다)."""
+    if (device or "").strip().upper() != MT_SHARED:
+        return device
+    if is_llama(mt_device):
+        return mt_device
+    from .hardware import detect
+
+    return IGPU if detect().igpu is not None else CPU_LLAMA
 
 
 LEGACY_GGUF = "A.X-4.0-Light-Q4_K_M.gguf"  # 2026-12-09 까지의 외장 GPU 번역 모델
@@ -193,8 +216,10 @@ class GpuLLM:
 
     external = True  # 따로 띄운 엔진: 죽으면 다시 띄우고, 계속 실패하면 NPU 로 바꾼다
 
-    def __init__(self, cfg: Config, on_status: Callable[[str], None] = lambda m: None, device: str = NVIDIA):
+    def __init__(self, cfg: Config, on_status: Callable[[str], None] = lambda m: None, device: str = NVIDIA,
+                 slots: int = 1):
         global _job
+        self.slots = max(1, slots)
         why = missing(cfg)
         if why:
             raise FileNotFoundError(why)
@@ -216,6 +241,7 @@ class GpuLLM:
         self.ax = "a.x" in self.model.name.lower()  # A.X 는 대화 형식을 직접 만든다 (예전과 똑같이)
         self.port = _free_port()
         self.lock = threading.Lock()
+        self._revive_lock = threading.Lock()
         self.tok = None
         try:  # A.X: 대화 형식은 NPU 쪽과 똑같이 (같은 모델의 OpenVINO 토크나이저가 있으면 그것으로)
             import openvino_genai as ov_genai
@@ -252,8 +278,10 @@ class GpuLLM:
         self.port = _free_port()
         on_gpu = self._dev is not None
         place = ["--device", self._dev, "-ngl", "999"] if on_gpu else ["--device", "none", "-ngl", "0"]
-        args = [str(SERVER_EXE), "-m", str(self.model), *place, "-c", str(_CTX),
-                "-np", "1", "--host", "127.0.0.1", "--port", str(self.port), "--no-webui", "--jinja"]
+        # 슬롯 둘이면 (요약 함께) 슬롯마다 n_ctx / np: 요약 슬롯이 넉넉하게 둘 다 _SUMMARY_CTX
+        ctx = _CTX if self.slots == 1 else _SUMMARY_CTX * self.slots
+        args = [str(SERVER_EXE), "-m", str(self.model), *place, "-c", str(ctx),
+                "-np", str(self.slots), "--host", "127.0.0.1", "--port", str(self.port), "--no-webui", "--jinja"]
         if self.draft is not None:  # MTP 추측 디코딩: 같은 결과를 1.4배쯤 빨리
             args += ["--spec-type", "draft-mtp", "-md", str(self.draft)]
             args += ["-ngld", "999", "--device-draft", self._dev] if on_gpu else ["-ngld", "0"]
@@ -266,6 +294,11 @@ class GpuLLM:
 
     def _revive(self) -> bool:
         """엔진이 죽었으면 (그래픽 드라이버 재시작, 메모리 부족 등) 한 번 다시 띄운다. 10분에 두 번까지만."""
+        with self._revive_lock:  # 번역, 요약 슬롯이 함께 알아채도 한 번만
+            return self._revive_locked()
+
+    def _revive_locked(self) -> bool:
+        # 살아 있으면 (멈춤, 다른 슬롯이 방금 다시 띄움) 그대로 실패로: 그 문장은 파이프라인이 다시 번역한다
         if self._closed or (self.proc is not None and self.proc.poll() is None):
             return False
         now = time.monotonic()
@@ -351,32 +384,38 @@ class GpuLLM:
         on_partial: Callable[[str], None] | None = None,
         should_stop: Callable[[], bool] | None = None,
         history: Sequence[tuple[str, str]] = (),
+        slot: int | None = None,
+        lock: threading.Lock | None = None,
+        timeout: float | None = None,
     ) -> str:
         def body() -> str:
-            return json.dumps({
+            req = {
                 "prompt": self._prompt(system, user, history), "n_predict": max_new_tokens, "temperature": 0.0,
                 "top_k": 1, "stream": True, "cache_prompt": True, "stop": _STOPS,
-            })
+            }
+            if slot is not None and self.slots > 1:
+                req["id_slot"] = slot  # 번역 0번, 요약 1번 (앞 내용 캐시를 슬롯마다 따로 둔다)
+            return json.dumps(req)
 
-        with self.lock:
+        with lock or self.lock:
             if self._closed:
                 raise RuntimeError(f"{self.where} 번역 엔진을 내렸습니다")
             if self.proc.poll() is not None and not self._revive():
                 raise RuntimeError(f"{self.where} 번역 엔진이 꺼졌습니다 (logs/llama-server.log)")
             try:
-                return self._generate(body(), on_partial, should_stop)
+                return self._generate(body(), on_partial, should_stop, timeout)
             except (OSError, http.client.HTTPException):
                 time.sleep(0.2)
                 if self._revive():  # 엔진이 도중에 죽었으면 다시 띄워 한 번 더 (포트가 바뀌므로 요청도 새로)
-                    return self._generate(body(), on_partial, should_stop)
+                    return self._generate(body(), on_partial, should_stop, timeout)
                 raise
 
-    def _generate(self, body: str, on_partial, should_stop) -> str:
+    def _generate(self, body: str, on_partial, should_stop, timeout: float | None = None) -> str:
         acc: list[str] = []
         # GPU 에서 한 문장 번역은 1초도 안 걸린다: 엔진이 멈춰(죽지 않고) 있으면 오래 붙잡지 말고 실패로 보고 넘어가게.
         # CPU 는 코어가 적고 받아 적기와 나눠 쓰면 문장을 읽는 데만 10초 넘게 걸리기도 해서 넉넉히
-        # (2026-12-09 GitHub 의 macOS 기계, 3코어: 141 토큰을 읽는 데 13.5초)
-        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=15 if self.fast else 90)
+        # (2026-12-09 GitHub 의 macOS 기계, 3코어: 141 토큰을 읽는 데 13.5초). 요약은 긴 글을 읽느라 더 넉넉히
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout or (15 if self.fast else 90))
         try:
             conn.request("POST", "/completion", body, {"Content-Type": "application/json"})
             resp = conn.getresponse()
@@ -399,6 +438,76 @@ class GpuLLM:
         finally:
             conn.close()
         return strip_think("".join(acc))
+
+
+class _Slot:
+    """함께 쓰는 엔진의 한쪽 (번역 또는 요약). chat 은 그 슬롯으로, close 는 놓기만 (마지막이 놓으면 엔진을 끝낸다)."""
+
+    external = True
+    shared_engine = True
+
+    def __init__(self, engine: GpuLLM, key: tuple, role: str):
+        self.engine = engine
+        self.key = key
+        self.role = role
+        self.slot = (1 if role == "summary" else 0) if engine.slots > 1 else None
+        self.lock = threading.Lock() if engine.slots > 1 else engine.lock
+        self._released = False
+
+    def __getattr__(self, name: str):  # fast, label, where, device, model, proc …
+        return getattr(self.engine, name)
+
+    def chat(self, system: str, user: str, max_new_tokens: int = 256, on_partial=None, should_stop=None,
+             history: Sequence[tuple[str, str]] = ()) -> str:
+        return self.engine.chat(system, user, max_new_tokens, on_partial, should_stop, history, slot=self.slot,
+                                lock=self.lock, timeout=180.0 if self.role == "summary" else None)
+
+    def close(self) -> None:
+        release(self)
+
+
+_engines: dict[tuple, list] = {}  # (장치, 모델) -> [엔진, 쓰는 수]
+_engines_lock = threading.Lock()
+
+
+def _engine_key(cfg: Config, device: str) -> tuple:
+    d = IGPU if is_igpu(device) else CPU_LLAMA if is_cpu_llama(device) else NVIDIA
+    return d, str(gguf_path(cfg))
+
+
+def acquire(cfg: Config, device: str, on_status: Callable[[str], None] = lambda m: None, role: str = "mt") -> _Slot:
+    """그 장치의 llama.cpp 엔진을 빌린다 (이미 떠 있으면 함께, 없으면 띄움). 요약을 함께 쓰도록 되어 있으면 슬롯 둘로."""
+    key = _engine_key(cfg, device)
+    with _engines_lock:  # 띄우는 동안 다른 쪽이 같은 엔진을 또 띄우지 않게 (띄우기는 수십 초)
+        hit = _engines.get(key)
+        if hit is not None and hit[0].proc is not None and not hit[0]._closed:  # noqa: SLF001
+            hit[1] += 1
+            return _Slot(hit[0], key, role)
+        slots = 2 if (role == "summary" or shares_summary(cfg)) else 1
+        eng = GpuLLM(cfg, on_status=on_status, device=device, slots=slots)
+        _engines[key] = [eng, 1]
+        return _Slot(eng, key, role)
+
+
+def release(client) -> None:
+    """빌린 엔진을 놓는다. 아무도 안 쓰면 끝낸다 (GPU 메모리를 돌려준다)."""
+    if not isinstance(client, _Slot):
+        client.close()
+        return
+    with _engines_lock:
+        if client._released:  # noqa: SLF001
+            return
+        client._released = True  # noqa: SLF001
+        hit = _engines.get(client.key)
+        if hit is None or hit[0] is not client.engine:
+            last = True  # 목록에서 이미 빠진 엔진 (다시 띄운 뒤의 옛것): 바로 끝낸다
+        else:
+            hit[1] -= 1
+            last = hit[1] <= 0
+            if last:
+                del _engines[client.key]
+    if last:
+        client.engine.close()
 
 
 if __name__ == "__main__":  # 간단 확인: python -m app.gpu_llm

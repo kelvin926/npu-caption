@@ -35,6 +35,7 @@ BG, DEEP, CARD, RAISED = "#141415", "#0f0f10", "#19191b", "#232325"
 LINE = "rgba(237,237,237,0.08)"
 TEXT, TEXT2, MUTED = "#ededed", "#a1a1a6", "#85858b"
 ACCENT, REC_RED, OK_GREEN = "#3b82f6", "#e5484d", "#4cc38a"
+AMBER = "#d9a441"  # 주의 (처음 화면의 사양 판정)
 MONO = MONO_FONT
 # 펼침 화살표 그림 (scripts/make_ui_arrows.py 로 만든 밝은 선 화살표. Qt 기본 화살표는 어두운 바탕에서 거의 안 보인다)
 ASSETS = Path(__file__).resolve().parent / "assets"

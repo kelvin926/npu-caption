@@ -88,20 +88,35 @@ class HelperTest(unittest.TestCase):
 
     def test_recommend(self):
         self.assertEqual(W.recommend(Hardware(ram_gb=8))[0], "cloud")
-        with mock.patch("app.welcome.sys.platform", "win32"):
-            self.assertEqual(W.recommend(Hardware(ram_gb=32))[0], "cloud")  # GPU, NPU 가 없는 PC
-        strong = Hardware(npu=True, ram_gb=32)
+        self.assertEqual(W.recommend(Hardware(ram_gb=32, os="win32", arch="x64"))[0], "cloud")  # GPU, NPU 가 없는 PC
+        arc = Gpu("Intel(R) Arc(TM) Graphics", "", 16000, 16000, False)
+        strong = Hardware(npu=True, ov_gpus={"GPU.0": (arc.name, False)}, ram_gb=32, cards=[arc])
         self.assertEqual(W.recommend(strong)[0], "local")
-        rtx = Hardware(ram_gb=32, gpus=[Gpu("NVIDIA GeForce RTX 5070", "Vulkan0", 12000, 11000, True)])
+        # 번역 엔진을 받기 전 (운영체제가 알려 준 GPU 만): 외장 GPU 로 번역, 받아 적기는 CPU
+        rtx = Hardware(ram_gb=32, threads=16, cards=[Gpu("NVIDIA GeForce RTX 3060", "", 12288, 12288, True)])
         self.assertEqual(W.recommend(rtx)[0], "local")
-        self.assertEqual(W.recommend(Hardware(ram_gb=32), nvidia="NVIDIA GeForce RTX 3060")[0], "local")
         self.assertEqual(W.recommend(Hardware(npu=True, ram_gb=8))[0], "cloud")  # 메모리가 모자라면 클라우드
+        self.assertEqual(W.recommend(Hardware(ram_gb=16, os="darwin", arch="x64"))[0], "cloud")  # Intel Mac
 
     def test_clean_key(self):
         self.assertEqual(W.clean_key(f"  {KEY}\n"), KEY)
         self.assertEqual(W.clean_key(f'"{KEY}"'), KEY)
         self.assertEqual(W.clean_key(f"GEMINI_API_KEY={KEY}"), KEY)
         self.assertEqual(W.clean_key(""), "")
+
+    def test_apply_choice_starts_on_discrete_gpu_only_when_shown(self):
+        from app.assess import assess
+
+        FakeModels(self)
+        desk = Hardware(ram_gb=32, threads=16, cards=[Gpu("NVIDIA GeForce RTX 4060", "", 8188, 8188, True)])
+        cfg = Config()
+        W.apply_choice(cfg, "local", assess(desk))  # 내장 GPU 가 없는 데스크톱: 화면에 보인 대로 외장 GPU
+        self.assertEqual(cfg.mt_device, "NVIDIA")
+        laptop = Hardware(ram_gb=32, threads=16, cards=[Gpu("AMD Radeon 780M Graphics", "", 16000, 16000, False),
+                                                       Gpu("NVIDIA GeForce RTX 4060 Laptop GPU", "", 8188, 8188, True)])
+        cfg = Config()
+        W.apply_choice(cfg, "local", assess(laptop))  # 쓸 만한 내장 GPU 가 있으면 외장 GPU 는 고를 때만
+        self.assertEqual(cfg.mt_device, Config().mt_device)
 
     def test_apply_choice(self):
         fm = FakeModels(self)
@@ -161,7 +176,7 @@ class DialogTest(unittest.TestCase):
             self.addCleanup(p.stop)
 
     def make(self, **kw):
-        d = W.WelcomeDialog(self.cfg, hw=Hardware(ram_gb=8), nvidia="", **kw)
+        d = W.WelcomeDialog(self.cfg, hw=kw.pop("hw", Hardware(ram_gb=8)), **kw)
         self.addCleanup(d.deleteLater)
         return d
 
@@ -174,6 +189,22 @@ class DialogTest(unittest.TestCase):
         self.assertTrue(d.btn_go.text().startswith("모델 받기"))
         self.assertTrue(d.btn_go.isEnabled())
         self.assertEqual(self.make(reason="models").choice_view, "local")
+
+    def test_spec_rows_and_unsupported_pc(self):
+        d = self.make(hw=Hardware(ram_gb=16, os="darwin", arch="x64", cpu="Intel Core i7-9750H"))
+        self.assertEqual(d.assessment.level, "no")
+        self.assertFalse(d.card_local.isEnabled())  # Intel Mac: 이 PC 엔진은 못 쓴다
+        self.assertEqual(d.card_local.tag.text(), "이 PC 는 지원 안 함")
+        d._pick("local")
+        self.assertEqual(d.choice_view, "cloud")
+        mac = Hardware(ram_gb=18, os="darwin", arch="arm64", cpu="Apple M3 Pro",
+                       cards=[Gpu("Apple M3 Pro", "", 12000, 12000, False)])
+        d = self.make(hw=mac, reason="models")
+        self.assertEqual(d.assessment.level, "good")
+        texts = [w.text() for w in d.findChildren(W.QLabel)]
+        self.assertTrue(any("통합 메모리 18GB" in t for t in texts))
+        self.assertIn("받아 적기", texts)  # 작업마다 맡을 장치 (이 PC 에서 고를 때 보이는 칸)
+        self.assertIn("Apple GPU", texts)
 
     def test_good_key(self):
         d = self.make()

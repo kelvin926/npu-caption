@@ -130,6 +130,9 @@ def forget_llm(llm) -> None:
 def release_llm(llm: LLM) -> None:
     """모델을 내린다 (메모리, 장치를 놓아 준다). 진행 중인 생성이 있으면 끝날 때까지 기다린다.
     다른 곳(예: 같은 모델, 장치를 함께 쓰는 번역과 요약)이 아직 붙잡고 있으면 그쪽이 놓을 때 사라진다."""
+    if getattr(llm, "shared_engine", False):  # llama.cpp 엔진을 빌려 쓰던 것: 놓기만 (app/gpu_llm.py release)
+        llm.close()
+        return
     with _registry_lock:
         for key in [k for k, v in _registry.items() if v is llm]:
             del _registry[key]

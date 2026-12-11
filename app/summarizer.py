@@ -626,10 +626,18 @@ class Summarizer:
         self.device = device or cfg.summary_device
         from .cloud import is_cloud
 
+        from .gpu_llm import is_llama, resolve_summary_device
+
+        self.device = resolve_summary_device(self.device, cfg.mt_device)
         if is_cloud(self.device):  # 클라우드 API
             from .cloud import CloudLLM
 
             self.llm = CloudLLM(cfg, "summary")
+        elif is_llama(self.device):
+            # NPU, Intel GPU 가 없는 PC (NVIDIA, AMD, Apple GPU): 번역과 같은 Gemma 4 엔진의 요약 슬롯에서
+            from .gpu_llm import acquire
+
+            self.llm = acquire(cfg, self.device, role="summary")
         else:
             self.llm = get_llm(cfg.summary_model, self.device, 4096)
 

@@ -67,7 +67,8 @@ class FitDevicesTest(unittest.TestCase):
         cfg = Config()
         cfg.mt_device = "NVIDIA"
         notes = fit_devices(cfg, Hardware(ram_gb=16))
-        self.assertEqual((cfg.stt_device, cfg.summary_device, cfg.diarize_device), ("CPU", "CPU", "CPU"))
+        # 요약은 번역과 같은 Gemma 4 엔진(CPU)에서: 이런 PC 에는 Qwen3-8B 를 받지 않는다
+        self.assertEqual((cfg.stt_device, cfg.summary_device, cfg.diarize_device), ("CPU", "MT", "CPU"))
         self.assertEqual(cfg.mt_device_saver, "CPU_LLAMA")  # GPU 도 NPU 도 없으면 CPU 에서 Gemma 4
         self.assertEqual(cfg.mt_device, "CPU_LLAMA")
         self.assertTrue(notes)
@@ -78,7 +79,22 @@ class FitDevicesTest(unittest.TestCase):
         fit_devices(cfg, hw)
         self.assertEqual(cfg.stt_device, "CPU")  # OpenVINO 는 AMD GPU 에서 느리다
         self.assertEqual(cfg.mt_device, "IGPU")  # 번역은 Vulkan 으로 AMD 내장 GPU
+        self.assertEqual((cfg.summary_device, cfg.summary_device_fast), ("MT", "MT"))  # 요약도 그 GPU 의 Gemma 4
         self.assertIsNone(hw.dgpu)
+
+    def test_mac_summary_on_apple_gpu(self):
+        hw = Hardware(gpus=[Gpu("Apple M3 Pro", "MTL0", 12000, 12000, False)], os="darwin", arch="arm64")
+        cfg = Config()
+        with mock.patch.object(hardware, "metal_stt_ready", return_value=True):
+            fit_devices(cfg, hw)
+        self.assertEqual((cfg.stt_device, cfg.mt_device, cfg.summary_device), ("METAL", "IGPU", "MT"))
+
+    def test_weak_igpu_desktop_keeps_saver_off_discrete(self):
+        """약한 내장 GPU + 외장 GPU 데스크톱: 절전 모드는 그래도 외장 GPU 를 쓰지 않는다 (저절로 고르지 않음)."""
+        hw = Hardware(gpus=[gpu("Intel(R) UHD Graphics 770", 16000), gpu("NVIDIA GeForce RTX 3060", 12288, "Vulkan1")])
+        cfg = Config()
+        fit_devices(cfg, hw)
+        self.assertEqual((cfg.mt_device, cfg.mt_device_saver), ("IGPU", "IGPU"))
 
     def test_desktop_with_nvidia_only(self):
         hw = Hardware(gpus=[gpu("NVIDIA GeForce RTX 4060", 8188)])

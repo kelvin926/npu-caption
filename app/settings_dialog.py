@@ -18,14 +18,16 @@ from .panel import ACCENT, BG, STYLE
 
 # 받아 적기: OpenVINO (NPU, GPU.0, CPU), macOS 는 Metal, 그리고 클라우드 API
 DEVICES = ["NPU", "GPU.0", "CPU"] + (["METAL"] if sys.platform == "darwin" else []) + ["CLOUD"]
-SUMMARY_DEVICES = ["NPU", "GPU.0", "CPU", "CLOUD"]
+# 요약: OpenVINO 로 Qwen3-8B (NPU, GPU.0, CPU), MT = 번역과 같은 Gemma 4 엔진 (NVIDIA, AMD, Apple GPU 에서), 클라우드 API
+SUMMARY_DEVICES = ["NPU", "GPU.0", "MT", "CPU", "CLOUD"]
 DIARIZE_DEVICES = ["GPU.0", "CPU", "NPU"]  # 사람 구분은 OpenVINO 로만 (Metal, 클라우드는 없음)
 # 번역: IGPU, NVIDIA(외장), CPU_LLAMA = llama.cpp 로 Gemma 4 E4B (app/gpu_llm.py), NPU, GPU.0, CPU = OpenVINO 로 A.X 4.0 Light,
 # CLOUD = 클라우드 API (app/cloud.py)
 MT_DEVICES = ["IGPU", "NPU", "NVIDIA", "CPU_LLAMA", "GPU.0", "CPU", "CLOUD"]
 DEVICE_NAMES = {"NPU": "NPU (전력 적게)", "GPU.0": "내장 GPU (GPU.0)", "NVIDIA": "외장 GPU (빠름, 번역만)",
                 "CPU": "CPU (느림)", "IGPU": "내장 GPU, Gemma 4 (기본, 번역만)", "CPU_LLAMA": "CPU, Gemma 4 (GPU 가 없을 때)",
-                "METAL": "Apple GPU (Metal, 받아 적기만)", "CLOUD": "클라우드 API (설정의 클라우드 API 탭)"}
+                "METAL": "Apple GPU (Metal, 받아 적기만)", "CLOUD": "클라우드 API (설정의 클라우드 API 탭)",
+                "MT": "번역과 같은 GPU, Gemma 4 (NVIDIA, AMD, Apple)"}
 MT_DEVICE_NAMES = {**DEVICE_NAMES, "NPU": "NPU, A.X (절전)", "GPU.0": "내장 GPU, A.X (OpenVINO)",
                    "NVIDIA": "외장 GPU, Gemma 4 (빠름)", "CPU": "CPU, A.X (OpenVINO)"}
 
@@ -327,8 +329,8 @@ class SettingsDialog(QDialog):
         self._consented = False
         w = QWidget()
         v = QVBoxLayout(w)
-        intro = QLabel("하드웨어가 모자라면 일부 작업만 클라우드 API 로 맡길 수 있습니다. 빠르고 정확하지만 요금이 들고, "
-                       "맡긴 작업의 글(번역, 요약)이나 소리(받아 적기)가 그 회사로 나갑니다. "
+        intro = QLabel("하드웨어가 모자라면 일부 작업만 Google Gemini API 로 맡길 수 있습니다. 빠르고 정확하지만 유료 등급은 "
+                       "요금이 들고, 맡긴 작업의 글(번역, 요약)이나 소리(받아 적기)가 Google 로 나갑니다. "
                        "맡기지 않은 작업은 지금처럼 이 컴퓨터 안에서만 합니다.")
         intro.setObjectName("Muted")
         intro.setWordWrap(True)
@@ -379,13 +381,12 @@ class SettingsDialog(QDialog):
             prov.currentIndexChanged.connect(lambda _=0, t=task: self._fill_models(t, ""))
             use.toggled.connect(lambda on, t=task: self._use_cloud(t, on))
             combos[task].currentIndexChanged.connect(lambda _=0, t=task: self._sync_use(t))
+            prov.hide()  # 제공 회사는 Gemini 하나 (값만 저장에 쓴다)
             grid.addWidget(use, row, 0)
-            grid.addWidget(prov, row, 1)
-            grid.addWidget(model, row, 2)
+            grid.addWidget(model, row, 1, 1, 2)
         v.addLayout(grid)
-        note = QLabel("모델은 회사마다 가장 싸고 빠른 것만 고를 수 있습니다 (Claude Haiku, GPT-6 Luna, Gemini Flash Lite). "
+        note = QLabel("모델은 가장 싸고 빠른 Gemini Flash Lite 만 고를 수 있습니다. "
                       "요금은 유료 등급 기준이고, 글은 백만 토큰당 값입니다. "
-                      "받아 적기는 OpenAI, Gemini 만 됩니다 (Claude 는 소리를 받지 않음). "
                       "Gemini 무료 등급은 Flash Lite 를 1분에 15번, 하루 500번까지만 부를 수 있어 긴 회의 번역에는 "
                       "모자랄 수 있고, 무료 등급으로 보낸 내용은 Google 이 제품 개선에 쓸 수 있습니다.")
         note.setObjectName("Muted")

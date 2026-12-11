@@ -175,7 +175,7 @@ class SpeechRecognizer:
         self.cfg = cfg
         self.glossary = glossary
         self.engine = None
-        if (cfg.stt_device or "").upper() == "CLOUD":  # 클라우드 API (OpenAI, Gemini)
+        if (cfg.stt_device or "").upper() == "CLOUD":  # 클라우드 API (Gemini)
             from .cloud import CloudSTT
 
             self.engine = CloudSTT(cfg)

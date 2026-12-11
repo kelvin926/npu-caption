@@ -431,6 +431,12 @@ class Pipeline:
 
         return not is_nvidia(dev)
 
+    def _summary_on_mt_engine(self) -> bool:
+        """요약이 번역과 같은 llama.cpp 엔진(슬롯만 다름)에서 도는가."""
+        t = self.translator
+        dev = (self.summary_device or "").upper()
+        return bool(dev) and dev == (getattr(t, "device", None) or self.cfg.mt_device or "").upper()
+
     def get_diarizer(self):
         """사람 구분기 (처음 부를 때 한 번만 준비한다. 모델이 없거나 실패하면 None — 구분 없이 받아 적는다)."""
         if self.diarizer is None and not self._diarizer_tried:
@@ -865,8 +871,8 @@ class Pipeline:
 
     def summary_should_wait(self) -> bool:
         """요약(SummaryWorker)이 잠시 멈춰야 하는가: 번역 중이거나, 같은 장치에서 음성 인식 중일 때."""
-        if self.translation_busy() and self._mt_shares_memory():
-            return True  # 외장 GPU 번역은 요약과 메모리를 다투지 않으므로 기다리지 않는다
+        if self.translation_busy() and (self._mt_shares_memory() or self._summary_on_mt_engine()):
+            return True  # 외장 GPU 번역은 요약과 메모리를 다투지 않으므로 기다리지 않는다 (요약도 그 GPU 면 기다림)
         same_device = self.cfg.stt_device.upper() == (self.summary_device or self.cfg.summary_device).upper()
         return same_device and (self._busy_stt or not self._stt_q.empty())
 

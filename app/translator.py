@@ -139,15 +139,16 @@ class Translator:
         self.device = device or cfg.mt_device
         from .cloud import is_cloud
 
-        if is_cloud(self.device):  # 클라우드 API (Claude, OpenAI, Gemini)
+        if is_cloud(self.device):  # 클라우드 API (Gemini)
             from .cloud import CloudLLM
 
             self.llm = CloudLLM(cfg, "mt", on_status=on_status)
         elif is_llama(self.device):
-            # 내장 GPU(기본) 또는 외장 NVIDIA: Gemma 4 E4B GGUF 를 llama.cpp 로 (문장당 0.8초 / 0.4초 안팎)
-            from .gpu_llm import GpuLLM
+            # 내장 GPU(기본) 또는 외장 GPU (NVIDIA, AMD, Intel Arc), Apple GPU: Gemma 4 E4B GGUF 를 llama.cpp 로
+            # (문장당 0.8초 / 0.4초 안팎). 요약이 같은 엔진을 함께 쓰면 그 엔진을 빌린다 (app/gpu_llm.py acquire)
+            from .gpu_llm import acquire
 
-            self.llm = GpuLLM(cfg, on_status=on_status, device=self.device)
+            self.llm = acquire(cfg, self.device, on_status=on_status, role="mt")
         else:
             if not model_dir(model).exists() and model_dir(cfg.summary_model).exists():
                 # 번역 모델을 아직 변환하지 않았으면 (setup.ps1 이 끝나기 전 등) 요약 모델로 대신 번역한다

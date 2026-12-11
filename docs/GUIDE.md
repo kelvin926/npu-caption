@@ -34,8 +34,23 @@
 
 설치 파일은 모델을 받지 않습니다. 프로그램을 처음 켜면 **어디서 받아 적고 번역할까요?** 화면이 나오고, 고르기 전에는 모델을 올리지 않습니다.
 
-- 위쪽에 이 PC 의 장치(GPU, NPU, 메모리)를 적고, 맞는 쪽 카드에 `이 PC 에 권장` 을 붙입니다.
-  메모리가 16GB 미만이거나 번역에 쓸 GPU, NPU 가 없으면 클라우드를 권합니다.
+- 위쪽에 이 PC 의 사양을 줄마다 표시등과 함께 적습니다: CPU (스레드 수), 메모리 (Apple Silicon 은 통합 메모리와 GPU 가 쓸 수 있는 몫),
+  GPU (외장은 메모리, 내장은 메모리 공유), NPU (Intel NPU. AMD Ryzen AI 의 NPU 는 이 앱이 쓰지 않는다고 적음).
+  번역 엔진을 받기 전이라도 운영체제에게 묻습니다 (Windows 는 DXGI, Linux 는 `/sys/class/drm` 과 `lspci`, `nvidia-smi`, macOS 는 `sysctl`).
+- 판정은 넷입니다 (`app/assess.py`). 충분히 빠름, 쓸 수 있음 (이 PC 권장), 느릴 수 있음 (클라우드 권장), 이 PC 엔진 지원 안 함.
+
+  | 이 PC | 판정 | 까닭 |
+  |---|---|---|
+  | Core Ultra + Intel GPU, NPU | 충분히 빠름 | 받아 적기 Intel GPU, 번역 내장 GPU, 요약 NPU |
+  | Ryzen 7040 이후 (Radeon 780M 급), Ryzen AI 300 | 쓸 수 있음 | 받아 적기는 CPU (자막이 1\~2초 늦을 수 있음), 번역과 요약은 내장 GPU |
+  | 외장 GPU 6GB 이상 (NVIDIA, AMD Radeon, Intel Arc) | 쓸 수 있음 | 받아 적기는 Intel GPU 가 없으면 CPU, 번역과 요약은 외장 GPU |
+  | Apple M 시리즈, 통합 메모리 16GB 이상 | 충분히 빠름 | 모두 Apple GPU |
+  | Apple M 시리즈 8GB | 느릴 수 있음 | GPU 몫(약 5GB)에 번역 모델(5GB)과 받아 적기 모델이 겨우 들어감 |
+  | 메모리 16GB 미만 (외장 GPU 없음), 약한 내장 GPU (Intel UHD, Vega), CPU 스레드 12개 미만 | 느릴 수 있음 | |
+  | Intel Mac, ARM Windows (Snapdragon), ARM Linux | 지원 안 함 | OpenVINO 가 없음. `이 PC 에서` 카드는 고를 수 없음 |
+
+- `이 PC 에서` 를 누르면 받아 적기, 번역, 요약을 어느 장치가 맡을지 세 칸으로 보여 줍니다 (다른 모드의 장치는 둘째 줄).
+  쓸 만한 내장 GPU 가 없고 외장 GPU 가 있는 데스크톱은 번역을 외장 GPU (고성능 모드) 로 시작합니다. 그 밖에는 외장 GPU 를 저절로 고르지 않습니다.
 - **이 PC 에서**: 받을 양과 남은 디스크 공간을 보여 주고, `모델 받기` 를 누르면 `scripts/setup_dgpu.py`, `scripts/download_models.py` 를 차례로 돌립니다.
   진행 막대(받은 GB), 지난 시간, 스크립트의 마지막 출력 줄이 보이고 `멈추기` 로 멈춥니다. 멈추거나 끊기면 다음에 켤 때 이 화면이 다시 나오고, 받은 데서 이어 받습니다.
   다 받으면 번역 엔진이 생겼으니 장치를 다시 살펴 설정을 이 PC 에 맞춥니다. 이 PC 를 고르면 클라우드 API 로 돌리던 작업도 이 PC 로 되돌립니다.
@@ -423,7 +438,8 @@ PC 소리와 '마이크만' 입력에서, 문장마다 목소리 특징(256차�
 | `app/vad.py` | Silero VAD, 문장 단위 분할과 중간 결과, 대면 모드의 주변 소리 거르기 (문장 소리 크기 vs 최근 대화 크기) |
 | `app/stt.py` | Whisper (OpenVINO GenAI), 앞말(바로 앞 문장) 이어 받기와 되풀이 감지, 환각 문장 거르기, 힌트 용어 나열 떼기(한국어, 일본어, 중국어에는 힌트 안 넣음), 언어 오인식 보정 |
 | `app/llm.py` | OpenVINO GenAI LLM 공용 래퍼 (스트리밍, 생각 모드 끔, GPU 는 KV 캐시 f16, NPU 프롬프트 한도 넘치면 줄임, 모델 내리기) |
-| `app/gpu_llm.py`, `scripts/setup_dgpu.py` | 외장 NVIDIA 번역 엔진: llama.cpp `llama-server`(Vulkan) 를 띄워 모델의 대화 형식(생각 모드 끔)으로 스트리밍 번역, MTP 추측 디코딩, 작업 개체로 같이 종료. 준비 스크립트는 엔진과 Gemma 4 E4B QAT GGUF, MTP 를 공식 저장소에서 받는다(SHA-256 확인). `--ax` 면 예전 A.X GGUF 도 변환 |
+| `app/gpu_llm.py`, `scripts/setup_dgpu.py` | GPU 번역 엔진 (NVIDIA, AMD, Intel, Apple): llama.cpp `llama-server`(Vulkan, Metal) 를 띄워 모델의 대화 형식(생각 모드 끔)으로 스트리밍 번역, MTP 추측 디코딩, 작업 개체로 같이 종료. NPU, Intel GPU 가 없는 PC 는 요약도 같은 엔진에서 (`acquire`, `release`: 엔진 하나를 슬롯 둘로 띄워 번역 0번, 요약 1번, 마지막이 놓으면 끝냄). 준비 스크립트는 엔진과 Gemma 4 E4B QAT GGUF, MTP 를 공식 저장소에서 받는다(SHA-256 확인). `--ax` 면 예전 A.X GGUF 도 변환 |
+| `app/hardware.py` | 장치 찾기: OpenVINO 장치 (NPU, Intel GPU), llama.cpp 가 보는 GPU, 운영체제가 아는 GPU (Windows DXGI, Linux `/sys/class/drm`, macOS 의 Apple GPU 와 통합 메모리), CPU 이름과 스레드 수. 내장 GPU 등급 (Intel Arc, Radeon 780M 급, Iris Xe, UHD), 설정의 장치를 이 PC 에 맞추기 (`fit_devices`, 외장 GPU 는 저절로 고르지 않음) |
 | `app/translator.py` | 번역: 짧은 지시문 + 원문 한 덩어리 (그 문장에 나온 용어만 한 줄로). NPU 는 프롬프트 512, 응답 192 토큰으로 컴파일. 깨진 글자(�)나 다른 언어 글자가 섞이거나, 영어를 그대로 옮겨 적거나, 질문에 대답하거나, "번역하면 다음과 같습니다" 같은 안내문을 내면 번역하라는 지시를 붙여 다시 번역. 더듬는 말("this, this, this")과 군소리(um, uh)는 줄여 넘기고, 같은 말을 되풀이하기 시작하면("그 말이, 그 말이, …") 바로 멈춘다. 원문보다 지나치게 길면 지어낸 뒷부분을 자른다 |
 | `app/summarizer.py` | 실시간 요약 (이전 요약 + 새 내용, 번역 + 메모). 핵심 요약 글 + 주제별 내용. 8B 모델의 실수를 규칙으로 보정: 틀린 시각 바로잡기, 시각을 불릿 끝으로 모으기, 빠진 앞 주제 되살리기, 베낀 기록 줄, 지어낸 결정/질문 지우기, 옮겨 적은 영어 문장, 따옴표 인용 정리, 내용 없는 칸 빼기, 메모와 무관한 (메모) 표시 떼기, 이미 나온 결정, 할 일이 빠지면 되살리기, 겹치는 항목 지우기 |
 | `app/speakers.py` | 사람(화자) 구분: Kaldi fbank → WeSpeaker 목소리 특징(내장 GPU, 모양 고정 [8, 1.5초, 80] 으로 재컴파일 없이), 실시간 묶기(사람마다 최근 40문장 평균), 문장 안에서 사람이 바뀐 곳 찾아 나누기 |
@@ -433,9 +449,10 @@ PC 소리와 '마이크만' 입력에서, 문장마다 목소리 특징(256차�
 | `app/overlay.py` | 반투명 자막 창: 창 높이만큼 문장 표시, 휠로 지난 문장 보기, 네 변 크기 조절, 마우스를 올리면 나오는 단추, 더블클릭 복사, 글자 색, 테두리 |
 | `app/panel.py`, `app/memo_edit.py` | 노트 창, 시각이 붙는 메모장 |
 | `app/assets/`, `scripts/make_ui_arrows.py` | 선택 상자, 숫자 칸의 화살표 그림 (스크립트로 그려 만듦, 보통, 흐림, 2배 크기) |
-| `app/cloud.py` | 클라우드 API 로 맡긴 받아 적기, 번역, 요약 (Claude, OpenAI, Gemini). 회사마다 가장 싸고 빠른 모델만 |
+| `app/cloud.py` | 클라우드 API 로 맡긴 받아 적기, 번역, 요약 (Gemini 만. Claude, OpenAI 는 1.4.0 다음 판에서 뺐고 예전 설정은 Gemini 로 읽음). 가장 싸고 빠른 모델만 |
 | `app/cloud_live.py` | Gemini Live 통역: 소리 보내기(조용하면 멈춤), 끊기면 이어 붙여 다시 연결, 원문 조각과 번역 조각을 문장 줄로 짝 맞추기. 처음 화면의 키 확인(`probe_key`)과 오류 안내(`explain_error`) |
-| `app/welcome.py` | 처음 화면: 이 PC 또는 Gemini Live 고르기, 모델 받기(진행 막대, 멈추기, 이어 받기), Gemini 키 만들기 안내와 확인 |
+| `app/welcome.py` | 처음 화면: 이 PC 사양과 판정, 이 PC 또는 Gemini Live 고르기, 모델 받기(진행 막대, 멈추기, 이어 받기), Gemini 키 만들기 안내와 확인 |
+| `app/assess.py` | 사양 판정: 작업마다 맡을 장치, 충분히 빠름, 쓸 수 있음, 느릴 수 있음, 지원 안 함과 그 까닭, 권장 사양 |
 | `app/settings_dialog.py`, `app/glossary.py` | 설정 창, 용어집 |
 | `app/hotkeys.py` | 전역 단축키 |
 | `app/proc.py` | 종료 처리: 저장을 마친 뒤 바로 끝냄, 바깥 감시 프로세스, 종료 로그 |

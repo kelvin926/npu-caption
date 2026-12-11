@@ -948,10 +948,15 @@ class App:
         self._refresh_engines()
 
     def _summary_device(self) -> str:
-        """요약을 돌릴 장치: llama.cpp 로 번역하면 (내장 GPU, 외장 GPU) 놀고 있는 NPU, 아니면 설정의 요약 장치."""
+        """요약을 돌릴 장치: llama.cpp 로 번역하면 (내장 GPU, 외장 GPU) 놀고 있는 NPU, 아니면 설정의 요약 장치.
+        MT (번역과 같은 엔진: NPU, Intel GPU 가 없는 PC) 는 지금 번역 장치로 바꿔 돌려준다."""
+        from .gpu_llm import resolve_summary_device
+
         if self._mt_is_llama() and (self.cfg.summary_device_fast or "").strip():
-            return self.cfg.summary_device_fast.strip()
-        return self.cfg.summary_device
+            dev = self.cfg.summary_device_fast.strip()
+        else:
+            dev = self.cfg.summary_device
+        return resolve_summary_device(dev, self._mt_dev())
 
     def _mt_dev(self) -> str:
         t = self.pipe.translator
@@ -1441,7 +1446,8 @@ class App:
         perf_name = device_name(NVIDIA)
         self.a_mode_perf = QAction(f"고성능 — {perf_name} 로 번역 (요약 켬)" if hw is None or dgpu is not None
                                    else "고성능 — 이 PC 에는 쓸 외장 GPU 가 없습니다", self.m_mt, checkable=True)
-        self.a_mode_perf.setToolTip(f"번역은 {perf_name}, 받아 적기와 요약은 다른 장치가 나눠 맡습니다. "
+        self.a_mode_perf.setToolTip(f"번역은 {perf_name}, 받아 적기는 다른 장치가 맡고, 요약은 NPU 가 있으면 NPU, "
+                                    "없으면 같은 GPU 가 번역과 함께 맡습니다. "
                                     "말하는 도중에도 매번 미리 번역해 보여 줍니다. 전력을 더 씁니다"
                                     if hw is None or dgpu is not None else
                                     "메모리 6GB 이상의 외장 GPU (NVIDIA, AMD, Intel Arc) 가 있어야 합니다")
