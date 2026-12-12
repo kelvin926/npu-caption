@@ -1420,7 +1420,7 @@ class App:
             gl.addAction(a)
             m.addAction(a)
         m.addSeparator()
-        from .speech import DEFAULT_RATE, RATE_RANGE, VOLUME_RANGE
+        from .speech import DEFAULT_PACE, PACE_RANGE, VOLUME_RANGE
 
         self._speak_slider = self._menu_slider(
             m, "소리 크기", (int(VOLUME_RANGE[0] * 100), int(VOLUME_RANGE[1] * 100)), (10, 20),
@@ -1428,10 +1428,11 @@ class App:
             "100% = 회의 소리만큼. 그래도 작으면 200% 까지 (꼭대기는 부드럽게 눌러 찢어지지 않음)",
             lambda v, save: self._set_speak_volume(v / 100, save))
         self._speak_rate_slider = self._menu_slider(
-            m, "빠르기", (int(RATE_RANGE[0] * 10), int(RATE_RANGE[1] * 10)), (1, 5),
-            int(round((self.cfg.speak_rate or DEFAULT_RATE) * 10)), lambda v: f"{v / 10:.1f}배",
-            "목소리 본래 빠르기의 몇 배 (음높이는 그대로). 2.5배까지는 또렷하고, 3배는 낱말이 가끔 뭉개지며,\n"
-            "3.5배부터는 알아듣기 어렵습니다. 밀리면 잠깐 이보다 조금 더 빠르게 읽습니다",
+            m, "빠르기", (int(PACE_RANGE[0] * 10), int(PACE_RANGE[1] * 10)), (1, 5),
+            int(round((self.cfg.speak_pace or DEFAULT_PACE) * 10)), lambda v: f"상대 {v / 10:.1f}배",
+            "상대가 말하는 빠르기에 맞춰 읽습니다. 상대가 빨리 말하면 빨라지고, 천천히 말하면 느려집니다.\n"
+            "이 막대는 상대보다 몇 배 빨리 끝낼지: 1배면 상대가 말한 시간만큼, 1.5배면 3분의 2, 2배면 절반에 읽습니다.\n"
+            "목소리 본래 빠르기보다 느리게는 읽지 않고 4배를 넘지 않습니다 (음높이는 그대로. 3배를 넘으면 알아듣기 어려움)",
             lambda v, save: self._set_speak_rate(v / 10, save))
 
     def _menu_slider(self, menu: QMenu, label: str, rng: tuple[int, int], steps: tuple[int, int], cur: int,
@@ -1476,10 +1477,10 @@ class App:
             self.pipe.speech.set_device(name)
 
     def _set_speak_rate(self, v: float, save: bool = True) -> None:
-        """통역 소리 빠르기. 통역은 읽을 때마다 설정을 보므로 다음 문장부터 바뀐다."""
-        from .speech import RATE_RANGE
+        """통역 소리 빠르기 (상대보다 몇 배). 통역은 읽을 때마다 설정을 보므로 다음 문장부터 바뀐다."""
+        from .speech import PACE_RANGE
 
-        self.cfg.speak_rate = min(RATE_RANGE[1], max(RATE_RANGE[0], round(float(v), 2)))
+        self.cfg.speak_pace = min(PACE_RANGE[1], max(PACE_RANGE[0], round(float(v), 2)))
         if save:
             self.cfg.save()
 

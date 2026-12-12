@@ -227,6 +227,8 @@ class Pipeline:
         self.speech = None
         self._voice_meta: dict[int, tuple[str, int, float | None]] = {}  # 문장 id -> (입력, 사람, 목소리 높이)
         self._spoken_tr: dict[int, str] = {}  # 문장 id -> 읽은 번역 (꼬리가 붙으면 붙은 만큼만 더 읽는다)
+        # 문장 id -> 상대가 그 말을 한 초 (통역 소리를 상대 말 빠르기에 맞춘다). 합쳐 번역하면 번역 id 로 모은다
+        self._src_secs: dict[int, float] = {}
         self._speech_warned = ""
         self._ring: dict[str, collections.deque] = {}  # Gemini Live + 이 PC 목소리: 입력별 최근 소리 (목소리 높이용)
         shown = events.translation
@@ -235,7 +237,10 @@ class Pipeline:
         def final(i, text, lang, a, b, sp, tr, person) -> None:
             finals(i, text, lang, a, b, sp, tr, person)
             if text and self.live is not None and self._local_voice() and sp != "me":
-                self._remember_voice(i, sp, person, self._ring_audio(sp, a, b))
+                clip = self._ring_audio(sp, a, b)
+                self._remember_voice(i, sp, person, clip)
+                if clip is not None:
+                    self._note_src(i, clip)
 
         events.final = final
 
@@ -691,6 +696,14 @@ class Pipeline:
         parts = [a for t_end, a in list(ring) if t_end - len(a) / _SR < hi and t_end > lo]
         return np.concatenate(parts) if parts else None
 
+    def _note_src(self, seg_id: int, audio: np.ndarray) -> None:
+        from .speech import speech_seconds
+
+        self._src_secs[seg_id] = speech_seconds(audio, _SR)
+        if len(self._src_secs) > 300:
+            for k in list(self._src_secs)[:100]:
+                self._src_secs.pop(k, None)
+
     def _on_translation_done(self, seg_id: int, text: str) -> None:
         """확정 번역: 아직 읽지 않은 부분을 읽는다 (번역이 흐르는 동안 끝난 문장은 이미 읽었다, _speak_partial)."""
         prev = self._spoken_tr.get(seg_id, "")
@@ -733,7 +746,7 @@ class Pipeline:
         source, person, f0 = meta
         if source == "me" or not self._speech_ok():
             return
-        sp.say(text, source, person, f0)
+        sp.say(text, source, person, f0, key=seg_id, src_s=self._src_secs.get(seg_id, 0.0))
 
     def _live_audio(self, speaker: str, pcm: bytes, rate: int) -> None:
         """Gemini Live 통역 소리 (PC 소리, 대면 마이크 쪽만. 내 마이크 말의 통역은 틀지 않는다)."""
@@ -776,6 +789,9 @@ class Pipeline:
             live = self.live
             if live is not None:  # Gemini Live: 소리를 그대로 클라우드로 (이 PC 에서 문장을 나누지 않는다)
                 live.feed(speaker, audio, t_end)
+                sp = self.speech
+                if audio.size and speaker != "me" and sp is not None and not self._local_voice():
+                    sp.heard_live(audio, _SR)  # 통역 소리를 상대 말 빠르기에 맞춘다
                 if audio.size and speaker != "me" and self._local_voice():  # 목소리 높이를 잴 최근 30초
                     ring = self._ring.setdefault(speaker, collections.deque())
                     ring.append((t_end, audio))
@@ -999,6 +1015,8 @@ class Pipeline:
             text = ""  # 통역 소리가 마이크나 PC 소리로 다시 들어온 것
         if text and speech is not None:  # 내 마이크 말도 적어 둔다 (그 번역은 읽지 않게)
             self._remember_voice(seg.seg_id, seg.speaker, person, seg.audio if seg.speaker != "me" else None)
+            if seg.speaker != "me":
+                self._note_src(seg.seg_id, seg.audio)
         if text and seg.speaker == "other":
             self._recent_other.append((seg.t_start, seg.t_end, text))
             self._recent_other = [x for x in self._recent_other if x[1] > seg.t_end - 30]
@@ -1210,6 +1228,8 @@ class Pipeline:
                     continue
                 if len(job.seg_ids) > 1:
                     self.ev.merged(job.seg_ids[:-1], target_id)
+                if self.speech is not None and job.seg_ids:  # 합쳐 번역한 말들이 걸린 시간은 번역 id 로
+                    self._src_secs[target_id] = sum(self._src_secs.pop(i, 0.0) for i in job.seg_ids)
                 # 앞 문장에서 넘어온 꼬리만 남은 경우: 그 문장 번역 뒤에 이어 붙인다
                 prefix = self._done_tr.get(target_id, "") if not job.seg_ids else ""
                 if filler_only(job.text):  # "Um," "So," 뿐이면 번역하지 않는다

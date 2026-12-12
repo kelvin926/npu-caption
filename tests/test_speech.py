@@ -34,8 +34,8 @@ from app import cloud_live, speech  # noqa: E402
 from app.config import Config  # noqa: E402
 from app.pipeline import Events, Pipeline, _MTJob, ready_cut, speakable, unspoken  # noqa: E402
 from app.speech import (  # noqa: E402
-    SPEECH_WAIT, Interpreter, SpeechOut, VoiceBook, WavSink, clean_text, estimate_f0, is_virtual, same_device,
-    split_text, tts_ready,
+    SPEECH_WAIT, ActiveMeter, Interpreter, LivePace, Pace, SpeechOut, VoiceBook, WavSink, clean_text, estimate_f0,
+    is_virtual, same_device, speech_seconds, split_text, text_chars, tts_ready,
 )
 
 try:
@@ -297,12 +297,56 @@ class FakeOut:
         pass
 
 
+class PaceTest(unittest.TestCase):
+    def test_speech_seconds_leaves_out_padding(self):
+        x = np.concatenate([np.zeros(4800, np.float32), voiced(150, sec=1.5), np.zeros(8000, np.float32)])
+        self.assertAlmostEqual(speech_seconds(x, 16000), 1.5, delta=0.06)
+        self.assertEqual(speech_seconds(np.zeros(16000, np.float32), 16000), 0.0)
+        self.assertEqual(text_chars("일정이 늦어졌습니다."), 10)
+
+    def test_fast_and_slow_speakers_get_their_own_pace(self):
+        p = Pace(cps=6.0)
+        line = "일정이 이틀 늦어졌습니다 금요일까지 마칩니다"  # 21글자 = 본래 빠르기로 3.5초
+        for k in range(10):
+            p.add(("f", k), ("other", 1), 2.0, text_chars(line))  # 2초에 말한 것: 1.75
+            p.add(("s", k), ("other", 2), 7.0, text_chars(line))  # 7초에 말한 것: 0.5
+        fast, slow = p.ratio(("other", 1)), p.ratio(("other", 2))
+        self.assertGreater(fast, 1.4)
+        self.assertLess(slow, 0.65)
+        new = p.ratio(("other", 3))  # 처음 듣는 사람은 모두의 값에서 시작
+        self.assertTrue(slow < new < fast)
+
+    def test_starts_from_prior_and_follows_a_sudden_speed_up(self):
+        p = Pace(cps=6.0)
+        self.assertEqual(p.ratio(("other", 1)), speech.PACE_PRIOR)
+        key = p.add(None, ("other", 1), 1.0, 12)  # 지금 덩이: 1초에 2초어치를 말했다
+        self.assertAlmostEqual(p.ratio(("other", 1), key), speech.PACE_JUMP * speech.PACE_PRIOR)  # 조금만 바로 따라간다
+        for k in range(12):  # 계속 그렇게 빨리 말하면 그 빠르기로 옮겨 간다
+            p.add(("n", k), ("other", 1), 2.0, 24)
+        self.assertGreater(p.ratio(("other", 1)), 1.6)
+        p.calibrate(12, 1.5)  # 실제로는 초당 8글자였다
+        self.assertAlmostEqual(p.cps, 6.6)
+
+    def test_live_pace_compares_model_voice_with_what_was_heard(self):
+        lp = LivePace()
+        self.assertEqual(lp.ratio(), speech.PACE_PRIOR)
+        v16, v24 = voiced(150, sec=10.0), voiced(150, sec=15.0, sr=24000)
+        for k in range(0, len(v16), 1600):
+            lp.heard(v16[k:k + 1600], 16000)
+        for k in range(0, len(v24), 2400):
+            lp.made(v24[k:k + 2400], 24000)
+        self.assertAlmostEqual(lp.ratio(), (15 + speech.PACE_PRIOR_S) / (10 + speech.PACE_PRIOR_S), delta=0.05)
+        m = ActiveMeter()
+        self.assertEqual(m(np.zeros(1600, np.float32), 16000), 0.0)
+        self.assertAlmostEqual(m(v16[:1600], 16000), 0.09, delta=0.01)
+
+
 class InterpreterTest(unittest.TestCase):
-    def make(self, backlog=0.0, lang="한국어", rate=None):
+    def make(self, backlog=0.0, lang="한국어", pace=None):
         cfg = Config()
         cfg.target_language = lang
-        if rate is not None:
-            cfg.speak_rate = rate
+        if pace is not None:
+            cfg.speak_pace = pace
         self.tts, self.out, self.status = FakeTTS(), FakeOut(backlog), []
         it = Interpreter(cfg, on_status=self.status.append, out=self.out, tts_factory=lambda: self.tts)
         self.addCleanup(it.close)
@@ -322,7 +366,7 @@ class InterpreterTest(unittest.TestCase):
         self.assertFalse(it.is_echo("전혀 다른 이야기입니다"))
 
     def test_speeds_up_when_behind(self):
-        it = self.make(backlog=1.5, rate=1.0)
+        it = self.make(backlog=1.5, pace=1.0)
         it.say("밀린 문장입니다.", "other", 1, 110.0)
         it.wait_idle(5)
         self.assertEqual(self.tts.calls[0][3], 1.1)
@@ -331,21 +375,51 @@ class InterpreterTest(unittest.TestCase):
         it.wait_idle(5)
         self.assertEqual(self.tts.calls[1][3], 1.2)
 
+    def test_next_piece_of_same_translation_is_not_counted_as_behind(self):
+        it = self.make(pace=1.0)
+        it.say("첫 문장입니다.", "other", 1, 110.0, key=1, src_s=4.0)
+        self.assertTrue(_wait(lambda: len(self.tts.calls) == 1 and len(self.out.items) == 1))
+        self.out._backlog = 3.0  # 첫 조각 소리가 아직 나오는 중
+        it.say("이어지는 문장입니다.", "other", 1, 110.0, key=1, src_s=4.0)
+        self.assertTrue(_wait(lambda: len(self.out.items) == 2))
+        self.assertEqual(self.tts.calls[1][3], 1.0)  # 같은 번역의 다음 조각: 밀린 것이 아니다
+        it.say("새 번역입니다.", "other", 1, 110.0, key=2, src_s=4.0)
+        self.assertTrue(_wait(lambda: len(self.out.items) == 3))
+        self.assertEqual(self.tts.calls[2][3], 1.2)  # 새 번역 앞에 3초 밀려 있다: 더 빠르게
+
     def test_reads_at_chosen_rate_with_model_and_stretch(self):
         n = int(FakeTTS.sr * FakeTTS().sec)
-        for rate in (1.0, 2.0, 3.0):
-            it = self.make(rate=rate)
+        for rate in (1.0, 2.0, 3.0):  # 아직 잰 것이 없으면 상대 말 빠르기 = 1 이라 고른 배수 그대로
+            it = self.make(pace=rate)
             it.say("빠르게 읽을 문장입니다.", "other", 1, 110.0)
             it.wait_idle(5)
             self.assertEqual(self.tts.calls[0][3], min(rate, speech.MODEL_MAX_SPEED))  # 모델은 1.25배까지
             self.assertAlmostEqual(self.out.items[0][0], n / rate * min(rate, 1.25), delta=2)  # 나머지는 늘이기로
 
+    def test_follows_how_fast_each_person_speaks(self):
+        it = self.make(pace=1.5)
+        it.pace.calibrate = lambda chars, sec: None  # 가짜 목소리는 글 길이와 상관없이 0.5초라 초당 글자를 고치지 않게
+        line = "공급업체가 스키마를 바꿔서 이전이 이틀 늦어졌습니다."  # 24글자 = 본래 빠르기로 약 4초
+        for k in range(4):
+            it.say(line, "other", 1, 110.0, key=("f", k), src_s=2.5)  # 빨리 말하는 사람
+            it.say(line, "other", 2, 220.0, key=("s", k), src_s=8.0)  # 천천히 말하는 사람
+        it.wait_idle(5)
+        fast, slow = it.rate_for(("other", 1)), it.rate_for(("other", 2))
+        self.assertGreater(fast, 1.8)  # 상대 말보다 1.5배 빨리 끝나게
+        self.assertEqual(slow, speech.RATE_RANGE[0])  # 목소리 본래 빠르기보다 느리게는 읽지 않는다
+        it.cfg.speak_pace = 1.0
+        self.assertLess(it.rate_for(("other", 1)), fast)
+
     def test_rate_is_kept_in_range(self):
-        it = self.make(rate=9.0)
-        self.assertEqual(it.rate(), speech.RATE_RANGE[1])
-        it.cfg.speak_rate = 0.2
-        self.assertEqual(it.rate(), speech.RATE_RANGE[0])
-        self.assertEqual(Config().speak_rate, speech.DEFAULT_RATE)
+        it = self.make(pace=9.0)
+        self.assertEqual(it.multiplier(), speech.PACE_RANGE[1])
+        it.cfg.speak_pace = 0.2
+        self.assertEqual(it.multiplier(), speech.PACE_RANGE[0])
+        self.assertEqual(Config().speak_pace, speech.DEFAULT_PACE)
+        it.cfg.speak_pace = 3.0
+        it.pace.add("k", ("other", 1), 1.0, 60)  # 아주 빨리 말해도 4배까지
+        it.pace.add("k2", ("other", 1), 1.0, 60)
+        self.assertEqual(it.rate_for(("other", 1)), speech.RATE_RANGE[1])
 
     def test_unsupported_language_is_skipped_once_with_notice(self):
         it = self.make(lang="중국어")
@@ -356,7 +430,7 @@ class InterpreterTest(unittest.TestCase):
         self.assertEqual(sum("읽지 못합니다" in s for s in self.status), 1)
 
     def test_plays_each_sentence_as_soon_as_made(self):
-        it = self.make(rate=1.0)
+        it = self.make(pace=1.0)
         self.tts.pieces = lambda text, lang: speech.split_text(text, sentences=True)
         warmed = []
         self.tts.warm_up = lambda: warmed.append(1)
@@ -396,13 +470,15 @@ class InterpreterTest(unittest.TestCase):
         self.assertEqual(self.out.volume, speech.VOLUME_RANGE[0])
 
     def test_live_audio_is_sped_up_and_ends_at_pause(self):
-        it = self.make(rate=2.0)
+        it = self.make(pace=1.5)
+        it.live_pace.ratio = lambda: 1.4  # Gemini 통역 소리가 상대 말보다 1.4배 길다
         t = np.arange(24000) / 24000
         voice = (8000 * np.sin(2 * np.pi * 180 * t)).astype(np.int16)
         for i in range(0, 24000, 2400):
             it.live_audio(voice[i:i + 2400].tobytes(), 24000)
         got = sum(n for n, _, _ in self.out.items)
-        rate = 2.0 / speech.LIVE_NATURAL_RATE
+        rate = 1.4 * 1.5
+        self.assertAlmostEqual(it.last_rate, rate)
         self.assertLess(got, 24000 / rate)  # 말 끝 조금은 다음 조각을 기다린다
         it.live_audio(np.zeros(2400, np.int16).tobytes(), 24000)  # 조용한 조각에서 끝맺는다
         got = sum(n for n, _, _ in self.out.items)
@@ -423,12 +499,17 @@ class InterpreterTest(unittest.TestCase):
 
 class FakeSpeech:
     def __init__(self, can_local=True):
-        self.said, self.noted, self.live = [], [], []
+        self.said, self.noted, self.live, self.keys = [], [], [], []
+        self.heard = 0
         self.can_local = can_local
         self.out = types.SimpleNamespace(device_name="Headphones (AirPods)")
 
-    def say(self, text, source, person, f0):
+    def say(self, text, source, person, f0, key=None, src_s=0.0):
         self.said.append((text, source, person, f0))
+        self.keys.append((key, round(src_s, 1)))
+
+    def heard_live(self, x, sr):
+        self.heard += len(x)
 
     def note_spoken(self, text):
         self.noted.append(text)
@@ -499,12 +580,15 @@ class PipelineSpeechTest(unittest.TestCase):
                 return "공급업체가 스키마를 바꿔서, 이전이 이틀 늦어졌습니다. 그래서 금요일에 다시 봅니다.", 0.1
 
         pipe.translator = StreamMT()
+        pipe._remember_voice(5, "other", 2, voiced(220))
         pipe._remember_voice(6, "other", 2, voiced(220))
+        pipe._note_src(5, voiced(220, sec=1.5))  # 두 문장을 합쳐 번역: 상대가 말한 시간도 합친다
+        pipe._note_src(6, voiced(220, sec=2.0))
         pipe._remember_voice(8, "me", 0, None)
         t = threading.Thread(target=pipe._mt_loop, daemon=True)
         t.start()
         try:
-            pipe._mt_q.put(_MTJob([6], "The vendor changed the schema, so the migration slipped two days."))
+            pipe._mt_q.put(_MTJob([5, 6], "The vendor changed the schema, so the migration slipped two days."))
             self.assertTrue(_wait(lambda: len(pipe.speech.said) == 2))
             pipe._mt_q.put(_MTJob([8], "I will check.", speaker="me"))  # 내 마이크 말의 번역은 읽지 않는다
             self.assertTrue(_wait(lambda: 8 in pipe._spoken_tr))
@@ -513,6 +597,7 @@ class PipelineSpeechTest(unittest.TestCase):
             t.join(2)
         self.assertEqual([s[0] for s in pipe.speech.said],
                          ["공급업체가 스키마를 바꿔서, 이전이 이틀 늦어졌습니다.", "그래서 금요일에 다시 봅니다."])
+        self.assertEqual(pipe.speech.keys, [(6, 3.5), (6, 3.5)])  # 같은 번역 덩이, 상대가 3.5초에 말한 것
         self.assertEqual(order[1], ("partial", 1))  # 번역이 끝나기 전에 앞 문장을 읽기 시작했다
         self.assertEqual(self.shown[-1][2], True)  # 화면은 흘려 보이지 않고 확정만 (설정대로)
         self.assertTrue(all(done for _, _, done in self.shown))
@@ -574,6 +659,10 @@ class PipelineSpeechTest(unittest.TestCase):
 
     def test_live_mode_plays_model_audio_and_only_notes_text(self):
         pipe = self.make(live=True)
+        feed = pipe.feeder("other")
+        feed(voiced(150, sec=0.5), 0.5)
+        pipe.feeder("me")(voiced(150, sec=0.5), 0.5)
+        self.assertEqual(pipe.speech.heard, 8000)  # 상대 소리만 재어 통역 소리 빠르기를 맞춘다
         pipe.ev.translation(1, "안녕하세요.", True)
         self.assertEqual(pipe.speech.said, [])
         self.assertEqual(pipe.speech.noted, ["안녕하세요."])
@@ -596,6 +685,9 @@ class PipelineSpeechTest(unittest.TestCase):
         text, source, person, f0 = pipe.speech.said[0]
         self.assertEqual((text, source, person), ("좋은 아침입니다.", "other", 0))
         self.assertLess(abs(f0 - 210), 15)
+        self.assertEqual(pipe.speech.keys[0][0], 9)
+        self.assertGreater(pipe.speech.keys[0][1], 1.0)  # 말한 시간도 넘긴다
+        self.assertEqual(pipe.speech.heard, 0)  # 이 PC 목소리로 읽으면 Gemini 소리 빠르기는 재지 않는다
         pipe.speech.can_local = False  # 이 PC 목소리 모델이 없으면 통역 모델 목소리로
         pipe._live_audio("other", b"\0\0" * 100, 24000)
         self.assertEqual(len(pipe.speech.live), 1)
